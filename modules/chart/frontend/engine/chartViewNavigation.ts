@@ -5,8 +5,10 @@ import { upperBound, type TimeMap } from "./timeMap";
 import type { ChartType, MainSeries } from "./mainSeries";
 import {
   DEFAULT_BAR_SPACING,
+  DEFAULT_WHEEL_ZOOM,
   FOOTPRINT_MIN_INITIAL_SPACING,
   RIGHT_MARGIN,
+  clampWheelZoom,
   computeAnchoredRange,
   computeWheelRange,
   footprintInitialSpacing,
@@ -14,6 +16,14 @@ import {
   type TimeWindow,
   type WheelRangeState,
 } from "./chartViewScale";
+
+/** The logical range centred on `at` that keeps `range`'s width, moved right when it would start before the first
+    loaded bar: a centre time the window does not reach (a daily window's middle on a minute chart) then shows the oldest
+    bars it has. Handing the engine a range left of the data would clamp it to a nearly empty screen instead. */
+export function centeredRange(at: number, range: { from: number; to: number }): { from: number; to: number } {
+  const half = (range.to - range.from) / 2, from = at - half;
+  return from < 0 ? { from: 0, to: 2 * half } : { from, to: at + half };
+}
 
 export interface CrosshairAt {
   index: number | null;
@@ -93,6 +103,8 @@ export class ChartNavigationController {
   private pendingWheelRange: WheelRangeState | null = null;
   private wheelFrame = 0;
   private preFootprintSpacing: number | null = null;
+  /** The wheel's zoom speed against the standard one (Chart's setting wheelZoomSensitivity); only the wheel reads it. */
+  private wheelZoom = DEFAULT_WHEEL_ZOOM;
 
   constructor(private readonly host: NavigationHost) {
     const { chart, element } = host;
@@ -116,6 +128,9 @@ export class ChartNavigationController {
     chart.unsubscribeCrosshairMove(this.crosshair);
     chart.timeScale().unsubscribeVisibleLogicalRangeChange(this.range);
   }
+
+  /** Chart settings › Wheel zoom sensitivity (0.1 to 3.0; 1 is the standard speed). */
+  setWheelZoom(value: number | undefined): void { this.wheelZoom = clampWheelZoom(value); }
 
   resetPendingWheel(): void {
     this.pendingWheelRange = null;
@@ -308,9 +323,20 @@ export class ChartNavigationController {
     this.host.setAutoScale();
   }
 
-  /** Wheel zoom keeps the right edge where it is in bars (the newest bar and the right margin when following, the last
-      visible bar when scrolled back); sideways wheel scrolls. Multiple wheel events in the same animation frame accumulate
-      against `pendingWheelRange` before Lightweight Charts applies its deferred paint. */
+  /** The logical position under the pointer and its place across the plot, or a null anchor for a wheel outside the
+      plot (over a price scale), where the right edge keeps its place instead. */
+  private pointerAnchor(event: WheelEvent, range: { from: number; to: number }): { anchor: number | null; anchorRatio: number } {
+    const width = this.host.chart.timeScale().width();
+    const left = this.host.chart.priceScale("left").width();
+    const local = event.clientX - this.host.element.getBoundingClientRect().left - left;
+    if (width <= 0 || local < 0 || local > width) return { anchor: null, anchorRatio: 0 };
+    const ratio = local / width;
+    return { anchor: range.from + ratio * (range.to - range.from), anchorRatio: ratio };
+  }
+
+  /** Wheel zoom keeps the bar under the pointer where it is on the plot, so the crosshair's bar stays put; a wheel
+      outside the plot keeps the right edge where it was, and sideways wheel scrolls. Multiple wheel events in the same
+      animation frame accumulate against `pendingWheelRange` before Lightweight Charts applies its deferred paint. */
   private readonly wheel = (event: WheelEvent) => {
     event.preventDefault();
     event.stopPropagation();
@@ -329,6 +355,7 @@ export class ChartNavigationController {
     const next = computeWheelRange({
       range: baseRange, spacing: baseSpacing, width: effectiveWidth,
       appliedBars: this.host.getApplied(), deltaX: event.deltaX, deltaY: event.deltaY, deltaMode: event.deltaMode,
+      sensitivity: this.wheelZoom, ...this.pointerAnchor(event, baseRange),
     });
     if (Math.abs(next.from - baseRange.from) < 1e-7 && Math.abs(next.to - baseRange.to) < 1e-7) return;
     this.pendingWheelRange = next;
@@ -428,24 +455,26 @@ export class ChartNavigationController {
     this.host.chart.timeScale().setVisibleLogicalRange({ from: start, to: end });
   }
 
-  /** Puts a time in the middle of the view, keeping how many bars are shown. */
-  centerOn(time: number): void {
+  /** Puts a time in the middle of the view, keeping how many bars are shown; false when the chart has no bar to put it
+      on (no bars yet, or a time past the calendar's future bars). A time before the loaded window shows the oldest bars. */
+  centerOn(time: number): boolean {
     const at = this.host.getTimeMap().toLogical(time), range = this.host.chart.timeScale().getVisibleLogicalRange();
-    if (at === null || !range) return;
-    const half = (range.to - range.from) / 2;
+    if (at === null || !range) return false;
     this.resetPendingWheel();
     this.markUserDriven();
-    this.host.chart.timeScale().setVisibleLogicalRange({ from: at - half, to: at + half });
+    this.host.chart.timeScale().setVisibleLogicalRange(centeredRange(at, range));
+    return true;
   }
 
   /** Sync time center across multi-chart panes without echoing back to other charts. */
-  syncCenterOn(time: number): void {
+  syncCenterOn(time: number): boolean {
     const at = this.host.getTimeMap().toLogical(time), range = this.host.chart.timeScale().getVisibleLogicalRange();
-    if (at === null || !range) return;
-    const half = (range.to - range.from) / 2;
+    if (at === null || !range) return false;
+    const target = centeredRange(at, range);
     this.resetPendingWheel();
     this.suppressRangeSync();
-    if (Math.abs((range.from + range.to) / 2 - at) < 1e-4) return;
-    this.host.chart.timeScale().setVisibleLogicalRange({ from: at - half, to: at + half });
+    if (Math.abs((range.from + range.to) / 2 - (target.from + target.to) / 2) < 1e-4) return true;
+    this.host.chart.timeScale().setVisibleLogicalRange(target);
+    return true;
   }
 }

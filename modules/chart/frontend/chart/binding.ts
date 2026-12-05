@@ -1,6 +1,7 @@
 /* One chart on screen: its feed and document drive a ChartView, its indicator views and its drawing layers.
    React mounts it; everything that changes every frame stays out of React. */
 import { watchTheme, type ModuleContext } from "@talyx/sdk";
+import { post } from "../api";
 import { ChartView } from "../engine/ChartView";
 import { BRICK_CHART_TYPES } from "../engine/mainSeries";
 import type { PaneRect } from "../engine/paneLayout";
@@ -8,14 +9,18 @@ import { chartColorsWith, watchUpColor } from "../engine/theme";
 import { shownFormat } from "../engine/precision";
 import type { FutureBars } from "../engine/timeMap";
 import { DrawingController } from "../drawings/controller";
+import { drawingDefaults } from "../drawings/defaults";
 import { positionUnits } from "../drawings/positionMetrics";
-import { chartAction, chartEntry, commit, selectDrawing, setAtStart, setAutoScale, setExchangeZone, setHover, setPricePointer, store, type PanelUi } from "../store";
+import { chartAction, chartEntry, commit, message, reportChartError, selectDrawing, setAtStart, setAutoScale, setExchangeZone, setHover, setPricePointer, store, type PanelUi } from "../store";
 import type { ChartDocument, ChartState } from "../wire";
 import { isDailyOrLonger, timeframeLabel } from "./timeframes";
+import { keepsCenterOnTimeframe, visibleCenterTime } from "./timeframeCenter";
 import type { FeedEvent } from "../feed";
 import { OrderFlowController } from "./orderFlowController";
 import { ChartViewSync, backfillChartHistory, fetchOlderHistory, focusMatchesChart, isNonNegativeAsset, loadCalendarFuture, showChartFocus } from "./bindingHistory";
-import { BindingEventsManager, BindingResearchManager, extractActiveAlertPrices, type EventMarkCallbacks } from "./bindingOverlays";
+import { BindingEventsManager, BindingResearchManager, type EventMarkCallbacks } from "./bindingOverlays";
+import { linesFromAlerts, withPrice } from "../engine/alertLines";
+import { wheelZoomSensitivity } from "./wheelZoomSetting";
 import { BindingSeriesManager, createPendingFeedBatch, flushFeedBatch, recordFeedEvent, type FeedFlushHost } from "./bindingStream";
 
 export { focusMatchesChart, isNonNegativeAsset };
@@ -54,13 +59,20 @@ export class ChartBinding {
   private futureFor = "";
   private calendarAnchoredAt: number | null = null;
   private backfilling = false;
-  /** The series and chart-type projection mode the engine's bars belong to. */
+  /** The series, its timeframe and instrument, and the chart-type projection mode the engine's bars belong to. */
   private barsSeries = "";
+  private barsTimeframe = "";
+  private barsInstrument = "";
   private barsBrick = false;
+  /** Chart settings › Keep the visible centre when the timeframe changes: the middle of the view before the change,
+      kept until the new series' bars have replaced the old ones (a timeframe change empties the feed first). */
+  private keepCenterAt: number | null = null;
   private disposed = false;
   private readonly stops: (() => void)[] = [];
   private orderFlow: OrderFlowController | null = null;
   private activePane = true;
+  /** The mouse wheel's zoom speed against the standard one (Chart's setting wheelZoomSensitivity). */
+  private wheelZoom = wheelZoomSensitivity();
   private pointerInside = false;
   private pointerCrosshairActive = false;
   /** Stream items only mark what changed; the engine is touched once per frame, never inside the stream's callback. */
@@ -157,10 +169,17 @@ export class ChartBinding {
   setUi(ui: PanelUi): void {
     this.ui = ui;
     this.controller?.arm(ui.tool);
+    this.view?.setAlertEditing(ui.tool === null);
     this.controller?.setOptions(this.drawingOptions());
     this.view?.setMagnet(ui.magnet === "strong");
     if (this.document) this.orderFlow?.sync(this.document, ui.dom && this.activePane);
     this.showDrawings();
+  }
+
+  /** Chart settings › Wheel zoom sensitivity, live: the chart follows the setting as it changes. */
+  setWheelZoom(value: number): void {
+    this.wheelZoom = value;
+    this.view?.setWheelZoom(value);
   }
 
   setActive(active: boolean): void {
@@ -223,14 +242,27 @@ export class ChartBinding {
   /** The engine is built once bars and the exchange's zone are known, and again when the zone changes. */
   private build(resetAfterBuild = false): void {
     const document = this.document!, feed = chartEntry(this.chartId).feed;
+    // Chart settings › Keep the visible centre when the timeframe changes: the engine is rebuilt before the new series'
+    // bars arrive, so the middle of the old window is taken while this view still holds it, and put back on what the
+    // rebuilt view shows (a later replace of the bars puts it back again on the new timeframe's own times).
+    const center = keepsCenterOnTimeframe(document, { instrumentId: this.barsInstrument, timeframe: this.barsTimeframe })
+      ? this.keepCenterAt ?? visibleCenterTime(this.view)
+      : null;
     this.teardown();
-    if (!this.barsSeries) this.barsSeries = document.series.seriesId;
+    if (!this.barsSeries) {
+      this.barsSeries = document.series.seriesId;
+      this.barsTimeframe = document.series.timeframe ?? "";
+      this.barsInstrument = document.series.instrumentId;
+    }
     this.barsBrick = BRICK_CHART_TYPES.has(document.chartType);
     const view = new ChartView(this.element, {
       zone: this.zone(document), type: document.chartType, format: this.format(), colors: chartColorsWith(document.display.appearance),
       magnet: this.ui.magnet === "strong", box: feed.boxSize, future: this.future ?? undefined, panePositions: this.panePositions,
       nonNegativePrice: isNonNegativeAsset(document.instrument.assetClass),
+      alertEditing: this.ui.tool === null,
+      onAlertMoved: (alertId, price) => this.moveAlert(alertId, price),
     }, feed.bars);
+    view.setWheelZoom(this.wheelZoom);
     this.view = view;
     view.pointValue = positionUnits(document.instrument).pointValue;
     this.applyScale(document);
@@ -249,6 +281,7 @@ export class ChartBinding {
     this.showAlerts();
     this.syncIndicators(true);
     if (resetAfterBuild) { view.resetView(); setAutoScale(this.chartId, true); }
+    if (center !== null) view.centerOn(center);
     this.showFocus();
     this.tick();
     setAutoScale(this.chartId, true);
@@ -294,7 +327,20 @@ export class ChartBinding {
   private showAlerts(): void {
     const instrumentId = this.document?.instrument.instrumentId;
     if (!this.view || !instrumentId) return;
-    this.view.setAlertLines(extractActiveAlertPrices(store.getState().alerts, instrumentId));
+    this.view.setAlertLines(linesFromAlerts(Object.values(store.getState().alerts), instrumentId));
+  }
+
+  /** A dragged alert line's price: the alert's one value condition moves and the rest of its spec stays (TradingView's
+      line drag edits the alert). A refusal - a revision conflict, or an alert that changed underneath - shows on the
+      chart and puts the line back where the store has it. */
+  private moveAlert(alertId: string, price: number): void {
+    const alert = store.getState().alerts[alertId], update = alert ? withPrice(alert, price) : null;
+    if (!update) { this.showAlerts(); return; }
+    post(this.ctx, "/alerts/update", update).catch(error => {
+      if (this.disposed) return;
+      reportChartError(this.chartId, message(error), () => this.moveAlert(alertId, price));
+      this.showAlerts();
+    });
   }
 
   private format() { return shownFormat(chartEntry(this.chartId).feed.priceFormat, this.document?.display.precision); }
@@ -307,7 +353,12 @@ export class ChartBinding {
     this.view!.setWatermark(document.display.appearance?.watermark ? `${document.instrument.displaySymbol}, ${timeframeLabel(document.series.timeframe!)}` : null);
   }
 
-  private drawingOptions() { return { magnet: this.ui.magnet, keepDrawing: this.ui.keepDrawing }; }
+  private drawingOptions() {
+    // The per-tool defaults are read through a getter: a style changed in the drawing settings updates the document,
+    // not this binding, and the next drawing of that tool must still start from the latest choice.
+    return { magnet: this.ui.magnet, weakRange: this.ui.weakRange, strongRange: this.ui.strongRange,
+      keepDrawing: this.ui.keepDrawing, defaults: () => drawingDefaults(this.document?.display) };
+  }
 
   private applyScale(document: ChartDocument): void {
     const scale = document.display.scale ?? {};
@@ -324,6 +375,13 @@ export class ChartBinding {
     this.document = document;
     this.research.load(document, () => this.view);
     const seriesChanged = !previous || previous.series.seriesId !== document.series.seriesId;
+    // Chart settings › Keep the visible centre when the timeframe changes: the new series' bars replace the old ones a
+    // moment later (the feed empties first), so the middle of the view is taken now, while the old bars still show it.
+    // A symbol change or the setting turned off drops a place kept for an earlier change.
+    if (seriesChanged) {
+      const keep = keepsCenterOnTimeframe(document, { instrumentId: this.barsInstrument, timeframe: this.barsTimeframe });
+      this.keepCenterAt = keep ? visibleCenterTime(this.view) ?? this.keepCenterAt : null;
+    }
     if (seriesChanged) void chartAction(this.chartId, () => this.loadCalendar(document));
     if (!this.view) { if (chartEntry(this.chartId).feed.loaded && this.futureFor === document.series.seriesId) this.build(); return; }
     if (this.scaleStale()) { this.build(); return; }
@@ -398,7 +456,11 @@ export class ChartBinding {
       get futureFor() { return self.futureFor; },
       get calendarAnchoredAt() { return self.calendarAnchoredAt; },
       get barsSeries() { return self.barsSeries; }, set barsSeries(v) { self.barsSeries = v; },
+      get barsTimeframe() { return self.barsTimeframe; }, set barsTimeframe(v) { self.barsTimeframe = v; },
+      get barsInstrument() { return self.barsInstrument; }, set barsInstrument(v) { self.barsInstrument = v; },
       get barsBrick() { return self.barsBrick; }, set barsBrick(v) { self.barsBrick = v; },
+      get keepCenterAt() { return self.keepCenterAt; },
+      clearKeepCenter: () => { self.keepCenterAt = null; },
       get backfilling() { return self.backfilling; }, set backfilling(v) { self.backfilling = v; },
       documentChanged: chart => this.documentChanged(chart),
       scaleStale: () => this.scaleStale(),

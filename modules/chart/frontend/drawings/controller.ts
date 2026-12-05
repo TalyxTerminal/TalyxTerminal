@@ -2,13 +2,21 @@ import { t } from "../i18n";
 /* The pointer on one chart's drawings: hover, select, make, drag.
    It listens on the chart element in the capture phase: a press on a drawing (or with a tool armed) is stopped so the engine
    does not pan; moves are never stopped, so the crosshair keeps following. A drag is a local preview; only the release
-   commits one command, which goes through the chart document like every other change. Magnet and Shift work in pixels. */
+   commits one command, which goes through the chart document like every other change. Magnet and Shift work in pixels.
+   A continuous tool (the brush) commits the whole path the pointer took, not a line between its two ends. */
 import type { DrawingLayer } from "../engine/drawingLayer";
 import { constrainDrawingPointer, positionPixels } from "./interactionGeometry";
+import { magnetRange, magnetTarget, type Magnet } from "./magnet";
+import { extendStroke, type StrokeSample } from "./stroke";
+import type { DrawingDefaults } from "./defaults";
+
+/** Either the looked-up map or a getter that reads the chart document when the drawing is made: the getter keeps the
+    controller in step with `display.drawingDefaults` without the binding having to push options again. */
+export type DrawingDefaultsSource = DrawingDefaults | (() => DrawingDefaults);
 import { overlayInteraction, overlayTool, type OverlayType } from "./registry";
 import type { Drawing, Point } from "./types";
 
-export type Magnet = "off" | "weak" | "strong";
+export type { Magnet } from "./magnet";
 export type DrawingCommand =
   | { type: "drawing.add"; value: Drawing }
   | { type: "drawing.update"; id: string; patch: { points: Point[] } }
@@ -24,6 +32,9 @@ export interface DrawingSurface {
   local(pane: number, clientX: number, clientY: number): PaneHit;
   layer(pane: number): DrawingLayer | null;
   layers(): DrawingLayer[];
+  /** A freehand stroke's sample without snapping its time to a whole bar, when the surface can do that; the stroke then
+      stays under the pointer. Absent or null, the layer's own whole-bar anchor is used. */
+  freehandPoint?(pane: number, x: number, y: number): Point | null;
 }
 
 export interface DrawingControllerEvents {
@@ -38,10 +49,15 @@ export interface DrawingControllerEvents {
   menu(id: string, clientX: number, clientY: number): void;
 }
 
-export interface DrawingOptions { magnet: Magnet; keepDrawing: boolean }
+/** `weakRange` and `strongRange`: how near a bar's OHLC (pixels) a point snaps for each magnet.
+    `defaults`: each tool's last style and settings (`display.drawingDefaults`), applied to a new drawing;
+    omitted, a new drawing starts with empty style and settings, as before. */
+export interface DrawingOptions { magnet: Magnet; weakRange: number; strongRange: number; keepDrawing: boolean; defaults?: DrawingDefaultsSource }
 
 type Drag = { layer: DrawingLayer; pane: number; id: string; handle: number | null; x0: number; y0: number; original: Drawing; pixels: { x: number; y: number }[]; moved: boolean };
-type Making = { layer: DrawingLayer; pane: PaneHit; drawing: Drawing; placed: number; pressed: boolean };
+/** A freehand stroke being made: the pointer samples and the document points they became. */
+type Stroke = { samples: readonly StrokeSample[]; points: Point[] };
+type Making = { layer: DrawingLayer; pane: PaneHit; drawing: Drawing; placed: number; pressed: boolean; stroke: Stroke | null };
 
 const DEFAULT_TEXT = t("Text");
 let sequence = 0;
@@ -52,11 +68,14 @@ export class DrawingController {
   private making: Making | null = null;
   private drag: Drag | null = null;
   private hovered: DrawingLayer | null = null;
+  /** The layer whose magnet preview is drawn under the pointer, before a tool's first click. */
+  private anchorLayer: DrawingLayer | null = null;
 
   constructor(private readonly surface: DrawingSurface, private readonly events: DrawingControllerEvents, private options: DrawingOptions) {
     const element = surface.element;
     element.addEventListener("mousedown", this.down, true);
     element.addEventListener("mousemove", this.hover, true);
+    element.addEventListener("mouseleave", this.leave);
     element.addEventListener("dblclick", this.doubleClick, true);
     element.addEventListener("contextmenu", this.contextMenu, true);
     element.addEventListener("keydown", this.key);
@@ -66,6 +85,7 @@ export class DrawingController {
     const element = this.surface.element;
     element.removeEventListener("mousedown", this.down, true);
     element.removeEventListener("mousemove", this.hover, true);
+    element.removeEventListener("mouseleave", this.leave);
     element.removeEventListener("dblclick", this.doubleClick, true);
     element.removeEventListener("contextmenu", this.contextMenu, true);
     element.removeEventListener("keydown", this.key);
@@ -82,6 +102,7 @@ export class DrawingController {
 
   /** Esc: a half-made drawing goes away, otherwise the selection does. */
   cancel(): void {
+    this.clearAnchor();
     if (this.making) { this.making.layer.setPreview(null); this.making = null; this.stopDocument(); }
     if (this.drag) { this.drag.layer.setPreview(null); this.drag = null; this.stopDocument(); }
   }
@@ -97,19 +118,37 @@ export class DrawingController {
 
   // ── pointer ───────────────────────────────────────────────────────────
 
-  /** Magnet on the bar under the pointer: weak only within 30 px of its open, high, low or close; strong always. */
+  /** Magnet on the bar under the pointer: within each magnet's own distance (Chart settings › Magnet) of its open,
+      high, low or close; strong reaches farther than weak by default. */
   private snap(layer: DrawingLayer, x: number, y: number, magnet = this.options.magnet): Point | null {
     const point = layer.fromPixel(x, y);
     if (!point || magnet === "off") return point;
     const bar = layer.barAt(x);
     if (!bar) return point;
-    let best = point.price, distance = Infinity;
-    for (const value of [bar.open, bar.high, bar.low, bar.close]) {
-      const at = layer.priceToY(value);
-      if (at !== null && Math.abs(at - y) < distance) { distance = Math.abs(at - y); best = value; }
-    }
-    return magnet === "strong" || distance <= 30 ? { time: bar.time, price: best } : point;
+    const range = magnetRange(magnet, this.options.weakRange, this.options.strongRange);
+    const price = magnetTarget(point.price, [bar.open, bar.high, bar.low, bar.close], y, value => layer.priceToY(value), range);
+    return price === point.price ? point : { time: bar.time, price };
   }
+
+  /** Before a tool's first click the magnet's point is marked under the pointer, so the user sees where the click will
+      land; it is painted only, so it never takes part in hit tests. Off, Shift and a pointer outside a pane clear it. */
+  private previewAnchor(hit: PaneHit | null, layer: DrawingLayer | null, shift: boolean): void {
+    if (!this.tool || !hit || !layer || this.options.magnet === "off" || shift) { this.clearAnchor(); return; }
+    const point = this.snap(layer, hit.x, hit.y, this.options.magnet);
+    const pixel = point ? layer.toPixel(point) : null;
+    if (!pixel) { this.clearAnchor(); return; }
+    if (this.anchorLayer && this.anchorLayer !== layer) this.anchorLayer.setAnchor(null);
+    this.anchorLayer = layer;
+    layer.setAnchor(pixel);
+  }
+
+  private clearAnchor = (): void => {
+    const layer = this.anchorLayer;
+    this.anchorLayer = null;
+    layer?.setAnchor(null);
+  };
+
+  private readonly leave = (): void => { this.clearAnchor(); };
 
   private readonly down = (event: MouseEvent) => {
     if (event.button !== 0) return;
@@ -118,7 +157,7 @@ export class DrawingController {
     this.surface.element.focus({ preventScroll: true });
     const layer = this.surface.layer(hit.pane);
     if (!layer) return;
-    if (this.tool || this.making) { event.stopPropagation(); event.preventDefault(); this.place(layer, hit, event.shiftKey, true); return; }
+    if (this.tool || this.making) { event.stopPropagation(); event.preventDefault(); this.clearAnchor(); this.place(layer, hit, event.shiftKey, true); return; }
     const found = layer.hit(hit.x, hit.y);
     if (!found) { if (this.selected) { this.select(null); this.events.select(null); } return; }
     event.stopPropagation(); event.preventDefault();
@@ -148,11 +187,20 @@ export class DrawingController {
         if (!target || !stop) return;
         points = [point, target, stop];
       }
+      // The tool's last look, when the chart knows it; otherwise the empty style and settings of before.
+      const defaults = typeof this.options.defaults === "function" ? this.options.defaults() : this.options.defaults;
+      const preset = defaults?.[tool];
       const drawing: Drawing = {
         id: newId(), tool, points, paneId: hit.paneId,
-        text: contract.textMode === "required" ? DEFAULT_TEXT : null, style: {}, settings: {}, visibility: {}, locked: false, visible: true,
+        text: contract.textMode === "required" ? DEFAULT_TEXT : null, style: { ...(preset?.style ?? {}) }, settings: { ...(preset?.settings ?? {}) },
+        visibility: {}, locked: false, visible: true,
       };
-      this.making = { layer, pane: hit, drawing, placed: 1, pressed };
+      // A continuous tool starts its stroke at the press and every later sample extends it; a step tool keeps its
+      // unplaced points following the pointer instead.
+      const stroke = overlayInteraction(tool) === "continuous"
+        ? { samples: [{ x: hit.x, y: hit.y }], points: [this.surface.freehandPoint?.(hit.pane, hit.x, hit.y) ?? point] }
+        : null;
+      this.making = { layer, pane: hit, drawing, placed: 1, pressed, stroke };
       if (count === 1 || position) { this.finish(); return; }
       layer.setPreview(drawing);
       this.select(drawing.id);
@@ -170,19 +218,32 @@ export class DrawingController {
     if (making.placed >= making.drawing.points.length) this.finish();
   }
 
-  /** The unplaced points follow the pointer while making. */
+  /** The unplaced points follow the pointer while making; a continuous tool appends the pointer's path instead. */
   private follow(hit: PaneHit, shift: boolean): void {
     const making = this.making!, layer = making.layer, tool = making.drawing.tool;
+    if (overlayInteraction(tool) === "continuous") { this.extend(hit); return; }
     const anchor = layer.toPixel(making.drawing.points[making.placed - 1]) ?? undefined;
     const pointer = constrainDrawingPointer(tool, anchor, { x: hit.x, y: hit.y }, shift);
     const point = this.snap(layer, pointer.x, pointer.y, shift ? "off" : this.options.magnet);
     if (!point) return;
-    const points = overlayInteraction(tool) === "continuous"
-      ? [...making.drawing.points.slice(0, making.placed), point]
-      : making.drawing.points.map((existing, index) => (index >= making.placed ? { ...point } : existing));
-    if (overlayInteraction(tool) === "continuous") making.placed = points.length - 1;
+    const points = making.drawing.points.map((existing, index) => (index >= making.placed ? { ...point } : existing));
     making.drawing = { ...making.drawing, points };
     layer.setPreview(making.drawing);
+  }
+
+  /** One sample of a freehand stroke: it keeps the pointer's own place (no whole-bar anchor, no magnet), so the stroke
+      follows the hand; a sample that adds nothing visible is dropped by the sampler. */
+  private extend(hit: PaneHit): void {
+    const making = this.making!, stroke = making.stroke;
+    if (!stroke) return;
+    const samples = extendStroke(stroke.samples, { x: hit.x, y: hit.y });
+    if (samples === stroke.samples) return;
+    const point = this.surface.freehandPoint?.(hit.pane, hit.x, hit.y) ?? making.layer.fromPixel(hit.x, hit.y);
+    if (!point) return;
+    const next: Stroke = { samples, points: [...stroke.points, point] };
+    making.stroke = next;
+    making.drawing = { ...making.drawing, points: next.points };
+    making.layer.setPreview(making.drawing);
   }
 
   private finish(): void {
@@ -267,6 +328,7 @@ export class DrawingController {
     if (this.drag || this.making) return;
     const hit = this.surface.paneAt(event.clientX, event.clientY);
     const layer = hit ? this.surface.layer(hit.pane) : null;
+    this.previewAnchor(hit, layer, event.shiftKey);
     const found = hit && layer ? layer.hit(hit.x, hit.y) : null;
     const id = found?.drawing.id ?? null, handle = found?.hit.kind === "handle" ? found.hit.handle.id : null;
     if (this.hovered && this.hovered !== layer) { this.hovered.focus.hovered = null; this.hovered.focus.hoveredHandle = null; this.hovered.redraw(); }
