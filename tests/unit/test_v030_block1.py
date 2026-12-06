@@ -50,7 +50,7 @@ REPO = Path(__file__).resolve().parents[2]
 
 def test_pyproject_version_and_windows_mt5_dependency():
     data = tomllib.loads((REPO / "pyproject.toml").read_text(encoding="utf-8"))
-    assert data["project"]["version"] == "0.3.0"
+    assert data["project"]["version"] == "0.3.1"
     deps = data["project"]["dependencies"]
     assert any("MetaTrader5" in d and "win32" in d for d in deps), deps
 
