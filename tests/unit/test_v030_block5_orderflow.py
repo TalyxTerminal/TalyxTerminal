@@ -396,7 +396,7 @@ def test_watchlist_over_200_rejected_and_200_allowed(tmp_path):
 
 
 def test_chart_red_lines_docs_and_ast_compliance():
-    """Zero 'mt5' strings, zero orderflow mockup refs, zero 'except Exception: pass', valid mql5 doc & GUIDE<=2500."""
+    """Zero 'mt5' strings (bar the MT5 symbol reader), zero orderflow mockup refs, zero 'except Exception: pass', valid mql5 doc & GUIDE<=2500."""
     chart_root = ROOT / "modules" / "chart"
     assert not (chart_root / "frontend" / "orderflow").exists(), "Temporary orderflow mockup directory must be deleted"
 
@@ -411,6 +411,10 @@ def test_chart_red_lines_docs_and_ast_compliance():
     guide_text = (chart_root / "GUIDE.md").read_text(encoding="utf-8")
     assert len(guide_text) <= 2500, f"GUIDE.md is {len(guide_text)} chars (> 2500)"
 
+    # 0.3.1 reads MT5 venue symbols (``MT5:<server>:<symbol>``) in pine/feed.py: Market owns the MT5 source and
+    # the chart only parses the prefix. A connector or a panel that names MT5 is still a red line, so every other
+    # file keeps the blanket ban.
+    mt5_readers = {chart_root / "backend" / "pine" / "feed.py"}
     mt5_hits: list[str] = []
     mock_hits: list[str] = []
     swallowed_hits: list[str] = []
@@ -418,7 +422,7 @@ def test_chart_red_lines_docs_and_ast_compliance():
         if not path.is_file() or path.suffix not in {".py", ".ts", ".tsx", ".json", ".md"}:
             continue
         text = path.read_text(encoding="utf-8", errors="ignore")
-        if re.search(r"mt5", text, re.I):
+        if re.search(r"mt5", text, re.I) and path not in mt5_readers:
             mt5_hits.append(str(path.relative_to(ROOT)))
         if re.search(r"orderflow/OrderFlow|chart\.orderflow", text):
             mock_hits.append(str(path.relative_to(ROOT)))
