@@ -60,14 +60,15 @@ def sample_target(source_entry, sample: str | None = None, identity=None) -> Tar
                 code = sample or "XAUUSD"
                 return Target({"instrumentId": "vi2_" + "0" * 32, "identityVersion": 2, "venueId": "FX",
                                "symbol": code, "displaySymbol": code, "assetClass": "precious_metal",
-                               "marketType": "spot", "calendarId": "FX_24_5", "adjustmentEligible": False}, [])
+                               "marketType": "spot", "contractOrientation": "none", "calendarId": "FX_24_5",
+                               "adjustmentEligible": False}, [])
             if market in SAMPLES:
                 code, calendar = SAMPLES[market]
                 code = sample or code
                 asset_class = asset_classes[0] if asset_classes else ("fx" if market == "FX" else "equity")
                 return Target({"instrumentId": "vi2_" + "0" * 32, "identityVersion": 2, "venueId": market,
                                "symbol": code, "displaySymbol": code, "assetClass": asset_class, "marketType": "spot",
-                               "calendarId": calendar,
+                               "contractOrientation": "none", "calendarId": calendar,
                                "adjustmentEligible": asset_class == "equity" and market in ADJUSTMENT_MARKETS}, [])
         for venue in scope.get("venues", []):
             listed = identity.search(sample or "BTC", venues=[venue], limit=1) if identity is not None else []
@@ -76,8 +77,8 @@ def sample_target(source_entry, sample: str | None = None, identity=None) -> Tar
             symbol = sample or "BTC/USDT"
             return Target({"instrumentId": "vi1_sample", "identityVersion": 1, "venueId": venue, "symbol": symbol,
                            "displaySymbol": symbol, "nativeId": symbol.replace("/", ""), "assetClass": "crypto",
-                           "marketType": "spot", "base": symbol.split("/")[0], "quote": symbol.split("/")[-1],
-                           "calendarId": "24_7"}, [])
+                           "marketType": "spot", "contractOrientation": "none", "base": symbol.split("/")[0],
+                           "quote": symbol.split("/")[-1], "calendarId": "24_7", "adjustmentEligible": False}, [])
     return None
 
 
@@ -427,11 +428,15 @@ class SourceAdmin:
             if row is not None:
                 kind = row["kind"]
                 if kind == "members":
-                    target = Target({"identityVersion": 2, "venueId": "US", "symbol": "^GSPC",
-                                     "assetClass": "index", "marketType": "spot", "calendarId": "XNYS"}, [])
+                    target = Target({"instrumentId": "vi2_" + "0" * 32, "identityVersion": 2, "venueId": "US",
+                                     "symbol": "^GSPC", "displaySymbol": "^GSPC",
+                                     "assetClass": "index", "marketType": "spot", "contractOrientation": "none",
+                                     "calendarId": "XNYS", "adjustmentEligible": False}, [])
                 else:
-                    target = Target({"identityVersion": 2, "venueId": "US", "symbol": "AAPL",
-                                     "assetClass": "equity", "marketType": "spot", "calendarId": "XNYS"}, [])
+                    target = Target({"instrumentId": "vi2_" + "0" * 32, "identityVersion": 2, "venueId": "US",
+                                     "symbol": "AAPL", "displaySymbol": "AAPL",
+                                     "assetClass": "equity", "marketType": "spot", "contractOrientation": "none",
+                                     "calendarId": "XNYS", "adjustmentEligible": True}, [])
                 return await source.research(source_id, target, kind)
         return await source.describe(source_id)
 

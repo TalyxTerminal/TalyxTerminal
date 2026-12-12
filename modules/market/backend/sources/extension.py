@@ -56,7 +56,7 @@ class ExtensionSource(Source):
         missing = result["emptyReason"] == "missing"
         return History(columns, None if result["next"] is None else int(result["next"]),
                        None if missing else result["emptyReason"],
-                       none=[(int(item["start"]), int(item["end"])) for item in result.get("none", [])],
+                       none=[(int(item["start"]), int(item["end"])) for item in (result.get("none") or [])],
                        missing=missing)
 
     async def configure(self, source_id: str, values: dict) -> dict:
