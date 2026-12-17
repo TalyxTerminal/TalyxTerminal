@@ -21,19 +21,21 @@ Interface labels are in **bold**; menus are written **Menu › Item**.
 
 ## 1. Install and start
 
-**Requirements.** 64-bit Windows and an internet connection. Plan disk space for Quant's research environment (about 1.1 GB), the optional deep-learning environment (1.5–4 GB) and the market data you download.
+**Requirements.** 64-bit Windows, or an Apple Silicon Mac with macOS 12 or later, and an internet connection. Plan disk space for the Python environment (Quant runs in the same unified Python 3.13 `.venv` as the rest of the app; extra packages such as PyTorch install separately) and the market data you download.
 
-**Install.** Download `TALYX-Setup-x64.exe` from the Releases page of `github.com/TalyxTerminal/TalyxTerminal` and run it. It installs for your Windows user only, without administrator rights, and adds Microsoft Edge WebView2 if it is missing (this needs an internet connection). Open TALYX from the Start menu or the desktop shortcut.
+**Install on Windows.** Download `TALYX-Setup-x64.exe` from the Releases page of `github.com/TalyxTerminal/TalyxTerminal` and run it. It installs for your Windows user only, without administrator rights, and adds Microsoft Edge WebView2 if it is missing (this needs an internet connection). Open TALYX from the Start menu or the desktop shortcut.
+
+**Install on macOS.** Download `TALYX-Setup-macOS-arm64.dmg` from the same Releases page, open it, drag TALYX into Applications and open it. TALYX is signed ad hoc rather than with an Apple Developer ID, so macOS blocks the first launch: allow it in **System Settings › Privacy & Security** with **Open Anyway**, or run `xattr -dr com.apple.quarantine /Applications/TALYX.app` first. Updates installed from inside TALYX do not ask again.
 
 **First start.** TALYX opens on **Home**: a world clock, your most recent workspace (or **New workspace**) and a **Community** card. Click **New workspace** to start with an empty layout, then add panels.
 
 **Quant's first run** downloads and prepares its Python environments: about 1.1 GB, roughly six minutes. Later runs reuse them.
 
-**The tray.** Closing the window sends TALYX to the system tray; work in open workspaces keeps running. Quit with **Settings › Exit TALYX** or from the tray menu. While TALYX is in the tray, reopen it from the tray icon: starting it again from the Start menu does not bring the window back in this version.
+**The tray.** Closing the window sends TALYX to the system tray (the menu bar on macOS); work in open workspaces keeps running. Quit with **Settings › Exit TALYX** or from the tray menu. While TALYX is in the tray, reopen it from the tray icon: starting it again from the Start menu (the Dock on macOS) does not bring the window back in this version.
 
-**Updates.** With **Settings › General › Tell me when a new version is out** on (the default), TALYX asks GitHub for the latest release at start and once a day; nothing about you is sent. A newer version shows a mark in the top bar. **Update** downloads the installer, verifies its SHA-256 checksum, closes TALYX, installs and reopens it, keeping your workspaces, data and settings. The first start of a new version shows its release notes once.
+**Updates.** With **Settings › General › Tell me when a new version is out** on (the default), TALYX asks GitHub for the latest release at start and once a day; nothing about you is sent. A newer version shows a mark in the top bar. **Update** downloads the update, verifies its SHA-256 checksum, closes TALYX, installs it (on macOS TALYX replaces its whole app bundle) and reopens it, keeping your workspaces, data and settings. The first start of a new version shows its release notes once.
 
-**Uninstall** from **Installed apps** in Windows Settings. Your data stays (see [Data and privacy](#9-data-and-privacy)).
+**Uninstall** from **Installed apps** in Windows Settings; on macOS, quit TALYX, remove the login item in **System Settings › General › Login Items** and drag `TALYX.app` from Applications to the Trash. Your data stays (see [Data and privacy](#9-data-and-privacy)).
 
 ## 2. Workspaces, panels and settings
 
@@ -178,7 +180,7 @@ Factors, models, allocations and strategies share one layout:
 
 ### Factors
 
-Write a formula with Qlib's operators plus `CSRank`, `CSZScore`, `CSDemean`, `IndRank` and `Neutralize`, on fields such as `$close`, and library values as `$lib.name`. Errors are marked in the formula; references to future data are refused. **To code** turns it into Python.
+Write a formula with Quant's formula operators plus `CSRank`, `CSZScore`, `CSDemean`, `IndRank` and `Neutralize`, on fields such as `$close`, and library values as `$lib.name`. Errors are marked in the formula; references to future data are refused. **To code** turns it into Python.
 
 A run takes 1–3 seconds once warm. **Work** shows Rank IC, overlap-adjusted t, long-short return after costs, turnover, coverage and correlation with the closest library item; group returns; IC decay over 1–20 holding days (click a day to use it); checks; and one day's cross-section with each name's inputs, value, rank and later return. **Results** has **Returns**, **IC**, **Industry**, **Style**, **Turnover**, **Costs**, **Event** and **Settings**, plus **On price** and **Values**. Run settings cover universe filters, holding days, trade delay, grouping, outliers, neutralisation (industry and log size by default), cost (5 bps by default) and the held-out period. **Use this run** builds a model or strategy from a run without publishing, or opens it in a notebook; **Publish** puts it in the library.
 
@@ -186,7 +188,7 @@ A run takes 1–3 seconds once warm. **Work** shows Rank IC, overlap-adjusted t,
 
 Ready-made: **LightGBM on Alpha158**, **LSTM on Alpha360**, **Ridge on the price styles**. The standard pipeline groups data, inputs (library factors, Alpha158, seven price styles, your own), processing, the label (a formula), the split (train, validation and test windows, expanding or rolling, retraining) and the algorithm (LightGBM, XGBoost, CatBoost, linear, DoubleEnsemble and others; 18 neural networks).
 
-**Check only** checks in seconds: samples per window, coverage, correlated inputs, look-ahead and memory, on a timeline of the windows. Give any setting several values to train a batch. The experiment table lists every training, by test Rank IC by default; select rows and **Combine** to average them. Training can take hours and needs TALYX open; after a restart it continues from the finished windows. Neural networks need the deep-learning environment (PyTorch for CPU, NVIDIA CUDA or Intel XPU), offered for install when you pick one.
+**Check only** checks in seconds: samples per window, coverage, correlated inputs, look-ahead and memory, on a timeline of the windows. Give any setting several values to train a batch. The experiment table lists every training, by test Rank IC by default; select rows and **Combine** to average them. Training can take hours and needs TALYX open; after a restart it continues from the finished windows. Neural networks need PyTorch (CPU, NVIDIA CUDA or Intel XPU), installed as an extra package in Quant's isolated overlay environment.
 
 ### Allocations
 
@@ -194,7 +196,7 @@ The standard pipeline takes an asset pool, an objective (equal weight, inverse v
 
 ### Strategies and backtests
 
-A strategy is Python using `q.Strategy` on the NautilusTrader engine. Ready-made: **Top N by signal**, **Rebalance to weights**, **One name on a signal**, **BTC breakout**, **Moving-average crossover**.
+A strategy is Python using `q.Strategy` on Quant's built-in Python strategy engine. Ready-made: **Top N by signal**, **Rebalance to weights**, **One name on a signal**, **BTC breakout**, **Moving-average crossover**.
 
 Run settings: capital, exchange conditions (leverage, margin, liquidation, stop triggers, position mode, where they apply), costs, **Fill at** (**Next bar open** by default, or **Next bar close**), shorting, benchmark, risk-free rate, finer bars for fills, limit-order fills and halted names. The default benchmark is SPY for US, CSI 300 for A shares, 02800.HK for Hong Kong, and buy-and-hold of the traded instrument for crypto; any symbol works. The risk-free rate defaults to the 13-week T-bill for US and Hong Kong, 4% a year for A shares and zero for crypto.
 
@@ -210,9 +212,9 @@ In **Run settings**, set where the held-out period starts. All normal runs then 
 
 ### Notebooks
 
-Notebooks work like JupyterLab, with a side panel for variables and the library, `input()`, `%debug` and ipywidgets, on the research environment (Python 3.12) or the deep-learning one. Main entry points: `q.data(...)` (bars for symbols, a research list or an index; split- and dividend-adjusted by default), `q.run(run_id)`, `q.backtest(...)` (recorded as a run of that strategy), `q.library.read(name)`, `q.model(name)`. Notebooks save a few seconds after you stop typing. **Extract to new object** turns selected cells into an object, and every run can be opened in a notebook. The kernel keeps running when you switch pages in the panel; closing the panel or workspace stops it, asking first if cells were running. Outputs over 2 MB are not saved.
+Notebooks work like JupyterLab, with a side panel for variables and the library, `input()`, `%debug` and ipywidgets, in the unified Python 3.13 environment. Main entry points: `q.data(...)` (bars for symbols, a research list or an index; split- and dividend-adjusted by default), `q.run(run_id)`, `q.backtest(...)` (recorded as a run of that strategy), `q.library.read(name)`, `q.model(name)`. Notebooks save a few seconds after you stop typing. **Extract to new object** turns selected cells into an object, and every run can be opened in a notebook. The kernel keeps running when you switch pages in the panel; closing the panel or workspace stops it, asking first if cells were running. Outputs over 2 MB are not saved.
 
-**Packages** (in the **…** menu) installs Python packages into the research (3.12) and strategy (3.13) environments without changing the versions TALYX ships, naming any conflict. Restart kernels to use them. Code shared by all objects goes in the common code folder (**Open common code**).
+**Packages** (in the **…** menu) installs extra Python packages into an isolated overlay environment on top of the unified Python 3.13 environment without changing the versions TALYX ships, naming any conflict. Restart kernels to use them. Code shared by all objects goes in the common code folder (**Open common code**).
 
 ### The library
 
@@ -310,7 +312,7 @@ A module declares its actions, data streams, settings and panels in Python; TALY
 
 ## 9. Data and privacy
 
-There is no TALYX account. The installed application keeps everything in `%LOCALAPPDATA%\TALYX\Data`:
+There is no TALYX account. The installed application keeps everything in `%LOCALAPPDATA%\TALYX\Data` on Windows and `~/Library/Application Support/TALYX/Data` on macOS:
 
 | What | Folder under `Data` |
 |---|---|
@@ -321,11 +323,13 @@ There is no TALYX account. The installed application keeps everything in `%LOCAL
 | Agent skills | `module-files\agent\skills\` |
 | Modules you installed or wrote (their code; their data is in `modules\<module>\` above, and uninstalling a module removes only its code) | `installed-modules\` |
 
-**Keys** for data sources, AI providers, search, notification channels, and external signal channels are kept in Windows Credential Manager, not in files or configuration migration archives; TALYX only shows whether one is set.
+The table uses Windows separators; on macOS the same folders sit under the data folder above with `/`.
 
-**What leaves your computer**: requests to the data sources you enable (through your Windows proxy settings); the update check to GitHub, if on; your messages and what Agent reads to answer them, to the model provider you chose, and searches to the search service; outbound notification channel deliveries; outbound WebSocket and SSE external signal connections you configure; the contact e-mail sent to the SEC. Inbound external signal webhooks listen only on `127.0.0.1` unless you separately run your own tunnel.
+**Keys** for data sources, AI providers, search, notification channels, and external signal channels are kept in Windows Credential Manager (the login Keychain on macOS), not in files or configuration migration archives; TALYX only shows whether one is set.
 
-**Configuration migration and upgrades**: **Settings › General › Configuration migration** exports and imports workspaces, settings, channel skeletons, and module configurations as a portable ZIP archive without exporting credentials or caches, backing up your existing configuration automatically before importing. Upgrades convert your data to the new format and keep it. An older version does not open data written by a newer one; it says so and leaves the data untouched. Uninstalling keeps `Data`; to remove everything, delete that folder and TALYX's entries in Credential Manager.
+**What leaves your computer**: requests to the data sources you enable (through your system proxy settings); the update check to GitHub, if on; your messages and what Agent reads to answer them, to the model provider you chose, and searches to the search service; outbound notification channel deliveries; outbound WebSocket and SSE external signal connections you configure; the contact e-mail sent to the SEC. Inbound external signal webhooks listen only on `127.0.0.1` unless you separately run your own tunnel.
+
+**Configuration migration and upgrades**: **Settings › General › Configuration migration** exports and imports workspaces, settings, channel skeletons, and module configurations as a portable ZIP archive without exporting credentials or caches, backing up your existing configuration automatically before importing. Upgrades convert your data to the new format and keep it. An older version does not open data written by a newer one; it says so and leaves the data untouched. Uninstalling keeps `Data`; to remove everything, delete that folder and TALYX's entries in Credential Manager (the Keychain on macOS).
 
 ## 10. Getting help
 

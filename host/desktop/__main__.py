@@ -2,10 +2,13 @@
 
 import argparse
 import atexit
+import contextlib
 import gc
+import logging
 import os
 import shutil
 import subprocess
+import sys
 import time
 from pathlib import Path
 from urllib.error import URLError
@@ -22,6 +25,10 @@ from .instance import DesktopActivation, DesktopInstance, HostAlreadyRunning, Ho
 
 def main(on_ready=None):
     enable_per_monitor_dpi()
+    if sys.platform == "darwin":
+        # The macOS desktop keeps no console: login.py and the LaunchAgent send stdout/stderr to the data root's
+        # desktop.log, so the shell's own messages go there too (Windows keeps its console-less silence).
+        logging.basicConfig(level=logging.INFO, format="%(asctime)s desktop %(levelname)s %(name)s: %(message)s")
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--ui-url", help="Use an already running UI server")
     parser.add_argument("--frontend-port", type=int, default=5173)
@@ -85,7 +92,7 @@ def main(on_ready=None):
                     ],
                     cwd=ROOT / "web",
                     env={**os.environ, "TALYX_DEV_BACKEND": f"http://127.0.0.1:{args.backend_port}"},
-                    creationflags=subprocess.CREATE_NO_WINDOW,
+                    **({"creationflags": subprocess.CREATE_NO_WINDOW} if sys.platform == "win32" else {"start_new_session": True}),
                 )
                 job = Job(frontend)
                 deadline = time.monotonic() + 60
@@ -106,11 +113,47 @@ def main(on_ready=None):
         raise SystemExit(desktop.run(args.workspace_id, on_ready=on_ready))
     finally:
         if job:
+            job.terminate()
             job.close()
         if frontend:
             frontend.wait(timeout=30)
         desktop_lock.close()
 
 
+def _flush_output() -> None:
+    """Flush logging handlers and standard streams before os._exit skips interpreter shutdown."""
+    for handler in logging.getLogger().handlers:
+        with contextlib.suppress(Exception):
+            handler.flush()
+    for stream in (sys.stdout, sys.stderr):
+        if stream is not None:
+            with contextlib.suppress(Exception):
+                stream.flush()
+
+
+def run_main(on_ready=None):
+    """Run the desktop to completion, then leave the process with its exit code.
+
+    On macOS a pywebview JS API call runs on a non-daemon worker thread and returns its result through
+    `window.evaluate_js`. Quitting destroys the window while such a reply can still be in flight, and the
+    destroyed WKWebView never calls the completion handler: that worker then waits on a semaphore forever and
+    interpreter shutdown waits on the worker. `main` has already closed the windows, removed the tray, closed
+    the bridge, reaped the backend, terminated the Vite job and released the desktop lock, so leave through
+    `os._exit` on macOS instead of letting `_Py_Finalize` join pywebview's bridge threads. Other platforms keep
+    the ordinary SystemExit path (the launcher reports failures around it).
+    """
+    try:
+        main(on_ready=on_ready)
+    except SystemExit as exc:
+        code = exc.code if isinstance(exc.code, int) else (1 if exc.code else 0)
+    else:
+        code = 0
+    if sys.platform == "darwin":
+        _flush_output()
+        os._exit(code)
+    else:
+        raise SystemExit(code)
+
+
 if __name__ == "__main__":
-    main()
+    run_main()

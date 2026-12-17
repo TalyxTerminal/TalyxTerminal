@@ -16,6 +16,7 @@ from talyx_sdk import ContractError
 from talyx_sdk.i18n import t
 
 from . import changes, edit_files
+from .redaction import clean_details
 from .run_store import compact_progress
 from .runtime import ACTIVITY_RUN, call_attribution, current_task_activity
 
@@ -140,7 +141,7 @@ class WorkRecords:
                 else {"callId": previous.get("callId"), "callOrigin": previous.get("callOrigin")}
             )
         if kind == "qrun" and record.get("failure") and (record.get("error") or {}).get("code") == "internal_error":
-            record["failure"] = {**record["failure"], "internalDetails": record["error"]["details"]}
+            record["failure"] = {**record["failure"], "internalDetails": clean_details(record["error"]["details"])}
         changes.remember(db, kind, previous, record)
         db.execute("INSERT OR REPLACE INTO records VALUES (?,?,?)", (kind, record["id"], encoded(record)))
         return previous, self.triggers.record(db, kind, record, previous)
