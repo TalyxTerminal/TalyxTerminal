@@ -105,6 +105,7 @@ function makeRealLayerHarness(options: {
 
   const layer = new DrawingLayer({
     timeMap: () => timeMap,
+    originRow: () => 0,
     geometryBars: () => geomBars,
     colors: COLORS,
     formatTime: t => String(t),

@@ -23,7 +23,7 @@ export interface Projection { source: "close" | "ohlc"; boxSize?: number | null;
 
 export interface Appearance {
   up?: string; down?: string; borderUp?: string; borderDown?: string; wickUp?: string; wickDown?: string;
-  background?: string; vertGrid?: boolean; horzGrid?: boolean; watermark?: boolean;
+  background?: string; vertGrid?: boolean; horzGrid?: boolean;
 }
 
 export interface FootprintSettings {
@@ -169,7 +169,7 @@ export interface Routes {
   "/charts/undo": [{ chartId: string; syncChartIds?: string[] }, ChartMutationState];
   "/charts/redo": [{ chartId: string; syncChartIds?: string[] }, ChartMutationState];
   "/charts/save": [{ charts: { chartId: string; revision: number }[] }, Empty];
-  "/charts/backfill": [{ chartId: string; to?: number; bars?: number }, { loaded: number; reachedStart: boolean; limitReached: boolean }];
+  "/charts/backfill": [{ chartId: string; to?: number; bars?: number; after?: number; ahead?: number }, { loaded: number; reachedStart: boolean; limitReached: boolean; hasMoreAfter?: boolean }];
   /** The visible range for indicators that read it: first and last visible bar times, or the newest `bars` while the
       right edge is on the newest bar, plus empty bar slots visible to the right of the last bar. */
   "/charts/view": [{ chartId: string; left: number; right: number; rightMargin?: number } | { chartId: string; bars: number; rightMargin?: number }, Empty];
@@ -212,7 +212,16 @@ export interface MarketProblem { program?: string | null; code: string; message:
 
 export type ChartItem =
   | { type: "document"; revision: number; document: ChartDocument; drawingGroup: string; canUndo: boolean; canRedo: boolean }
-  | ({ type: "bars"; op: "replace" | "append" | "splice"; replay: boolean; start?: number; priceFormat?: PriceFormat; hasMoreBefore?: boolean; limitReached?: boolean; partial?: boolean; windowRows?: number; boxSize?: number | null } & BarColumnsItem)
+  /** A window change. `prepend` carries a whole page of newly loaded older rows and is never split (a page is one bridge
+      frame); `append` adds newer rows; `replace` opens a series, a projection or a non-monotonic recovery; `splice`
+      revises the tail from `start`. Only a split replace carries `windowRows` (the whole window's row count, added by the
+      emitter); only a prepend carries `dropAfter` and only an append `dropBefore` — see the doc comments on them. */
+  | ({ type: "bars"; op: "replace" | "append" | "prepend" | "splice"; replay: boolean; start?: number; priceFormat?: PriceFormat; hasMoreBefore?: boolean; hasMoreAfter?: boolean; limitReached?: boolean; partial?: boolean; windowRows?: number; boxSize?: number | null;
+      /** A `prepend`: rows the sliding resident budget evicted from the newest end in the same step (0 normally). The
+          window becomes `prepend rows + old rows - dropAfter`; the item's flags are the state after the step. */
+      dropAfter?: number;
+      /** An `append`: rows the sliding resident budget evicted from the oldest end in the same step (0 normally). */
+      dropBefore?: number } & BarColumnsItem)
   | { type: "price_format"; priceFormat: PriceFormat }
   | { type: "update"; replay: boolean; bar: { time: number; closeTime: number; open: number; high: number; low: number; close: number; volume: number | null } }
   | { type: "status"; state: MarketState; problem: MarketProblem | null; since: number; delayMinutes?: number | null }

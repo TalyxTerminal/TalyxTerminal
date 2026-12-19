@@ -439,6 +439,7 @@ describe("Wave 2 Block 2C regressions", () => {
       getType: () => "candles",
       getBox: () => null,
       getApplied: () => bars.time.length,
+      getOrigin: () => 0,
       getPricePaneHeight: () => 200,
       setAutoScale: vi.fn(),
     });

@@ -43,6 +43,9 @@ export interface DrawingFocus {
 
 export interface DrawingLayerContext {
   timeMap(): TimeMap;
+  /** ChartView's origin: the global row of the engine's logical 0. A drawing is placed and projected through it both
+      ways, so a pixel round trip is exact whatever the axis carries. */
+  originRow(): number;
   /** Bars as objects, built only when a drawing reads them (regression, anchored VWAP, volume profile, ranges). */
   geometryBars(): readonly GeometryBar[];
   formatTime(time: number): string;
@@ -171,12 +174,16 @@ export class DrawingLayer implements ISeriesPrimitive<number> {
   get height(): number { try { return this.series ? this.series.getPane().getHeight() : 0; } catch { return 0; } }
   barSpacing(): number { return this.chart.timeScale().options().barSpacing; }
 
+  /** Bar row of a time as the engine's logical position (row minus the origin): the same space as `logicalAt`. */
   toLogical(time: number): number | null {
-    return this.context.timeMap().toLogical(time);
+    const row = this.context.timeMap().toLogical(time);
+    return row === null ? null : row - this.context.originRow();
   }
 
+  /** The furthest logged calendar bar (or the continuous future) as the engine's logical position. */
   maxLogical(): number | null {
-    return this.context.timeMap().maxLogical();
+    const max = this.context.timeMap().maxLogical();
+    return max === null ? null : max - this.context.originRow();
   }
 
   logicalAt(x: number): number | null {
@@ -188,19 +195,19 @@ export class DrawingLayer implements ISeriesPrimitive<number> {
   }
 
   timeAtLogical(logical: number, clamped = false): number | null {
-    const map = this.context.timeMap();
-    return clamped ? map.toTimeClamped(logical) : map.toTime(logical);
+    const map = this.context.timeMap(), row = logical + this.context.originRow();
+    return clamped ? map.toTimeClamped(row) : map.toTime(row);
   }
 
   snapTimeAtLogical(logical: number, clamped = false): number | null {
-    const map = this.context.timeMap();
-    return clamped ? map.snapTimeClamped(logical) : map.snapTime(logical);
+    const map = this.context.timeMap(), row = logical + this.context.originRow();
+    return clamped ? map.snapTimeClamped(row) : map.snapTime(row);
   }
 
   toPixel(point: Point): OverlayPixelPoint | null {
-    const logical = this.context.timeMap().toLogical(point.time);
-    if (logical === null) return null;
-    const x = logicalToX(this.chart.timeScale(), logical), y = this.series.priceToCoordinate(point.price);
+    const row = this.context.timeMap().toLogical(point.time);
+    if (row === null) return null;
+    const x = logicalToX(this.chart.timeScale(), row - this.context.originRow()), y = this.series.priceToCoordinate(point.price);
     return x === null || y === null ? null : { x, y };
   }
 
@@ -211,16 +218,17 @@ export class DrawingLayer implements ISeriesPrimitive<number> {
     if (exact !== null) return { pixel: exact, exact: true };
     const y = this.series.priceToCoordinate(point.price);
     if (y === null) return null;
-    const map = this.context.timeMap();
+    const map = this.context.timeMap(), origin = this.context.originRow();
     const projected = map.toLogicalProjected(point.time);
     if (projected === null) return null;
+    const logical = projected.logical - origin;
     const scale = this.chart.timeScale();
-    let x = logicalToX(scale, projected.logical);
+    let x = logicalToX(scale, logical);
     if (x === null) {
-      const maxLogical = map.maxLogical();
+      const maxRow = map.maxLogical(), maxLogical = maxRow === null ? null : maxRow - origin;
       const baseX = maxLogical !== null && Number.isFinite(maxLogical) ? logicalToX(scale, maxLogical) : null;
       if (baseX !== null && maxLogical !== null) {
-        x = baseX + (projected.logical - maxLogical) * this.barSpacing();
+        x = baseX + (logical - maxLogical) * this.barSpacing();
       } else {
         x = this.width + 2;
       }
@@ -232,7 +240,7 @@ export class DrawingLayer implements ISeriesPrimitive<number> {
   fromPixel(x: number, y: number): Point | null {
     const logical = this.chart.timeScale().coordinateToLogical(x), price = this.series.coordinateToPrice(y);
     if (logical === null || price === null) return null;
-    const time = this.context.timeMap().snapTime(logical);
+    const time = this.context.timeMap().snapTime(logical + this.context.originRow());
     return time === null ? null : { time, price };
   }
 
@@ -240,7 +248,7 @@ export class DrawingLayer implements ISeriesPrimitive<number> {
   fromPixelClamped(x: number, y: number): Point | null {
     const logical = this.chart.timeScale().coordinateToLogical(x), price = this.series.coordinateToPrice(y);
     if (logical === null || price === null) return null;
-    const time = this.context.timeMap().snapTimeClamped(logical);
+    const time = this.context.timeMap().snapTimeClamped(logical + this.context.originRow());
     return time === null ? null : { time, price };
   }
 
@@ -248,7 +256,7 @@ export class DrawingLayer implements ISeriesPrimitive<number> {
   barAt(x: number): GeometryBar | null {
     const logical = this.chart.timeScale().coordinateToLogical(x);
     if (logical === null) return null;
-    const index = Math.round(logical), bars = this.context.geometryBars();
+    const index = Math.round(logical) + this.context.originRow(), bars = this.context.geometryBars();
     return index >= 0 && index < bars.length ? bars[index] : null;
   }
   priceToY(price: number): number | null { return this.series.priceToCoordinate(price); }
@@ -440,7 +448,7 @@ export class DrawingLayer implements ISeriesPrimitive<number> {
     if (drawing.tool === "anchored_vwap") {
       const curve = (base.anchoredVwap ?? []).flatMap(point => {
         if (point.value === null) return [];
-        const x = scale.logicalToCoordinate(point.dataIndex as Logical), y = this.series.priceToCoordinate(point.value);
+        const x = scale.logicalToCoordinate((point.dataIndex - this.context.originRow()) as Logical), y = this.series.priceToCoordinate(point.value);
         return x === null || y === null ? [] : [{ x, y }];
       });
       runtime.projectedCurve = curve;
@@ -459,10 +467,14 @@ export class DrawingLayer implements ISeriesPrimitive<number> {
     const result = runtime.regression;
     if (result) {
       const range = scale.getVisibleLogicalRange();
-      const end = result.settings.extendRight && range ? Math.max(result.toIndex, Math.ceil(range.to)) : result.toIndex;
+      // The regression is computed over bar rows; the range on screen is logical, so its extension is converted.
+      const end = result.settings.extendRight && range
+        ? Math.max(result.toIndex, Math.ceil(range.to) + this.context.originRow())
+        : result.toIndex;
       const segment = (offset: number): [OverlayPixelPoint, OverlayPixelPoint] | null => {
-        const startX = scale.logicalToCoordinate(result.fromIndex as Logical);
-        const endX = scale.logicalToCoordinate(end as Logical);
+        const origin = this.context.originRow();
+        const startX = scale.logicalToCoordinate((result.fromIndex - origin) as Logical);
+        const endX = scale.logicalToCoordinate((end - origin) as Logical);
         const startY = this.series.priceToCoordinate(regressionValueAt(result, result.fromIndex) + offset);
         const endY = this.series.priceToCoordinate(regressionValueAt(result, end) + offset);
         if (startX === null || endX === null || startY === null || endY === null) return null;

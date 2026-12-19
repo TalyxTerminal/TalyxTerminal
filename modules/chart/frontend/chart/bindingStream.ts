@@ -13,10 +13,17 @@ import type { ChartDocument, ChartState } from "../wire";
 import { isDrawingVisibleOnTimeframe } from "./timeframes";
 import { keepsCenterOnTimeframe, visibleCenterTime } from "./timeframeCenter";
 import type { FeedEvent } from "../feed";
+import type { HistoryRange } from "./bindingHistory";
+
 
 export interface PendingFeedBatch {
   replace: boolean;
   bars: boolean;
+  /** Rows the frame inserted at the oldest end, removed from there, or removed from the newest end (a prepend page and
+      the sliding budget's evictions). The view shifts its window by these before following the rows that were added. */
+  prepended: number;
+  droppedBefore: number;
+  droppedAfter: number;
   format: boolean;
   indicators: Map<string, { rebuild: boolean; drawings: boolean; from: number }>;
   comparisons: Map<string, { replace: boolean; from: number }>;
@@ -26,6 +33,9 @@ export function createPendingFeedBatch(): PendingFeedBatch {
   return {
     replace: false,
     bars: false,
+    prepended: 0,
+    droppedBefore: 0,
+    droppedAfter: 0,
     format: false,
     indicators: new Map(),
     comparisons: new Map(),
@@ -36,7 +46,12 @@ export function createPendingFeedBatch(): PendingFeedBatch {
 export function recordFeedEvent(pending: PendingFeedBatch, event: FeedEvent): void {
   if (event.kind === "bars") {
     if (event.replace) pending.replace = true;
-    else pending.bars = true;
+    // A prepend is a pure shift of the rows already held: it is applied through barsShifted only. Setting bars here would
+    // make flushBars see rows it has not applied and rebuild the whole window, which the two-sided window exists to avoid.
+    else if (!(event.prepended ?? 0)) pending.bars = true;
+    pending.prepended += event.prepended ?? 0;
+    pending.droppedBefore += event.droppedBefore ?? 0;
+    pending.droppedAfter += event.droppedAfter ?? 0;
   } else if (event.kind === "format") {
     pending.format = true;
   } else if (event.kind === "indicator") {
@@ -237,7 +252,7 @@ export interface FeedFlushHost {
   readonly keepCenterAt: number | null;
   setKeepCenter?(time: number | null): void;
   clearKeepCenter(): void;
-  fetchOlder?(range: { to: number } | { bars: number }): void;
+  fetchOlder?(range: HistoryRange): void;
   readonly series: BindingSeriesManager;
   documentChanged(chart: ChartState): void;
   scaleStale(): boolean;
@@ -256,17 +271,25 @@ export interface FeedFlushHost {
   clearLabelHover?(): void;
 }
 
-/** Apply one coalesced frame of document + feed events to ChartView, indicators, comparisons, overlays, and order flow. */
-export function flushFeedBatch(host: FeedFlushHost, pending: PendingFeedBatch, document: ChartState | null): void {
+/** Apply one coalesced frame of document + feed events to ChartView, indicators, comparisons, overlays, and order flow.
+    Returns false when the frame was held: the window it would place is still arriving in stream pieces. */
+export function flushFeedBatch(host: FeedFlushHost, pending: PendingFeedBatch, document: ChartState | null): boolean {
+  const feed = chartEntry(host.chartId).feed;
+  // A window bigger than one stream frame arrives as a replace of its first rows and appends of the rest
+  // (backend streams.split). That replace ends in the middle of the window, so placing the view against it
+  // restores a slot whose bars are not loaded yet: the engine keeps the range (it does not clamp a range past
+  // the data), the view ends up beyond the window's last bar, and every following piece drags it further by
+  // its rows — the chart jumps while the user scrolls history. Hold the frame until the whole window is on
+  // the feed, then set it once; the caller keeps the batch and flushes it again when the rest arrives.
+  if (feed.loaded && !feed.completeWindow) return false;
   const { replace, bars, format, indicators, comparisons } = pending;
   const drawingsChanged = [...indicators.values()].some(change => change.rebuild || change.drawings);
   if (replace || drawingsChanged) host.clearLabelHover?.();
   const viewBefore = host.view;
   if (document) host.documentChanged(document);
-  const feed = chartEntry(host.chartId).feed;
   if (!host.view) {
     if (replace && host.document && host.futureFor === host.document.series.seriesId) host.build();
-    return;
+    return true;
   }
   const syncCalendarAfterReplace = () => {
     if (!host.document || host.document.instrument.calendarId === "24_7" || !feed.bars.time.length) return;
@@ -284,7 +307,7 @@ export function flushFeedBatch(host: FeedFlushHost, pending: PendingFeedBatch, d
     if (!awaitingBackfill) host.backfilling = false;
     syncCalendarAfterReplace();
     if (feed.bars.time.length > 0) host.onBarsReplaced();
-    return;
+    return true;
   }
   if (replace && host.scaleStale()) {
     const hasBars = feed.bars.time.length > 0;
@@ -307,12 +330,17 @@ export function flushFeedBatch(host: FeedFlushHost, pending: PendingFeedBatch, d
       host.onBarsReplaced();
     }
     syncCalendarAfterReplace();
-    return;
+    return true;
   }
   if (replace) {
     // A new window: every series is set again in this one pass (Lightweight Charts keeps per-series caches keyed by
     // bar index; a series left with the old indexes is read at positions it no longer has).
     const hasBars = feed.bars.time.length > 0;
+    // Market's first page for a newly switched series can be empty while it warms up: an empty window has nothing to
+    // show and would blank the chart the view is keeping until the real one arrives.
+    if (!hasBars && host.keepCenterAt !== null && host.fetchOlder) {
+      return true;
+    }
     const readyWindow = hasBars && !feed.partial;
     const docSeriesId = host.document?.series.seriesId ?? "";
     const seriesChanged = readyWindow && host.barsSeries !== docSeriesId;
@@ -330,6 +358,21 @@ export function flushFeedBatch(host: FeedFlushHost, pending: PendingFeedBatch, d
     });
     const pendingCenter = readyWindow && !seriesChanged && !brickChanged ? host.keepCenterAt : null;
     const center = keepCenter ? (host.keepCenterAt ?? visibleCenterTime(host.view)) : pendingCenter;
+    // The place to keep is older than this window (a timeframe switch deep in history opens on the newest bars; the rest
+    // is paged in by fetchOlder). The chart stays on the window it has, under the loading pill, until the backfill
+    // reaches the place: applying each intermediate page would hop the view through history page by page.
+    if (center !== null && readyWindow && center < feed.bars.time[0] && feed.hasMoreBefore && !feed.limitReached
+      && host.fetchOlder) {
+      host.setKeepCenter?.(center);
+      if (!host.backfilling) host.fetchOlder({ to: center });
+      syncCalendarAfterReplace();
+      return true;
+    }
+    // A filling page of the new series (Market's first answer while it builds the window) is not the place the view
+    // keeps: the full window decides it, so the tiny page neither moves the view nor flashes on the way.
+    if (!readyWindow && feed.partial && host.keepCenterAt !== null && host.fetchOlder) {
+      return true;
+    }
     host.view.setFormat(host.format());
     host.view.setBars(feed.bars, feed.boxSize);
     let centered = false;
@@ -356,7 +399,8 @@ export function flushFeedBatch(host: FeedFlushHost, pending: PendingFeedBatch, d
       host.partialSeriesId = "";
       if (!awaitingBackfill) host.clearKeepCenter();
     }
-    host.backfilling = false;
+    // The history request owns this flag: it is cleared when the response settles (fetchOlderHistory), never here, or a
+    // replace arriving mid-request would let a second backfill start beside the first.
     if (awaitingBackfill && center !== null) host.fetchOlder?.({ to: center });
     syncCalendarAfterReplace();
     host.series.rebuildAllIndicators();
@@ -366,13 +410,20 @@ export function flushFeedBatch(host: FeedFlushHost, pending: PendingFeedBatch, d
     host.showFocus();
     host.resendView();
     if (hasBars) host.onBarsReplaced();
-  } else if (bars) {
-    host.view.barsChanged();
-    if (feed.bars.time.length) host.ensureFutureCoverage?.(feed.bars.time[feed.bars.time.length - 1]);
-    if (effectiveCutoff(chartEntry(host.chartId)) !== null) {
-      host.syncEventMarks(true);
-      host.syncResearch(false);
-      host.showDrawings?.();
+  } else {
+    // A prepend or a sliding-budget drop moves every row index in place; the view shifts its window to the same bars first,
+    // then follows the rows that were actually added, so a page older than the window never sets the series again (T2).
+    if (pending.prepended || pending.droppedBefore || pending.droppedAfter) {
+      host.view.barsShifted(pending.prepended, pending.droppedBefore, pending.droppedAfter);
+    }
+    if (bars) {
+      host.view.barsChanged();
+      if (feed.bars.time.length) host.ensureFutureCoverage?.(feed.bars.time[feed.bars.time.length - 1]);
+      if (effectiveCutoff(chartEntry(host.chartId)) !== null) {
+        host.syncEventMarks(true);
+        host.syncResearch(false);
+        host.showDrawings?.();
+      }
     }
   }
   if (format && !replace) host.view.setFormat(host.format());
@@ -392,4 +443,5 @@ export function flushFeedBatch(host: FeedFlushHost, pending: PendingFeedBatch, d
     if (change.replace) existing.view.all();
     else existing.view.changed(change.from);
   }
+  return true;
 }

@@ -136,6 +136,7 @@ class ReplayFeed:
         self.status = None
         self.realtime = True
         self.has_more_before = getattr(base, "has_more_before", False)
+        self.has_more_after = False
         self.limit_reached = getattr(base, "limit_reached", False)
         self.listeners: list = []
         self.users = 0
