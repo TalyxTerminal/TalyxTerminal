@@ -1,15 +1,13 @@
-"""Comprehensive backend tests for Chart v0.3.9 unlimited history & 50,000-bar sliding window.
+"""Backend tests for features integrated from upstream v0.3.90 into main's 100,000-bar
+sliding resident window:
 
-Covers:
-- 50,000-bar sliding left/right pagination with right-trim & left-trim
-- One-step deep-history jump (with warmup, without stepping backward from today)
-- Smooth re-attach on right-edge drag (retaining 50k window) vs explicit jump_latest (shared live 10k)
-- Historical feed lifecycle (wait_whole, retry, chart_summary seriesId@chartId, read_data hasMoreAfter/last)
-- Dual-chart same-symbol isolation for request.security + PointsFeed (zero contamination on live chart/alert)
-- Anchored VWAP pre-window prefix accuracy (< 1e-9 vs direct), missing-volume parity, Heikin Ashi, revision cache invalidation
-- Deep-history Replay start, TF switch, >cap step extension with bounded memory & lockstep caches
-- Renko pinned box_size across private sliding feed switch
-- 50,000-bar streaming export via FileRef + GET /charts/export/{download_id} (no 16 MiB inline base64)
+- Scoped request.security / PointsFeed isolation for historical windows
+- Anchored VWAP pre-window prefix accuracy, missing-volume parity, Heikin Ashi, revision cache
+- Renko pinned box_size across the switch to a private extended feed
+- FileRef streaming export + GET /charts/export/{download_id}
+- Pine series snapshot / writer drain resilience and scoped secondary feeds
+- ProjectedFeed re-seed when its base left-trims at the cap
+- Native derived bounded reads: far backward jump restart + replay range extension
 """
 from __future__ import annotations
 
@@ -20,7 +18,7 @@ from types import SimpleNamespace
 
 from fastapi.testclient import TestClient
 
-from modules.chart.backend import actions, avwap, routes
+from modules.chart.backend import avwap, routes
 from modules.chart.backend.app import ChartApp
 from modules.chart.backend.derived import PointsFeed
 from modules.chart.backend.document import COMMANDS
@@ -30,10 +28,7 @@ from modules.chart.backend.wire import (
     Backfill,
     ChartCommit,
     ChartCreate,
-    ChartTarget,
     ExportChart,
-    ReplayStart,
-    ReplayStep,
 )
 from tests.unit.chart.fake_market import BTC, ETH, FakeMarket, series_of
 
@@ -90,145 +85,6 @@ async def wait_new_session(market: FakeMarket, prev_count: int):
             return market.sessions[-1]
         await asyncio.sleep(0.01)
     raise AssertionError(f"Expected new session after {prev_count}, got {len(market.sessions)}")
-
-
-def test_50k_sliding_window_left_right_smooth_reattach_and_jump_latest(tmp_path):
-    """Slide left past 50k (right-trim + detach), slide right (left-trim + smooth re-attach retaining 50k),
-    and click jump_latest to cleanly return to the shared live 10k feed."""
-    async def main_concurrent():
-        market = FakeMarket()
-        all_rows = make_rows(65_000, start_ms=BASE_TS)
-        market.older = all_rows
-        app = ChartApp(market, tmp_path / "data2", tmp_path / "indicators2")
-        state = await app.create_chart("w1", ChartCreate(instrumentId=BTC["instrumentId"], timeframe="1m"))
-        cid = state["chartId"]
-        reader = Reader(await app.chart_stream("w1", cid))
-        live_session = await market.session(BTC["instrumentId"])
-        live_session.replace(all_rows[-10_000:], has_more_before=True)
-        live_session.status("live")
-        first = await reader.until(lambda x: x["type"] == "bars" and x["op"] == "replace")
-        assert len(first["time"]) == 10_000
-        assert first["hasMoreBefore"] is True
-        assert first["hasMoreAfter"] is False
-
-        prev_n = len(market.sessions)
-        bf_task = asyncio.create_task(app.backfill("w1", Backfill(chartId=cid, bars=45_000)))
-        priv_session = await wait_new_session(market, prev_n)
-        priv_session.replace(all_rows[-10_000:], has_more_before=True)
-        res_left = await bf_task
-
-        assert res_left["loaded"] == 45_000
-        assert res_left["limitReached"] is False
-        assert res_left["hasMoreAfter"] is True
-        assert priv_session.closed is True  # detached from live market.session when right-trimmed
-
-        flow = app.flow("w1", cid)
-        feed = flow.feed.raw
-        assert len(feed.columns["time"]) == 50_000
-        assert feed.columns["time"][0] == all_rows[10_000]["time"]
-        assert feed.columns["time"][-1] == all_rows[59_999]["time"]
-        assert feed.has_more_before is True
-        assert feed.has_more_after is True
-        assert feed._historical is True
-
-        # Historical feed lifecycle checks: wait_whole succeeds immediately; retry(force=False) does NOT subscribe!
-        await feed.wait_whole()
-        sessions_before = len(market.sessions)
-        assert await feed.retry(force=False) is False
-        assert len(market.sessions) == sessions_before
-        assert await feed.retry(force=True) is True
-        assert len(market.sessions) == sessions_before  # refreshed via read_series, zero live session!
-
-        # chart_summary resolves seriesId@chartId, and read_data exposes window.last + window.hasMoreAfter.
-        summary = actions.chart_summary(app, app.charts.entry("w1", cid), "w1")
-        assert summary["status"]["state"] == "live"
-        call_ctx = SimpleNamespace(workspace_id="w1")
-        data = await actions.read_data(app, {"chartId": cid, "limit": 5}, call_ctx)
-        assert data["window"]["bars"] == 50_000
-        assert data["window"]["hasMoreAfter"] is True
-        assert data["window"]["last"] == actions.iso(all_rows[59_999]["time"])
-
-        # Slide forward back to live -> smooth re-attach retains 50k window (NEVER truncates back to 10k!).
-        prev_n = len(market.sessions)
-        fwd_task = asyncio.create_task(app.backfill("w1", Backfill(chartId=cid, bars=10_000, direction="forward")))
-        reattach_session = await wait_new_session(market, prev_n)
-        res_fwd = await fwd_task
-        assert res_fwd["loaded"] == 5_000
-        assert res_fwd["hasMoreAfter"] is False
-        assert res_fwd["reattached"] is True
-        assert len(feed.columns["time"]) == 50_000
-        assert feed.columns["time"][-1] == all_rows[-1]["time"]
-
-        # Live session sends its 10k replace + 1 new bar: must keep 50k window, NOT truncate to 10k!
-        new_bar = make_rows(1, start_ms=all_rows[-1]["time"] + MINUTE)[0]
-        reattach_session.replace([*all_rows[-9_999:], new_bar], has_more_before=True)
-        for _ in range(100):
-            if feed.columns["time"][-1] == new_bar["time"]:
-                break
-            await asyncio.sleep(0.02)
-        assert len(feed.columns["time"]) == 50_000
-        assert feed.columns["time"][-1] == new_bar["time"]
-        assert feed.has_more_after is False
-        assert feed._historical is False
-
-        # Explicit jump_latest switches cleanly back to shared live 10k feed.
-        prev_n = len(market.sessions)
-        jl_task = asyncio.create_task(app.jump_latest("w1", ChartTarget(chartId=cid)))
-        # Live shared feed was released when switching to private feed, so jump_latest opens a new live session.
-        shared_session = await wait_new_session(market, prev_n)
-        shared_session.replace(all_rows[-10_000:], has_more_before=True)
-        jl_res = await jl_task
-        assert jl_res["switched"] is True
-        assert flow.extended is False
-        assert await flow.feed.wait_ready() is True
-        assert len(flow.feed.columns["time"]) == 10_000
-        assert flow.feed.has_more_after is False
-
-        await app.close()
-
-    asyncio.run(main_concurrent())
-
-
-def test_deep_history_one_step_jump_without_stepping_from_today(tmp_path):
-    """Jumping to a deep historical date (~100k bars back) loads warmup+context in one step
-    without incrementally paging backward from today."""
-    async def main():
-        market = FakeMarket()
-        all_rows = make_rows(120_000, start_ms=BASE_TS)
-        market.older = all_rows
-        app = ChartApp(market, tmp_path / "data", tmp_path / "indicators")
-        state = await app.create_chart("w1", ChartCreate(instrumentId=BTC["instrumentId"], timeframe="1m"))
-        cid = state["chartId"]
-        reader = Reader(await app.chart_stream("w1", cid))
-        live_session = await market.session(BTC["instrumentId"])
-        live_session.replace(all_rows[-10_000:], has_more_before=True)
-        await reader.until(lambda x: x["type"] == "bars" and x["op"] == "replace")
-
-        market.reads.clear()
-        sessions_before = len(market.sessions)
-        target_ms = all_rows[10_000]["time"]
-        res = await app.backfill("w1", Backfill(chartId=cid, to=target_ms))
-        assert res["loaded"] == 10_000  # 3,000 warmup before + 7,000 context after
-        assert res["hasMoreAfter"] is True
-        assert res["limitReached"] is False
-        # Zero new live market.session subscriptions were opened for the deep jump!
-        assert len(market.sessions) == sessions_before
-        # Only 2 reads (1 before-warmup + 1 after-context), NOT 11 incremental backward pages from today!
-        assert len(market.reads) <= 3
-        # Verify no read asked near today's tail (all_rows[110_000]).
-        today_cutoff_ns = all_rows[100_000]["time"] * 1_000_000
-        for req in market.reads:
-            if req.get("before"):
-                assert int(req["before"]) < today_cutoff_ns
-
-        flow = app.flow("w1", cid)
-        times = flow.feed.columns["time"]
-        assert times[0] == all_rows[7_001]["time"]
-        assert target_ms in times
-        assert flow.feed.has_more_after is True
-        await app.close()
-
-    asyncio.run(main())
 
 
 def test_dual_chart_same_symbol_request_security_and_points_feed_isolation(tmp_path):
@@ -406,61 +262,6 @@ def test_avwap_pre_window_prefix_exact_parity_missing_volume_heikin_ashi_and_cac
     asyncio.run(main())
 
 
-def test_deep_history_replay_start_tf_switch_and_forward_extension_bounded_memory(tmp_path):
-    """Replay can start directly at a deep historical date, switch TF to the same instant,
-    auto-extend forward when stepping near buffer end, and keep memory bounded to cap."""
-    async def main():
-        market = FakeMarket()
-        rows_1m = make_rows(30_000, start_ms=BASE_TS, step_ms=MINUTE)
-        market.older = rows_1m
-        app = ChartApp(market, tmp_path / "data", tmp_path / "indicators")
-        state = await app.create_chart("w1", ChartCreate(instrumentId=BTC["instrumentId"], timeframe="1m"))
-        cid = state["chartId"]
-        reader = Reader(await app.chart_stream("w1", cid))
-        live_session = await market.session(BTC["instrumentId"])
-        live_session.replace(rows_1m[-10_000:], has_more_before=True)
-        await reader.until(lambda x: x["type"] == "bars" and x["op"] == "replace")
-
-        # Start replay directly at bar 5,000 (deep history, outside live 10k window!).
-        target_ms = rows_1m[5_000]["time"]
-        await app.start_replay("w1", ReplayStart(chartId=cid, at=target_ms))
-        flow = app.flow("w1", cid)
-        assert flow.replay is not None
-        assert flow.replay.raw.columns["time"][-1] == target_ms
-        assert flow.replay.raw.has_more_after is True
-        assert flow.replay_item()["end"] is False
-
-        # Shrink replay cap to verify bounded memory left-trim during forward auto-extension.
-        flow.replay.raw.cap = 4_000
-        initial_all_len = len(flow.replay.raw.all["time"])
-        # Step through the remaining buffered bars + beyond so _maybe_extend_replay_future runs!
-        for _ in range(10):
-            await app.step_replay("w1", ReplayStep(chartId=cid, bars=800))
-        assert len(flow.replay.raw.all["time"]) > initial_all_len - 4_000  # extended forward
-        assert len(flow.replay.raw.columns["time"]) <= 4_000  # bounded memory!
-        assert flow.replay.raw.columns["time"][-1] > rows_1m[12_000]["time"]
-        assert flow.replay.raw.has_more_before is True
-
-        # Switch timeframe (1m -> 5m) during deep-history replay: preserves replay at the same instant!
-        saved_at = flow.replay.raw.at
-        rev = app.charts.entry("w1", cid).revision
-        prev_n = len(market.sessions)
-        await app.commit("w1", commit(cid, rev, {"type": "selection.set", "timeframe": "5m"}))
-        # Deliver initial 5m live session replace so _restore_replay_after_switch can jump to saved_at.
-        tf_session = await wait_new_session(market, prev_n)
-        tf_session.replace(rows_1m[-10_000:], has_more_before=True)
-        for _ in range(100):
-            if flow.replay is not None and flow.feed.series["timeframe"] == "5m":
-                break
-            await asyncio.sleep(0.02)
-        assert flow.replay is not None
-        assert flow.feed.series["timeframe"] == "5m"
-        assert abs(flow.replay.raw.at - saved_at) <= 5 * MINUTE
-        await app.close()
-
-    asyncio.run(main())
-
-
 def test_renko_pins_resolved_box_size_across_private_sliding_feed_switch(tmp_path):
     """Switching an auto-box Renko chart to a private sliding feed pins the initial box_size
     so ATR(14) on the historical slice does not jump brick height."""
@@ -484,20 +285,19 @@ def test_renko_pins_resolved_box_size_across_private_sliding_feed_switch(tmp_pat
         assert initial_box is not None and initial_box > 0
 
         # Jump back into high-volatility old_rows -> private sliding feed MUST keep initial_box pinned!
-        await app.backfill("w1", Backfill(chartId=cid, to=old_rows[2_000]["time"]))
+        prev_n = len(market.sessions)
+        bf_task = asyncio.create_task(app.backfill("w1", Backfill(chartId=cid, to=old_rows[2_000]["time"])))
+        priv_session = await wait_new_session(market, prev_n)
+        priv_session.replace(recent_rows, has_more_before=True)
+        await bf_task
         flow = app.flow("w1", cid)
         assert flow._pinned_box_size == initial_box
         assert flow.feed.projected is True
         assert flow.feed.spec is not None
         assert flow.feed.spec.box_size == initial_box
 
-        # Jump latest resets the pinned box_size cleanly.
-        prev_n = len(market.sessions)
-        jl_task = asyncio.create_task(app.jump_latest("w1", ChartTarget(chartId=cid)))
-        shared_session = await wait_new_session(market, prev_n)
-        shared_session.replace(recent_rows, has_more_before=True)
-        await jl_task
-        assert flow._pinned_box_size is None
+        # The pinned box_size stays with the extended private window until the series changes.
+        assert flow.feed.spec.box_size == initial_box
         await app.close()
 
     asyncio.run(main())
@@ -646,10 +446,9 @@ def test_pine_set_series_drops_stale_scoped_secondaries_before_restart(tmp_path)
     asyncio.run(main())
 
 
-def test_projected_feed_trims_cleanly_on_base_left_trim_and_reattach_rejects_gap():
-    """ProjectedFeed re-seeds when base left-trims at cap; Feed.replace does not stitch across a re-attach gap."""
+def test_projected_feed_trims_cleanly_on_base_left_trim():
+    """ProjectedFeed re-seeds when its base feed left-trims at the resident cap."""
     from modules.chart.backend.feeds import Feed, Hub, ProjectedFeed
-    from modules.chart.backend.replay import ReplayFeed
 
     async def main():
         market = FakeMarket()
@@ -695,106 +494,6 @@ def test_projected_feed_trims_cleanly_on_base_left_trim_and_reattach_rejects_gap
         assert len(proj.columns["time"]) == 5
         assert replaced_events == 1
 
-        # ReplayFeed with custom cap=5 fires on_replaced when stepping past cap=5 trims left edge.
-        rfeed = ReplayFeed(raw, rows[4]["time"])
-        rfeed.cap = 5
-        rfeed.append_future({
-            name: [r[name] for r in rows[7:10]]
-            for name in ("time", "closeTime", "open", "high", "low", "close", "volume")
-        }, has_more_after=False)
-        r_events: list[str] = []
-        rfeed.listeners.append(SimpleNamespace(
-            on_replaced=lambda _f: r_events.append("replaced"),
-            on_appended=lambda _f, _c: r_events.append("appended"),
-            on_forming=lambda _f: r_events.append("forming"),
-        ))
-        rfeed.step(4)
-        assert len(rfeed.columns["time"]) == 5
-        assert r_events == ["replaced"]
-
-        # Smooth re-attach gap guard: live replace starting AFTER self.columns closeTime[-1] must NOT concatenate across gap.
-        raw._reattaching = True
-        gap_rows = make_rows(3, start_ms=rows[-1]["time"] + 100 * MINUTE)
-        page = {
-            "columns": {
-                "time": [str(r["time"] * 1_000_000) for r in gap_rows],
-                "closeTime": [str(r["closeTime"] * 1_000_000) for r in gap_rows],
-                "open": [str(r["open"]) for r in gap_rows],
-                "high": [str(r["high"]) for r in gap_rows],
-                "low": [str(r["low"]) for r in gap_rows],
-                "close": [str(r["close"]) for r in gap_rows],
-                "volume": [str(r["volume"]) for r in gap_rows],
-            },
-            "forming": None,
-            "hasMoreBefore": True,
-            "fill": {"state": "done", "problem": None},
-            "revision": 7,
-        }
-        await raw.replace(page)
-        assert raw.columns["time"] == [r["time"] for r in gap_rows]
-
-    asyncio.run(main())
-
-
-def test_backfill_failed_jump_restores_live_feed_and_in_window_noop(tmp_path):
-    """Failed jump_to restores shared live feed instead of blanking chart; in-window to is a no-op; loaded=0 reattach notifies."""
-    from talyx_sdk import ContractError
-
-    async def main():
-        market = FakeMarket()
-        recent_rows = make_rows(200, start_ms=BASE_TS + 20_000 * MINUTE)
-        market.older = recent_rows
-        app = ChartApp(market, tmp_path / "data", tmp_path / "indicators")
-        state = await app.create_chart("w1", ChartCreate(instrumentId=BTC["instrumentId"], timeframe="1m"))
-        cid = state["chartId"]
-        reader = Reader(await app.chart_stream("w1", cid))
-        live_session = await market.session(BTC["instrumentId"])
-        live_session.replace(recent_rows, has_more_before=True)
-        await reader.until(lambda x: x["type"] == "bars" and x["op"] == "replace")
-
-        flow = app.flow("w1", cid)
-        # 1. In-window target MUST return loaded=0 without switching to extended private feed.
-        noop = await app.backfill("w1", Backfill(chartId=cid, to=recent_rows[50]["time"]))
-        assert noop["loaded"] == 0
-        assert flow.extended is False
-
-        # 2. Failed jump_to far in the past MUST restore shared live feed (never leave chart blank/unsubscribed).
-        orig_older = app.market.older
-
-        async def _fail_older(*_args, **_kwargs):
-            raise ContractError("unavailable", "boom")
-
-        app.market.older = _fail_older  # type: ignore[method-assign]
-        try:
-            failed = False
-            try:
-                await app.backfill("w1", Backfill(chartId=cid, to=BASE_TS))
-            except ContractError:
-                failed = True
-            assert failed is True
-            assert flow.extended is False
-            assert flow.feed is not None
-            assert len(flow.feed.columns["time"]) == len(recent_rows)
-        finally:
-            app.market.older = orig_older  # type: ignore[method-assign]
-
-        # 3. slide_forward returning loaded=0, reattached=True MUST still fire on_replaced.
-        raw = flow.feed.raw
-        raw.has_more_after = True
-        raw._historical = True
-        notified = 0
-        raw.listeners.append(SimpleNamespace(on_replaced=lambda _f: nonlocal_inc()))
-
-        def nonlocal_inc():
-            nonlocal notified
-            notified += 1
-
-        res = await raw.slide_forward(bars=10)
-        assert res["loaded"] == 0
-        assert res["reattached"] is True
-        assert notified == 1
-        await app.close()
-
     asyncio.run(main())
 
 
@@ -835,59 +534,11 @@ def test_avwap_cache_monotonic_revision_and_skip_has_gap():
     asyncio.run(main())
 
 
-def test_comparison_empty_historical_era_and_native_derived_far_backward_jump():
-    """ComparisonBinding clears stale bars on empty historical era & skips live spam; NativeDerived restarts on far backward jump."""
+def test_native_derived_far_backward_jump_and_ensure_replay_range():
+    """NativeDerived restarts on a far backward window jump and extends stored points from the window start."""
     from modules.chart.backend.derived_native import NativeDerivedInstance
-    from modules.chart.backend.flows import ComparisonBinding
 
     async def main():
-        # 1. ComparisonBinding
-        out_items: list[dict] = []
-        main_feed = SimpleNamespace(
-            columns={"time": [1000, 2000], "closeTime": [2000, 3000]},
-            projected=False,
-            forming=None,
-            ready=asyncio.Event(),
-        )
-        main_feed.ready.set()
-        main_feed.raw = SimpleNamespace(has_more_after=True, _historical=True)
-
-        class _EmptyMarket:
-            async def older(self, *_args, **_kwargs):
-                return {"columns": {"time": [], "closeTime": [], "open": [], "high": [], "low": [], "close": [], "volume": []}, "hasMoreBefore": False}
-
-        flow = SimpleNamespace(
-            _closed=False,
-            current=True,
-            replay=None,
-            shown=main_feed,
-            feed=main_feed,
-            out=SimpleNamespace(put=out_items.append),
-            hub=SimpleNamespace(market=_EmptyMarket()),
-        )
-        comp = ComparisonBinding(flow, {"id": "cmp1", "instrument": ETH, "series": series_of(ETH, "1m")})
-        comp_feed = SimpleNamespace(
-            columns={"time": [9000], "closeTime": [9060], "close": [500.0]},
-            forming={"time": 9060, "close": 505.0},
-            price_format={"precision": 2, "minMove": 0.01},
-            ready=asyncio.Event(),
-        )
-        comp_feed.ready.set()
-        comp.feed = comp_feed
-        comp._window_columns = {"time": [500], "closeTime": [600], "close": [42.0]}
-
-        # Live comparison ticks/appends MUST be ignored while main chart is historical.
-        comp.on_forming(comp_feed)
-        comp.on_appended(comp_feed, 1)
-        assert out_items == []
-
-        # sync_window with empty historical era MUST clear stale _window_columns (not keep 42.0!).
-        await comp.sync_window()
-        assert comp._window_columns["time"] == []
-        assert out_items[-1]["op"] == "replace"
-        assert out_items[-1]["value"] == [None, None]
-
-        # 2. NativeDerivedInstance far backward jump restarts + empty ensure_replay_range bounds start_after.
         d_feed = SimpleNamespace(
             key="s-d",
             instrument=BTC,
@@ -969,6 +620,7 @@ def test_pine_replay_scope_fallback_and_full_buffer_end_bound(tmp_path):
         base.whole.set()
         rfeed = ReplayFeed(base, rows[9]["time"])
         link = PineLink(rfeed, engine_scoped)
+        link.flush_pending()  # main coalesces replaces to the next loop turn; attaching flushes them
         try:
             assert engine_scoped.feeds[rfeed.key]["scope"] == rfeed.key
             assert engine_scoped.feeds[rfeed.key]["end"] == rows[-1]["closeTime"]

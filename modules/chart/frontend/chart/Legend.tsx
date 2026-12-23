@@ -52,7 +52,7 @@ export function formatInstrumentTitle(instrument: { name?: string | null; displa
   return raw;
 }
 
-/** Subscribe only to structural feed flags (hasBars) so Legend chrome never re-renders per tick or hover. */
+/** Subscribe only to the structural hasBars flag so Legend chrome never re-renders per tick or hover. */
 function useFeedStructure(entry: ChartEntry | undefined): { hasBars: boolean } {
   const feed = entry?.feed;
   const [meta, setMeta] = useState(() => ({
@@ -297,6 +297,7 @@ export function Legend({ ctx, panelId, chartId, onIndicatorSettings, rects }: { 
     </div>}
     {expanded && more && <div className="chart-data-state">{details.slice(1).map((text, i) => <div key={i}>{text}</div>)}</div>}
     {document.comparisons.map((comparison, at) => <ComparisonRow key={comparison.id} ctx={ctx} chartId={chartId} entry={entry} comparison={comparison} color={comparison.color ?? comparisonColor(at)} />)}
+
     {!collapsed && document.indicators.filter(indicator => indicator.paneId === PRICE_PANE).map(row)}
     {document.indicators.some(indicator => indicator.paneId === PRICE_PANE) && <TxIconButton size="sm" className="chart-legend-toggle" label={collapsed ? t("Show indicator legend") : t("Hide indicator legend")}
       icon={collapsed ? "chevron-down" : "chevron"} onClick={() => setCollapsed(!collapsed)} />}
@@ -362,9 +363,13 @@ function IndicatorReadout({ chartId, entry, indicator, showValues, definition }:
   const data = entry.feed.indicators.get(indicator.id);
   const isDeltaOrCvd = indicator.definition.source === "builtin" && (indicator.definition.id === "cvd" || indicator.definition.id === "delta");
   const isTicksOnly = isDeltaOrCvd && indicator.params.mode === "ticks";
-  const ticksOnlyMissing = isTicksOnly && indicator.visible && Boolean(
-    data && (data.values[indicator.definition.id]?.some(v => v === null || v === undefined) ?? false),
-  );
+  // A 2A slice leaves rows outside its range absent on purpose; only a null inside the range the stream carried is missing
+  // tick data (rows the stream has not sent yet are not "no ticks for this span").
+  const coverage = data?.coverage ?? null;
+  const ticksOnlyMissing = isTicksOnly && indicator.visible && Boolean(data) && (
+    data!.values[indicator.definition.id] ?? []
+  ).some((value, row) => (value === null || value === undefined)
+    && (!coverage || (entry.feed.bars.time[row] >= coverage.from && entry.feed.bars.time[row] <= coverage.to)));
   const calculating = indicator.visible && (!data || (!data.received && data.meta.length === 0));
   if (calculating) return <span className="chart-muted chart-of-note">{t("Calculating…")}</span>;
   const count = entry.feed.bars.time.length;

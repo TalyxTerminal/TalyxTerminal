@@ -253,13 +253,7 @@ class ChartApp:
 
     async def backfill(self, workspace, body):
         self.charts.entry(workspace, body.chartId)
-        return await self.flow(workspace, body.chartId).backfill(
-            body.to, body.bars, direction=body.direction, end=body.end,
-        )
-
-    async def jump_latest(self, workspace, body):
-        self.charts.entry(workspace, body.chartId)
-        return await self.flow(workspace, body.chartId).jump_latest()
+        return await self.flow(workspace, body.chartId).backfill(body.to, body.bars, body.after, body.ahead)
 
     async def avwap_prefix(self, workspace, body):
         entry = self.charts.entry(workspace, body.chartId)
@@ -664,7 +658,7 @@ class ChartApp:
         return {"/layers/history": self.layer_history, "/layers/stored": self.stored_layer, "/layers/file": self.file_layer,
                 "/charts/open": self.open_chart, "/charts/adopt": self.adopt, "/charts/create": self.create_chart, "/charts/commit": self.commit,
                 "/charts/undo": self.undo, "/charts/redo": self.redo, "/charts/save": self.save,
-                "/charts/backfill": self.backfill, "/charts/jump-latest": self.jump_latest,
+                "/charts/backfill": self.backfill,
                 "/charts/avwap-prefix": self.avwap_prefix, "/charts/view": self.set_view,
                 "/charts/refresh": self.refresh_chart,
                 "/charts/retry-indicator": self.retry_indicator, "/charts/export": self.export_chart,

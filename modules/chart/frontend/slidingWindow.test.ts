@@ -52,9 +52,9 @@ function makeBars(count: number, startMs = 1_609_459_200_000, stepMs = 60_000) {
   return out;
 }
 
-describe("Chart v0.3.90 sliding window, long AVWAP, event cap, VRVP, and UI rules", () => {
-  it("unifies frontend MAX_BARS to 50,000 and tracks hasMoreAfter", () => {
-    expect(MAX_BARS).toBe(50_000);
+describe("Chart sliding window, long AVWAP, event cap, VRVP, and UI rules", () => {
+  it("keeps the frontend budget at 100,000 bars and tracks hasMoreAfter", () => {
+    expect(MAX_BARS).toBe(100_000);
     const feed = new ChartFeed();
     feed.takeBars({
       type: "bars",
@@ -178,7 +178,7 @@ describe("Chart v0.3.90 sliding window, long AVWAP, event cap, VRVP, and UI rule
     expect(afterAppend[3].close).toBe(14.5);
   });
 
-  it("shows jump-to-latest when hasMoreAfter is true and calls /charts/jump-latest on anchorToLatest", async () => {
+  it("anchors to the latest loaded bar locally when the window is slid back", () => {
     const chartId = "c-hist-jump";
     const feed = new ChartFeed();
     feed.takeBars({
@@ -209,36 +209,32 @@ describe("Chart v0.3.90 sliding window, long AVWAP, event cap, VRVP, and UI rule
     }));
 
     const awayValues: boolean[] = [];
-    const fetchSpy = vi.fn(() => Promise.resolve({
-      ok: true,
-      status: 200,
-      json: () => Promise.resolve({ switched: true, rows: 10_000 }),
-    }));
+    const fetchSpy = vi.fn();
+    const view = { isAwayFromLatest: () => true, anchorToLatest: vi.fn() };
     const fakeBinding = Object.create(ChartBinding.prototype) as {
       chartId: string;
       ctx: ModuleContext;
       view: { isAwayFromLatest(): boolean; anchorToLatest(): void };
       awayFromLatest: boolean;
       keepCenterAt: number | null;
-      anchorOnNextReplace: boolean;
       disposed: boolean;
       onAwayFromLatest?: (away: boolean) => void;
     };
     fakeBinding.chartId = chartId;
     fakeBinding.ctx = { routes: { fetch: fetchSpy } } as unknown as ModuleContext;
-    fakeBinding.view = { isAwayFromLatest: () => false, anchorToLatest: vi.fn() };
+    fakeBinding.view = view;
     fakeBinding.awayFromLatest = false;
-    fakeBinding.keepCenterAt = null;
-    fakeBinding.anchorOnNextReplace = false;
+    fakeBinding.keepCenterAt = 123;
     fakeBinding.disposed = false;
     fakeBinding.onAwayFromLatest = away => awayValues.push(away);
 
+    ChartBinding.prototype.anchorToLatest.call(fakeBinding);
+    expect(fakeBinding.keepCenterAt).toBeNull();
+    expect(view.anchorToLatest).toHaveBeenCalledTimes(1);
+    expect(fetchSpy).not.toHaveBeenCalled();
+
     (ChartBinding.prototype as unknown as { updateAwayFromLatest(): void }).updateAwayFromLatest.call(fakeBinding);
     expect(awayValues).toEqual([true]);
-
-    ChartBinding.prototype.anchorToLatest.call(fakeBinding);
-    await new Promise(resolve => setTimeout(resolve, 10));
-    expect(fetchSpy).toHaveBeenCalledWith("/charts/jump-latest", expect.objectContaining({ method: "POST" }));
   });
 
   it("allows forward Go-To-Date focus jump when hasMoreAfter is true", () => {
@@ -290,7 +286,7 @@ describe("Chart v0.3.90 sliding window, long AVWAP, event cap, VRVP, and UI rule
       showFocus: vi.fn(),
       fetchOlder,
     });
-    expect(fetchOlder).toHaveBeenCalledWith({ to: 99_000 });
+    expect(fetchOlder).toHaveBeenCalledWith({ after: 99_000 });
   });
 
   it("enforces MAX_BARS left-trim and interior-revision replace flag on splice", () => {
@@ -337,7 +333,7 @@ describe("Chart v0.3.90 sliding window, long AVWAP, event cap, VRVP, and UI rule
     expect(events.at(-1)).toEqual({ kind: "bars", replace: true });
   });
 
-  it("updates awayFromLatest when backfill returns loaded=0 with hasMoreAfter=false", async () => {
+  it("clears hasMoreAfter when a forward backfill returns loaded=0 with hasMoreAfter=false", async () => {
     const chartId = "c-reattach-away";
     const feed = new ChartFeed();
     feed.takeBars({
@@ -376,11 +372,10 @@ describe("Chart v0.3.90 sliding window, long AVWAP, event cap, VRVP, and UI rule
       routes: {
         fetch: vi.fn(async () => ({
           ok: true,
-          json: async () => ({ loaded: 0, reachedStart: false, limitReached: false, hasMoreAfter: false, reattached: true }),
+          json: async () => ({ loaded: 0, reachedStart: false, limitReached: false, hasMoreAfter: false }),
         })),
       },
     } as unknown as ModuleContext;
-    const updateAwayFromLatest = vi.fn();
     const host = {
       ctx,
       chartId,
@@ -389,15 +384,16 @@ describe("Chart v0.3.90 sliding window, long AVWAP, event cap, VRVP, and UI rule
       view: { centerOn: vi.fn(), showTimes: vi.fn() },
       disposed: false,
       backfilling: false,
+      backfillToken: 0,
       showFocus: vi.fn(),
       fetchOlder: vi.fn(),
-      updateAwayFromLatest,
+      updateHistoryStart: vi.fn(),
     };
-    fetchOlderHistory(host, { bars: 5000, direction: "forward" });
+    fetchOlderHistory(host, { ahead: 5000 });
     await vi.waitFor(() => {
-      expect(updateAwayFromLatest).toHaveBeenCalledTimes(1);
+      expect(feed.hasMoreAfter).toBe(false);
     });
-    expect(feed.hasMoreAfter).toBe(false);
+    expect(host.backfilling).toBe(false);
   });
 
   it("syncGeometryBarsCache tracks tail open changes and rebuilds cleanly after explicit invalidation", () => {

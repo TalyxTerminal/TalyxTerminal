@@ -25,6 +25,35 @@ const DAY_MS = 86_400_000;
 const MIN_FUTURE_SPAN_MS = 14 * DAY_MS;
 const MAX_FUTURE_SPAN_MS = 366 * DAY_MS;
 
+/** One backfill step: half the loaded window (5000..50000). Each step resends the whole window
+ *  and reruns the indicators over it, so a fixed step makes scrolling far back quadratic; growing
+ *  steps reach any depth in O(log) steps with O(window) total traffic. The window slides past the
+ *  resident budget instead of stopping, so every step makes progress at any depth. */
+export function nextBackfillBars(currentRows: number): number {
+  return Math.min(50_000, Math.max(BACKFILL_BARS, Math.round(currentRows / 2)));
+}
+
+export type HistoryRange = { to: number } | { bars: number } | { after: number } | { ahead: number };
+
+export interface HistoryStartState {
+  loaded: boolean;
+  partial?: boolean;
+  hasMoreBefore: boolean;
+  limitReached: boolean;
+  hasBars: boolean;
+}
+
+/** Whether the loaded window has reached the true beginning of the instrument's history: Market has nothing
+    older to fetch, so the first bar is the chart's left boundary (the start-of-history edge is drawn there). */
+export function reachedHistoryStart(state: HistoryStartState): boolean {
+  return state.loaded && !state.partial && !state.hasMoreBefore && !state.limitReached && state.hasBars;
+}
+
+/** Whether the start-of-history edge is drawn: at the true start of history, but never over a replay's bounded window. */
+export function historyStartVisible(replayActive: boolean, state: HistoryStartState): boolean {
+  return !replayActive && reachedHistoryStart(state);
+}
+
 /** Whether prices for this asset class are strictly non-negative so Y-axis auto margins should not show negative ticks. */
 export function isNonNegativeAsset(assetClass?: string | null): boolean {
   return Boolean(assetClass && NON_NEGATIVE_ASSET_CLASSES.has(assetClass));
@@ -42,8 +71,6 @@ export function focusMatchesChart(
   return true;
 }
 
-export type BackfillRequest = { to: number } | { bars: number; direction?: "backward" | "forward" };
-
 export interface HistoryHost {
   readonly ctx: ModuleContext;
   readonly chartId: string;
@@ -54,21 +81,22 @@ export interface HistoryHost {
   backfilling: boolean;
   backfillToken?: number;
   showFocus(): void;
-  settleKeepCenter?(completedRange?: BackfillRequest, failed?: boolean): void;
-  fetchOlder(range: BackfillRequest): void;
-  updateAwayFromLatest?(): void;
+  /** Re-derive the start-of-history edge after a history fetch settles (a loaded: 0 answer changes hasMoreBefore
+      without any new window, so no range event follows). */
+  updateHistoryStart?(): void;
+  settleKeepCenter?(completedRange?: HistoryRange, failed?: boolean): void;
+  fetchOlder(range: HistoryRange): void;
   onNotice?(title: string, detail: string): void;
 }
 
-/** Brings the focus time to the middle of the view, the visible width kept; outside the active sliding window,
-    Market's bars around it come first (the replace that follows calls this again). */
+/** Brings the focus time to the middle of the view, the visible width kept; older than the window, Market's bars
+    back to it come first (the replace that follows calls this again). */
 export function showChartFocus(host: HistoryHost): void {
   const view = host.view, entry = chartEntry(host.chartId), focus = entry?.focus;
   if (!view || !focus || !entry.feed.loaded || !focusMatchesChart(focus, host.document, host.barsSeries)) return;
   const feed = entry.feed, start = "at" in focus ? focus.at : focus.from;
-  const count = feed.bars.time.length;
-  if (count && start < feed.bars.time[0]) {
-    if (feed.hasMoreBefore) {
+  if (feed.bars.time.length && start < feed.bars.time[0]) {
+    if (feed.hasMoreBefore && !feed.limitReached) {
       host.fetchOlder({ to: start });
       return;
     }
@@ -76,39 +104,44 @@ export function showChartFocus(host: HistoryHost): void {
       const earliest = new Date(feed.bars.time[0]).toISOString().slice(0, 10);
       host.onNotice?.(
         t("Go to date"),
-        t("No earlier history available; earliest bar shown is {date}", { date: earliest }),
+        feed.limitReached
+          ? t("Loaded window limit reached; earliest bar shown is {date}", { date: earliest })
+          : t("No earlier history available; earliest bar shown is {date}", { date: earliest }),
       );
     }
-  } else if (count && feed.hasMoreAfter && start > feed.bars.time[count - 1]) {
-    host.fetchOlder({ to: start });
+  }
+  const last = feed.bars.time[feed.bars.time.length - 1];
+  if (last !== undefined && start > last && feed.hasMoreAfter) {
+    host.fetchOlder({ after: start });
     return;
   }
   focusChart(host.chartId, null);
   if ("at" in focus) view.centerOn(Math.max(focus.at, feed.bars.time[0] ?? focus.at));
-  else view.showTimes(Math.max(focus.from, feed.bars.time[0] ?? focus.from), focus.to ?? feed.bars.time[count - 1]);
+  else view.showTimes(Math.max(focus.from, feed.bars.time[0] ?? focus.from), focus.to ?? feed.bars.time[feed.bars.time.length - 1]);
 }
 
-/** Scrolled near the oldest bar: Market's older bars come back as a replace of a sliding window. */
+/** Scrolled near the oldest bar: Market's older bars come back as a replace of a longer window. */
 export function backfillChartHistory(host: HistoryHost): void {
   if (host.disposed) return;
   const entry = chartEntry(host.chartId);
   if (!entry?.chart) return;
   const feed = entry.feed;
-  if (!feed.loaded || !feed.current || feed.partial || !feed.hasMoreBefore) return;
-  host.fetchOlder({ bars: BACKFILL_BARS, direction: "backward" });
+  if (!feed.loaded || !feed.current || feed.partial || !feed.hasMoreBefore || feed.limitReached) return;
+  host.fetchOlder({ bars: nextBackfillBars(feed.bars.time.length) });
 }
 
-/** Scrolled near the right edge of a historical sliding window: newer bars come back and smoothly re-attach at live. */
-export function backfillChartForward(host: HistoryHost): void {
+/** Panned to the newest loaded bar of a slid-back window: Market's newer bars come forward as a
+    replace of the slid window (the live tail rejoins when the fetch reaches it). */
+export function forwardChartHistory(host: HistoryHost): void {
   if (host.disposed) return;
   const entry = chartEntry(host.chartId);
   if (!entry?.chart) return;
   const feed = entry.feed;
   if (!feed.loaded || !feed.current || feed.partial || !feed.hasMoreAfter) return;
-  host.fetchOlder({ bars: BACKFILL_BARS, direction: "forward" });
+  host.fetchOlder({ ahead: nextBackfillBars(feed.bars.time.length) });
 }
 
-export function fetchOlderHistory(host: HistoryHost, range: BackfillRequest): void {
+export function fetchOlderHistory(host: HistoryHost, range: HistoryRange): void {
   if (host.backfilling) return;
   const feed = chartEntry(host.chartId).feed;
   if (!feed.loaded || !feed.current || feed.partial) return;
@@ -118,27 +151,35 @@ export function fetchOlderHistory(host: HistoryHost, range: BackfillRequest): vo
   const isCurrent = () => host.backfillToken === undefined || host.backfillToken === token;
   const seriesId = host.document?.series.seriesId;
   setDataLoading(host.chartId, "history");
-  const body = "to" in range
-    ? { to: Math.round(range.to) }
-    : { bars: Math.round(range.bars), ...(range.direction ? { direction: range.direction } : {}) };
+  const body = "to" in range ? { to: Math.round(range.to) }
+    : "after" in range ? { after: Math.round(range.after) }
+    : "ahead" in range ? { ahead: Math.round(range.ahead) }
+    : { bars: Math.round(range.bars) };
   post(host.ctx, "/charts/backfill", { chartId: host.chartId, ...body }, { timeoutMs: 60_000 }).then(result => {
     if (host.disposed || !isCurrent() || feed !== chartEntry(host.chartId)?.feed || seriesId !== host.document?.series.seriesId) return;
     if (!result.loaded) {
       feed.hasMoreBefore = !result.reachedStart;
       feed.limitReached = result.limitReached;
-      if (result.hasMoreAfter !== undefined) {
-        feed.hasMoreAfter = result.hasMoreAfter;
-        host.updateAwayFromLatest?.();
-      }
+      feed.hasMoreAfter = result.hasMoreAfter === true;
       host.backfilling = false;
-      if ("to" in range) {
-        const pending = chartEntry(host.chartId)?.focus;
-        if (pending && focusMatchesChart(pending, host.document, host.barsSeries)) {
-          if (result.reachedStart || result.hasMoreAfter === false) host.showFocus();
-          else focusChart(host.chartId, null);
+      const pending = chartEntry(host.chartId)?.focus;
+      if (pending && focusMatchesChart(pending, host.document, host.barsSeries)) {
+        if (result.reachedStart || result.limitReached || (("after" in range || "ahead" in range) && !result.hasMoreAfter)) {
+          host.showFocus();
+        } else if ("after" in range || "ahead" in range) {
+          // Nothing loaded at or before the target (a closure, or Market retries later): settle
+          // on the newest loaded bar rather than leaving the focus pending.
+          focusChart(host.chartId, null);
+          const lastBar = feed.bars.time[feed.bars.time.length - 1];
+          if (lastBar !== undefined) host.view?.centerOn(lastBar, false);
+        } else {
+          focusChart(host.chartId, null);
         }
       }
       host.settleKeepCenter?.(range, false);
+      // After the settle: a loaded: 0 answer changed hasMoreBefore without any new window or range event,
+      // so the start-of-history edge re-derives here (in the real binding the settle centering may already have done so).
+      host.updateHistoryStart?.();
     }
   }).catch(error => {
     const current = chartEntry(host.chartId)?.feed;
@@ -156,6 +197,10 @@ export function fetchOlderHistory(host: HistoryHost, range: BackfillRequest): vo
     if (current?.feed === feed && (seriesId === undefined || current.chart?.document.series.seriesId === seriesId)) {
       clearDataLoading(host.chartId, "history");
     }
+    // The one-request guard is free again: a place still waiting for older history (a target set while this
+    // request was in flight, e.g. a second time-sync click) chains its own request now instead of waiting for
+    // the next window. A settle that already chained its request moved the token on, so this is a no-op then.
+    host.settleKeepCenter?.(range, false);
   });
 }
 
@@ -353,6 +398,8 @@ export function buildViewSyncPayload(
   hasMoreAfter = false,
 ): ViewSyncPayload | null {
   const margin = shown.rightMargin > 0 ? { rightMargin: shown.rightMargin } : {};
+  // A slid-back window's right edge is not the live tail even when the view reports `following`: siblings
+  // must receive the real bar times, not a moving "latest N bars" count that would land on newer bars.
   if (shown.following && !hasMoreAfter) {
     const bars = shown.to - shown.from + 1;
     return Number.isFinite(bars) && bars >= 1 ? { bars, ...margin } : null;

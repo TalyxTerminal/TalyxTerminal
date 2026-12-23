@@ -39,7 +39,7 @@ DESCRIBE_SECONDS = 15.0
 SMOKE_SECONDS = 8.0
 RETIRE_SECONDS = 60.0  # a replaced history file stays this long: children of the runs it fed may still read it
 SLEEP_JUMP_SECONDS = 3.0  # monotonic gap larger than this indicates OS sleep/suspend/process freeze
-MAX_BARS = 50_000
+MAX_BARS = 100_000  # mirrors wire.RESIDENT_BUDGET: Pine covers the chart window's resident budget
 MAX_SECONDARY_BARS = 200_000
 POOL = min(8, max(2, (os.cpu_count() or 2) // 2))  # default worker processes
 
@@ -365,7 +365,7 @@ class Worker:
             ]
             if stuck:
                 self.stuck = stuck
-                self.process.kill()
+                await self.process.kill()
                 return
 
     def ensure_series(self, key: str) -> None:
@@ -785,7 +785,7 @@ class PineEngine:
                         worker.process.send({"op": "feed_drop", "scope": scope, "symbol": symbol, "timeframe": timeframe})
 
     def drop_series(self, key: str) -> None:
-        del self.feeds[key]
+        self.feeds.pop(key, None)  # a coalesced replace may never have reached set_series
         for worker in self.workers.values():
             if key in worker.series:
                 worker.series.discard(key)
@@ -997,7 +997,7 @@ class PineEngine:
         except TimeoutError:
             if worker.state()[0] == "ok":
                 worker.silent_restart = True
-                worker.process.kill()
+                await worker.process.kill()
             return {"error": t("The indicator took too long to load"), "line": None}
         except (WorkerGone, OSError, AssertionError, ValueError) as error:
             return {"error": str(error) or t("The indicator process stopped while loading"), "line": None}
@@ -1011,7 +1011,7 @@ class PineEngine:
         except TimeoutError:
             if worker.state()[0] == "ok":
                 worker.silent_restart = True
-                worker.process.kill()
+                await worker.process.kill()
             return {"error": t("Smoke run timed out after {seconds} seconds", seconds=f"{timeout:.0f}"), "line": None, "timeout": True}
         except (WorkerGone, OSError, AssertionError, ValueError) as error:
             return {"error": str(error) or t("The indicator process stopped during smoke run"), "line": None}
@@ -1046,8 +1046,8 @@ class PineEngine:
         """The default environment's processes: its pool, and its visible-range process once started."""
         return [*range(pool_size(())), *([view_index(())] if ((), view_index(())) in self.workers else [])]
 
-    def restart_pool(self) -> None:
-        """Every default process anew (the health item's restart): a running one is killed (its
+    async def restart_pool(self) -> None:
+        """Every default process anew (the health item's restart): a running one is stopped (its
         instances say so and start again, as after a crash); one that could not start is
         started again. Previously stuck default-pool instances are revived too."""
         revive = [inst for inst in list(self.abandoned)
@@ -1068,7 +1068,7 @@ class PineEngine:
             if worker is None:
                 self.worker((), index, restarted=True)
             elif worker.started.done() and worker.state()[0] == "ok":
-                worker.process.kill()  # restart() follows when it has exited
+                await worker.process.kill()  # restart() follows when it has exited
             elif worker.started.done():  # down: nothing runs in it
                 del self.workers[worker.key]
                 worker.watchdog.cancel()

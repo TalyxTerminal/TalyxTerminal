@@ -8,7 +8,7 @@
 
 <p align="center">
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-Apache--2.0-1f1f1f?style=flat-square" alt="License: Apache-2.0"></a>
-  <img src="https://img.shields.io/badge/platform-Windows%20x64-1f1f1f?style=flat-square" alt="Platform: Windows x64">
+  <img src="https://img.shields.io/badge/platform-Windows%20x64%20%7C%20macOS%20arm64-1f1f1f?style=flat-square" alt="Platform: Windows x64 and macOS arm64">
   <img src="https://img.shields.io/badge/python-3.13-1f1f1f?style=flat-square" alt="Python 3.13">
   <a href="https://github.com/talyxterminal/TalyxTerminal/releases"><img src="https://img.shields.io/github/v/release/talyxterminal/TalyxTerminal?style=flat-square&color=1f1f1f" alt="Latest release"></a>
   <a href="https://github.com/talyxterminal/TalyxTerminal/stargazers"><img src="https://img.shields.io/github/stars/talyxterminal/TalyxTerminal?style=flat-square&color=1f1f1f" alt="Stars"></a>
@@ -47,7 +47,7 @@ The design is described in [docs/architecture.md](docs/architecture.md). Buildin
 ## Official modules
 
 **[Chart](modules/chart/README.md): charting and watching the market.** A TradingView-style chart whose indicators are written in Python.
-- Dozens of built-in indicators, more than a dozen chart types including Heikin Ashi, Renko, Kagi and point & figure, unlimited historical browsing via a 50,000-bar sliding window, and up to eight linked charts in a workspace
+- Dozens of built-in indicators, more than a dozen chart types including Heikin Ashi, Renko, Kagi and point & figure, unlimited historical browsing within a sliding 100,000-bar in-memory window, and up to eight linked charts in a workspace
 - Indicators are Python: anything Pine can express, plus libraries such as scikit-learn or PyTorch, so a machine-learning model can be drawn straight onto the chart
 - Order-flow footprint charts, liquidity heatmap and depth of market (DOM), plus on-chart earnings, macro and news marks; alerts on price, indicators and drawings; bar replay; screens that filter a list of instruments by indicator conditions
 
@@ -84,15 +84,21 @@ New to TALYX? The [user guide](docs/user-guide.md) walks through installing, wor
 
 ## Quick start
 
-Download the installer from [Releases](https://github.com/talyxterminal/TalyxTerminal/releases) and run it. Or run from source:
+Download and install from [Releases](https://github.com/talyxterminal/TalyxTerminal/releases):
 
-```powershell
+- **Windows x64**: run `TALYX-Setup-x64.exe`.
+- **macOS on Apple Silicon**: open `TALYX-Setup-macOS-arm64.dmg`, drag TALYX into Applications and open it. TALYX is signed ad hoc rather than with an Apple Developer ID, so the first launch needs permission: click **Open Anyway** in **System Settings › Privacy & Security**, or run `xattr -dr com.apple.quarantine /Applications/TALYX.app` first. Updates that TALYX installs itself do not ask again.
+
+Or run from source:
+
+```bash
 uv sync --python 3.13 --locked
 npm --prefix web ci
-.\.venv\Scripts\python.exe -m host.desktop
+.venv/bin/python -m host.desktop              # macOS
+.\.venv\Scripts\python.exe -m host.desktop    # Windows
 ```
 
-Windows x64 is supported today. Full source setup and checks are in [docs/development.md](docs/development.md); external module authoring is in [docs/developer-guide.md](docs/developer-guide.md).
+Windows x64 and macOS on Apple Silicon are supported today. Full source setup and checks are in [docs/development.md](docs/development.md); external module authoring is in [docs/developer-guide.md](docs/developer-guide.md).
 
 ## Where the data comes from
 

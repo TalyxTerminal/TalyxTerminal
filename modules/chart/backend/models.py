@@ -376,8 +376,8 @@ class ReplayInput(Model):
 class BackfillChart(Model):
     chartId: str
     to: str | None = Field(default=None, description="ISO-8601 date or time, instead of bars")
-    bars: int | None = Field(default=None, ge=1, le=50000)
-    direction: Literal["backward", "forward"] = "backward"
+    after: str | None = Field(default=None, description="ISO-8601 date or time to extend forward to, instead of to/bars")
+    bars: int | None = Field(default=None, ge=1, le=100000)  # mirrors wire.RESIDENT_BUDGET (per-request increment; history itself is unlimited)
 
 
 class TemplateSave(Model):

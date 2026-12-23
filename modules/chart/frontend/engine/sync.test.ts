@@ -655,8 +655,7 @@ describe("Chart multi-chart sync & crosshair regression rules", () => {
     expect(centerOn).toHaveBeenCalledWith(4_000, false);
     expect(fakeBinding.keepCenterAt).toBeNull();
 
-    // Case 3: history exhausted (!hasMoreBefore) -> clamps safely to earliest bar;
-    // sliding window allows backfilling even when limitReached flag is set.
+    // Case 3: history exhausted (!hasMoreBefore) or 30,000-bar cap (limitReached) -> clamps safely to earliest bar.
     fetchOlder.mockClear();
     syncCenterOn.mockClear();
     feed.hasMoreBefore = false;
@@ -668,8 +667,8 @@ describe("Chart multi-chart sync & crosshair regression rules", () => {
     feed.hasMoreBefore = true;
     feed.limitReached = true;
     ChartBinding.prototype.syncTimeTo.call(fakeBinding, 500);
-    expect(fetchOlder).toHaveBeenCalledWith({ to: 500 });
-    expect(syncCenterOn).not.toHaveBeenCalled();
+    expect(syncCenterOn).toHaveBeenCalledWith(2_000);
+    expect(fetchOlder).not.toHaveBeenCalled();
   });
 
   it("handles rapid consecutive time clicks during an in-flight backfill without dropping the newer target or clobbering loading state", async () => {
@@ -771,14 +770,17 @@ describe("Chart multi-chart sync & crosshair regression rules", () => {
     batch1.replace = true;
     flushFeedBatch(flushHost, batch1, null);
 
-    // Flush immediately chained request #2 for T2 = 10_000 without prematurely centering on T1.
+    // The window that arrived still does not reach T2 = 10_000: no premature centering, and the newer target is held.
     expect(centerOn).not.toHaveBeenCalled();
-    expect(requests).toEqual([{ chartId: "c3", to: 30_000 }, { chartId: "c3", to: 10_000 }]);
+    expect(requests).toEqual([{ chartId: "c3", to: 30_000 }]);
     expect(state.backfilling).toBe(true);
+    expect(state.keepCenterAt).toBe(10_000);
 
-    // Request #1's HTTP response settles late; stale token must NOT wipe request #2's backfilling or dataLoading state.
+    // Request #1's HTTP response settles; the waiting target chains request #2 for T2 (one paging loop at a time),
+    // and the request that settled must not wipe request #2's backfilling or dataLoading state.
     resolvers[0]({ loaded: true, reachedStart: false, limitReached: false });
     await new Promise(resolve => setTimeout(resolve, 0));
+    expect(requests).toEqual([{ chartId: "c3", to: 30_000 }, { chartId: "c3", to: 10_000 }]);
     expect(state.backfilling).toBe(true);
     expect(store.getState().charts.c3.dataLoading).toBe("history");
 

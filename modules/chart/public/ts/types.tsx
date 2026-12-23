@@ -170,20 +170,23 @@ chartId: string
  * ISO-8601 date or time, instead of bars
  */
 to?: (string | null)
+/**
+ * ISO-8601 date or time to extend forward to, instead of to/bars
+ */
+after?: (string | null)
 bars?: (number | null)
-direction?: ("backward" | "forward")
 }
 /**
- * ``reachedStart``: Market has nothing older. ``limitReached``: always False on sliding windows.
- * ``hasMoreAfter``: newer bars exist after this historical window. ``reattached``: forward slide
- * smoothly re-attached to live updates.
+ * ``reachedStart``: Market has nothing older. ``hasMoreAfter``: Market has newer bars than
+ * the (slid) window's end; fetch forward to rejoin the live tail. ``limitReached`` is kept
+ * for compatibility and is always false now: history has no total limit, only the resident
+ * budget, which slides rather than refuses.
  */
 export interface BackfillResult {
 loaded: number
 reachedStart: boolean
-limitReached?: boolean
+limitReached: boolean
 hasMoreAfter?: boolean
-reattached?: boolean
 }
 export interface ExportChart {
 chartId: string

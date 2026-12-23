@@ -371,10 +371,11 @@ class NativeDerivedInstance:
 
     @property
     def _wants_bounded(self) -> bool:
+        # Main's replay keeps its own live subscription (no replay-future extension in this line);
+        # bounded reads are for slid-back historical windows and bounded historical secondary feeds.
         return bool(
             getattr(self.raw, "has_more_after", False)
             or getattr(self.raw, "_historical", False)
-            or self._is_replay
         )
 
     def _window_bounds(self) -> tuple[int | None, int | None]:

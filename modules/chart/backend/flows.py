@@ -12,16 +12,14 @@ from __future__ import annotations
 import asyncio
 import logging
 import sys
-from bisect import bisect_right
+from bisect import bisect_left, bisect_right
 
 from talyx_sdk import ContractError
 from talyx_sdk.i18n import t
 
-from . import bars as wire_bars
 from .charts import Charts, Entry
 from .document import BRICK_TYPES, ChartDocument, drawing_group
-from .feeds import ALL_COLUMNS, Feed, Hub, ProjectedFeed
-from .feeds import empty as empty_columns
+from .feeds import Feed, Hub, ProjectedFeed
 from .marketdata import now_ms
 from .orderflow_alerts import timeframe_ms
 from .pine import visible
@@ -29,13 +27,15 @@ from .pine.indicators import ALERT_CONDITION, Indicators
 from .replay import Replay, ReplayFeed
 from .signals import SignalHub, degraded_message
 from .streams import Outbox
-from .wire import MAX_WINDOW
 
 PROJECTED = ("heikin_ashi", *BRICK_TYPES)
 DEFAULT_VIEW = {"bars": 200}  # a chart opens on about its newest 200 bars; it sends its own range at once
 VIEW_GRACE_SECONDS = 0.15     # wait briefly for the frontend's initial /charts/view before running visible-range indicators
 LATE_SIGNAL_DEBOUNCE_SECONDS = 0.12
 _STATUS_SEVERITY = {"deleted": 4, "not_found": 4, "disabled": 3, "error": 2, "reconnecting": 1}
+SLICE_DEBOUNCE_SECONDS = 0.15  # a pan re-sends the visible slice once it has stopped for this long
+SLICE_SPAN = 2                 # the slice reaches two visible spans past each edge of the visible range
+SLICE_MIN_ROWS = 2_000         # ... and never less than this many rows (the whole window when it is smaller)
 LOG = logging.getLogger(__name__)
 
 
@@ -59,7 +59,13 @@ def series_spec(document: ChartDocument) -> tuple:
             document.projection.model_dump_json() if uses_projection else None)
 
 
-def bars_item(feed, op: str, start: int, end: int | None = None, replay: bool = False) -> dict:
+def bars_item(feed, op: str, start: int, end: int | None = None, replay: bool = False, *,
+              drop_after: int = 0, drop_before: int = 0, price_format: dict | None = None) -> dict:
+    """One bars item. replace/append/splice as they were; phase 2A adds prepend (the rows of one
+    older Market page, sent whole) and the drop counts the sliding budget removed in the same step
+    (dropAfter: newest rows a prepend evicted; dropBefore: oldest rows an append evicted, only when
+    there were any). A prepend carries the price format only when it changed.
+    """
     columns = feed.columns
     item = {"type": "bars", "op": op, "replay": replay,
             **{name: columns[name][start:end] for name in ("time", "closeTime", "open", "high", "low", "close",
@@ -70,13 +76,61 @@ def bars_item(feed, op: str, start: int, end: int | None = None, replay: bool = 
         item["start"] = start
     if op == "replace":
         item.update(priceFormat=feed.price_format, hasMoreBefore=feed.has_more_before,
-                    hasMoreAfter=bool(getattr(feed, "has_more_after", False)),
-                    limitReached=feed.limit_reached)
+                    hasMoreAfter=feed.has_more_after, limitReached=feed.limit_reached)
         if not feed.raw.whole.is_set():
             item["partial"] = True
         if feed.projected and feed.spec is not None:
             item["boxSize"] = feed.spec.box_size
+    elif op == "prepend":
+        if price_format is not None:
+            item["priceFormat"] = price_format
+        item.update(hasMoreBefore=feed.has_more_before, hasMoreAfter=feed.has_more_after,
+                    limitReached=feed.limit_reached, dropAfter=drop_after)
+    elif op == "append" and drop_before:
+        item["dropBefore"] = drop_before
     return item
+
+
+def view_misses(times: list[int], view: dict | None) -> bool:
+    """Whether a time range view lies wholly before or after the window (a pan into history that
+    has not been fetched yet): no slice of these rows could cover it."""
+    if not times or not view or view.get("left") is None or view.get("right") is None:
+        return False
+    return view["right"] < times[0] or view["left"] > times[-1]
+
+
+def visible_slice(times: list[int], view: dict | None) -> tuple[int, int]:
+    """The half-open row range of times an indicator or comparison replace carries (protocol 8.3).
+
+    Phase 2A still computes the whole window; it only sends the rows around the visible range: two
+    visible spans past each edge, clamped to the window, at least SLICE_MIN_ROWS rows (the whole
+    window when it is smaller), and never more than the window. view is the chart's last range:
+    {"bars": n} for the newest n bars or {"left", "right"} times; without one the whole window is
+    the slice.
+    """
+    count = len(times)
+    if count == 0:
+        return 0, 0
+    if view and "bars" in view:
+        visible_start = max(0, count - max(1, int(view["bars"])))
+        visible_end = count
+    elif view and view.get("left") is not None and view.get("right") is not None:
+        visible_start = min(bisect_left(times, view["left"]), count)
+        visible_end = min(max(bisect_right(times, view["right"]), visible_start + 1), count)
+    else:
+        return 0, count
+    span = max(1, visible_end - visible_start)
+    start = max(0, visible_start - SLICE_SPAN * span)
+    end = min(count, visible_end + SLICE_SPAN * span)
+    if end - start < SLICE_MIN_ROWS:
+        # The floor reaches out from the visible range and stops at either end of the window.
+        deficit = SLICE_MIN_ROWS - (end - start)
+        grow = min(start, (deficit + 1) // 2)
+        start, deficit = start - grow, deficit - grow
+        grow = min(count - end, deficit)
+        end, deficit = end + grow, deficit - grow
+        start -= min(start, deficit)
+    return start, end
 
 
 class IndicatorBinding:
@@ -97,10 +151,13 @@ class IndicatorBinding:
         self._resolved_ids: dict[str, str | None] = {}
         self._replay_signal_cache: dict[str, list[dict]] | None = None
         self._replay_meta: dict[str, dict] | None = None
+        self.sent_slice: tuple[int, int] | None = None  # the bar times its last replace carried
 
     def __call__(self, message: dict) -> None:
         if not self.replay and self.flow.replay is not None:
             return  # the replay's rows are on the stream; stopping it sends these again
+        if self.flow.muted:
+            return  # the backfill's single window follows with every indicator's rows again (resend)
         if not self.live():
             return
         if message["op"] == "error":
@@ -117,7 +174,43 @@ class IndicatorBinding:
         for key in ("meta", "behindChart", "noScale", "drawings", "drawingChanges", "barIndexOffset"):
             if key in message:
                 item[key] = message[key]
+        if message["op"] == "replace" and not self.replay:
+            self.slice_replace(item, message)
         self.flow.out.put(item)
+
+    def slice_replace(self, item: dict, message: dict) -> None:
+        """Send only the visible slice of a replace (protocol 8.3: no new field, the item's own time
+        array names its bars). The whole window was computed; only its rows around the view travel.
+
+        A dropped leading row also moves barIndexOffset with it: the frontend adds the row shift it
+        derives from the times, and Pine drawings count rows of the full output, so the item keeps
+        naming the same rows. Without that the drawings would slide by the slice's start.
+        """
+        start, end = visible_slice(message["time"], self.flow.view)
+        if (start, end) == (0, len(message["time"])):
+            self.sent_slice = (item["time"][0], item["time"][-1]) if item["time"] else None
+            return
+        item["time"] = message["time"][start:end]
+        item["values"] = {key: value[start:end] for key, value in item["values"].items()}
+        item["colors"] = {key: value[start:end] for key, value in item["colors"].items()}
+        item["barIndexOffset"] = (message.get("barIndexOffset") or 0) + start
+        self.sent_slice = (item["time"][0], item["time"][-1]) if item["time"] else None
+
+    def resend_slice(self, view: dict) -> None:
+        """A pan left the slice the stream carries: send the current output's slice around the new
+        view again (the flow debounces this). Covered rows are not re-sent."""
+        instance = self.instance
+        if instance is None or instance.output is None:
+            return
+        times = instance.output["time"]
+        if not view or view_misses(times, view):
+            return  # the view is on rows this output does not hold yet: the next replace after the window grows carries it
+        start, end = visible_slice(times, view)
+        if end <= start:
+            return
+        if self.sent_slice is not None and self.sent_slice[0] <= times[start] and times[end - 1] <= self.sent_slice[1]:
+            return
+        self(instance.replace())
 
     def live(self) -> bool:
         """Still the flow's binding, on the feed the stream shows: a result that comes after an unbind or a switch is
@@ -270,26 +363,6 @@ class IndicatorBinding:
         self.flow.indicators.engine.stage_signals(self.instance, delta, full_signals=full)
         return None
 
-    async def extend_replay_signals(self, prev_end: int, new_end: int) -> None:
-        """Append newly revealed replay-window signals in ``(prev_end, new_end]`` into the replay cache."""
-        if not self.reads_signals or not self.signal_channels or self.flow.signals is None or not self.replay:
-            return
-        if new_end <= prev_end:
-            return
-        extra = await self.flow.signals.prepare_snapshot(
-            self.signal_channels, prev_end + 1, new_end, update_feed_cache=False,
-        )
-        if self._replay_signal_cache is None:
-            self._replay_signal_cache = {}
-        for ch, items in (extra.get("events") or {}).items():
-            bucket = self._replay_signal_cache.setdefault(ch, [])
-            seen = {(ev.get("id"), ev.get("time")) for ev in bucket}
-            for ev in items:
-                key = (ev.get("id"), ev.get("time"))
-                if key not in seen:
-                    seen.add(key)
-                    bucket.append(ev)
-
     def _worst_degraded_message(self) -> str | None:
         hub = self.flow.signals
         if hub is None or not self.signal_channels:
@@ -347,7 +420,7 @@ class IndicatorBinding:
         if not self.live() or self.instance is None or self.replay:
             return
         if self.feed is not None and getattr(self.feed.raw, "has_more_after", False):
-            return
+            return  # anchored in history: live push signals belong to the newer tail
         prev_degraded = self._degraded_sent
         self._emit_degraded_if_needed()
         hub = self.flow.signals
@@ -494,12 +567,10 @@ class ComparisonBinding:
     def __init__(self, flow: ChartFlow, comparison: dict):
         self.flow, self.id, self.comparison = flow, comparison["id"], comparison
         self.feed: Feed | None = None
-        self._window_columns: dict | None = None
-        self._window_range: tuple[int, int] | None = None
-        self._sync_task: asyncio.Task | None = None
+        self.sent_slice: tuple[int, int] | None = None  # the main bar times its last replace carried
 
     def values(self, times: list[int], closes: list[int] | None = None) -> list[float | None]:
-        own = self._window_columns if self._window_columns is not None else self.feed.columns
+        own = self.feed.columns
         own_times = own["time"]
         own_closes = own.get("closeTime") or ()
         replay = self.flow.replay
@@ -535,11 +606,32 @@ class ComparisonBinding:
         return self.values([time])[0]
 
     def replace(self) -> None:
+        """The compared closes over its part of the window; phase 2A sends only the visible slice
+        (protocol 8.3), which the frontend aligns by the times it carries."""
         if not self.flow.current or self.feed is None or not self.feed.ready.is_set() or not self.flow.shown.ready.is_set():
             return
         main = self.flow.shown.columns
-        self.flow.out.put({"type": "comparison", "comparisonId": self.id, "op": "replace", "time": main["time"],
-                           "value": self.values(main["time"], main.get("closeTime")), "priceFormat": self.feed.price_format})
+        start, end = ((0, len(main["time"])) if self.flow.replay is not None
+                      else visible_slice(main["time"], self.flow.view))
+        times = main["time"][start:end]
+        closes = main["closeTime"][start:end] if "closeTime" in main else None
+        self.flow.out.put({"type": "comparison", "comparisonId": self.id, "op": "replace", "time": times,
+                           "value": self.values(times, closes), "priceFormat": self.feed.price_format})
+        self.sent_slice = (times[0], times[-1]) if times else None
+
+    def resend_slice(self, view: dict) -> None:
+        """A pan left the slice on the stream: send the slice around the new view again."""
+        if self.feed is None or not self.feed.ready.is_set() or not self.flow.shown.ready.is_set():
+            return
+        times = self.flow.shown.columns["time"]
+        if not view or view_misses(times, view):
+            return  # the view is on rows the main window does not hold yet
+        start, end = visible_slice(times, view)
+        if end <= start:
+            return
+        if self.sent_slice is not None and self.sent_slice[0] <= times[start] and times[end - 1] <= self.sent_slice[1]:
+            return
+        self.replace()
 
     def main_appended(self, start: int) -> None:
         if not self.flow.current or self.feed is None or not self.feed.ready.is_set():
@@ -573,14 +665,6 @@ class ComparisonBinding:
         replay = self.flow.replay
         if replay is not None and not replay.feed.projected and replay.raw.forming is not None:
             self.latest(allow_replay=True)
-        self.schedule_sync_window()
-
-    def _main_is_historical(self) -> bool:
-        feed = self.flow.feed
-        if feed is None:
-            return False
-        raw = feed.raw
-        return bool(getattr(raw, "has_more_after", False) or getattr(raw, "_historical", False))
 
     def on_appended(self, feed, count: int) -> None:
         replay = self.flow.replay
@@ -590,12 +674,10 @@ class ComparisonBinding:
             first_new_open = feed.columns["time"][-count]
             if first_new_open > replay.raw.at:
                 return
-        elif self._main_is_historical():
-            return
         self.replace()
 
     def on_forming(self, feed) -> None:
-        if self.flow.replay is None and not self._main_is_historical():
+        if self.flow.replay is None:
             self.latest()
 
     def on_spliced(self, feed, start: int) -> None:
@@ -607,99 +689,12 @@ class ComparisonBinding:
     def on_format(self, feed) -> None:
         self.replace()
 
-    def schedule_sync_window(self) -> None:
-        if self.flow._closed or self.feed is None:
-            return
-        if self._sync_task is not None and not self._sync_task.done():
-            self._sync_task.cancel()
-        self._sync_task = self.flow.spawn(self.sync_window())
-
-    async def sync_window(self) -> None:
-        """Read bounded historical comparison bars when the chart window extends before the shared
-        live comparison feed or sits on a historical/replay slice, never mutating the shared feed."""
-        if self.flow._closed or self.feed is None or not self.feed.ready.is_set():
-            return
-        main = self.flow.shown
-        if main is None or not main.ready.is_set():
-            return
-        replay = self.flow.replay
-        if replay is not None:
-            src_times = replay.raw.all["time"]
-            src_closes = replay.raw.all.get("closeTime") or ()
-        else:
-            src_times = main.columns["time"]
-            src_closes = main.columns.get("closeTime") or ()
-        if not src_times:
-            return
-        w_start = src_times[0]
-        w_end = src_closes[-1] if src_closes else src_times[-1]
-        is_hist = bool(getattr(main.raw, "has_more_after", False) or getattr(main.raw, "_historical", False))
-        live_times = self.feed.columns["time"]
-        live_closes = self.feed.columns.get("closeTime") or ()
-        live_end = live_closes[-1] if live_closes else (live_times[-1] if live_times else None)
-        live_covers = (
-            bool(live_times)
-            and live_times[0] <= w_start
-            and (not is_hist)
-            and (replay is None or (live_end is not None and live_end >= w_end))
-        )
-        if live_covers:
-            if self._window_columns is not None:
-                self._window_columns = None
-                self._window_range = None
-                self.replace()
-            return
-        if self._window_range == (w_start, w_end):
-            return
-        collected = empty_columns()
-        before = w_end + 1
-        has_more = True
-        failed = False
-        while len(collected["time"]) < MAX_WINDOW and has_more:
-            if collected["time"] and collected["time"][0] <= w_start:
-                break
-            limit = min(10_000, MAX_WINDOW - len(collected["time"]))
-            try:
-                page = await self.flow.hub.market.older(
-                    self.comparison["instrument"], self.comparison["series"], before, limit,
-                )
-            except ContractError:
-                failed = True
-                break
-            batch = await asyncio.to_thread(wire_bars.columns, page["columns"])
-            if not batch["time"]:
-                break
-            for name in ALL_COLUMNS:
-                collected[name][:0] = batch[name]
-            before = batch["time"][0]
-            has_more = bool(page.get("hasMoreBefore", False))
-        if self.flow._closed or self.feed is None:
-            return
-        if collected["time"]:
-            self._window_columns = collected
-            self._window_range = (w_start, w_end)
-            self.replace()
-        elif not failed and (not live_times or live_times[0] > w_end):
-            self._window_columns = collected
-            self._window_range = (w_start, w_end)
-            self.replace()
-        elif not failed and self._window_columns is not None:
-            self._window_columns = None
-            self._window_range = None
-            self.replace()
-
     async def bind(self) -> None:
         self.feed = await self.flow.hub.acquire(self.comparison["instrument"], self.comparison["series"])
         self.feed.listeners.append(self)
         self.replace()
-        self.schedule_sync_window()
 
     async def unbind(self) -> None:
-        if self._sync_task is not None and not self._sync_task.done():
-            self._sync_task.cancel()
-        self._sync_task = None
-        self._window_columns = None
-        self._window_range = None
         if self.feed is not None:
             self.feed.listeners.remove(self)
             await self.flow.hub.release(self.feed)
@@ -723,6 +718,11 @@ class ChartFlow:
         self.wanted_revision: int = 0
         self.feed_revision: int = 0
         self.replaced_sent: bool = False
+        # The feed and its window version the bars on the stream bring the reader to: phase 2A sends
+        # older pages and appends as incremental items, and the on_replaced a backfill ends with is
+        # then bookkeeping for the listeners that recompute (Pine, alerts), not another window.
+        self.sent_window: tuple | None = None
+        self.sent_price_format: dict | None = None  # the format the bars on the stream carry
         self.latest_document: ChartDocument | None = None
         self.latest_revision: int = 0
         self.reload_requested: bool = False
@@ -744,8 +744,11 @@ class ChartFlow:
         self.view: dict = DEFAULT_VIEW
         self._view_received: bool = False
         self._view_grace: asyncio.Task | None = None
+        self._slice_task: asyncio.Task | None = None
         self.viewing: asyncio.Task | None = None
         self.failure: str | None = None  # why the document's bars did not open (its chart type, Market), while they have not
+        # A switched backfill holds the screen until its window is whole: the pages it reads are not separate screens.
+        self.muted: bool = False
 
     @property
     def current(self) -> bool:
@@ -758,6 +761,12 @@ class ChartFlow:
         """The feed whose bars are on the stream: the replay's while replaying."""
         return self.replay.feed if self.replay is not None else self.feed
 
+    def forget_window(self) -> None:
+        """The reader must take a whole window next: a new series, revision or replay changed what it holds."""
+        self.replaced_sent = False
+        self.sent_window = None
+        self.sent_price_format = None
+
     def start(self) -> None:
         """The document goes out at once; bars, indicators and comparisons follow as they arrive."""
         entry = self.charts.entry(self.workspace, self.chart_id)
@@ -765,7 +774,7 @@ class ChartFlow:
         self.latest_revision = entry.revision
         self.wanted_spec = series_spec(entry.document)
         self.wanted_revision = entry.revision
-        self.replaced_sent = False
+        self.forget_window()
         self.out.put(self.document_item(entry))
         self.out.put(self.replay_item())
         self.unlisten = self.charts.listen(self.chart_id, self.document_changed)
@@ -785,7 +794,7 @@ class ChartFlow:
         if spec != self.wanted_spec:
             self.wanted_spec = spec
             self.wanted_revision = entry.revision
-            self.replaced_sent = False
+            self.forget_window()
             if self._acquire_task is not None and not self._acquire_task.done():
                 self._acquire_task.cancel()
         self.latest_document = entry.document
@@ -864,9 +873,9 @@ class ChartFlow:
                         else:
                             self.end_replay(announce=True)  # another instrument ends the replay
                         pending = self._pending_replay
-                        self._pinned_box_size = None
                         if spec[0] != (self.feed_spec or (None,))[0]:
                             self.extended = False  # a new series starts from the shared window
+                            self._pinned_box_size = None
                         if not await self.switch_feed(document, spec, wanted_revision, suppress_emit=pending is not None):
                             if self._pending_replay is not None and (
                                 self._instrument_switched
@@ -896,7 +905,7 @@ class ChartFlow:
                             await self._restore_replay_after_switch(document, saved_replay_at, saved_sub_raw)
                         else:
                             self._pending_replay = None
-                            self.replaced_sent = False
+                            self.forget_window()
                             if self.current and self.feed is not None:
                                 await self.feed.raw.retry()
                             if self.current and self.feed is not None and self.feed.ready.is_set() and not self.replaced_sent:
@@ -986,8 +995,7 @@ class ChartFlow:
         saved_at: int,
         saved_sub_raw: ReplayFeed | None,
     ) -> None:
-        """Keep replay active across timeframe / adjustment / chartType switches on the same instrument,
-        jumping directly to ``saved_at`` when it lies outside the live window."""
+        """Keep replay active across timeframe / adjustment / chartType switches on the same instrument."""
         if self.feed is None or not self.current:
             self._stash_pending_replay_if_superseded(document, saved_at, saved_sub_raw)
             return
@@ -1005,19 +1013,16 @@ class ChartFlow:
         if not self.current or self.feed is None or self.feed.raw is not base:
             self._stash_pending_replay_if_superseded(document, saved_at, saved_sub_raw)
             return
-        out_of_window = (
-            not base.columns["time"]
-            or saved_at < base.columns["time"][0]
-            or (getattr(base, "has_more_after", False) and saved_at > base.columns["time"][-1])
-        )
-        if out_of_window and (base.has_more_before or getattr(base, "has_more_after", False)):
-            self._pin_box_size_if_needed()
+        if base.columns["time"] and saved_at < base.columns["time"][0] and base.has_more_before and not base.limit_reached:
             if not self.extended:
+                self._pin_box_size_if_needed()
                 self.extended = True
-                if await self.switch_feed(
-                    document, self.feed_spec, self.feed_revision, suppress_emit=True, skip_subscribe=True,
-                ) and self.current and self.feed is not None:
+                if await self.switch_feed(document, self.feed_spec, self.feed_revision, suppress_emit=True) and self.current and self.feed is not None:
                     base = self.feed.raw
+                    try:
+                        await base.wait_whole(latest_rows=1)
+                    except ContractError:
+                        pass
                 else:
                     self._stash_pending_replay_if_superseded(document, saved_at, saved_sub_raw)
                     return
@@ -1025,9 +1030,9 @@ class ChartFlow:
                 self._stash_pending_replay_if_superseded(document, saved_at, saved_sub_raw)
                 return
             try:
-                await base.jump_to(saved_at)
+                await base.extend(to=saved_at)
             except ContractError as exc:
-                LOG.debug("Could not jump %s to replay time %d: %s", base.key, saved_at, exc.message)
+                LOG.debug("Could not extend %s back to replay time %d: %s", base.key, saved_at, exc.message)
         if not self.current or self.feed is None or self.feed.raw is not base:
             self._stash_pending_replay_if_superseded(document, saved_at, saved_sub_raw)
             return
@@ -1056,8 +1061,6 @@ class ChartFlow:
         replay.feed.listeners.append(ReplayListener(self))
         self.replay = replay
         self._emit_replay_snapshot(replay)
-        for comp in self.comparisons.values():
-            comp.schedule_sync_window()
 
     async def switch_feed(
         self,
@@ -1066,13 +1069,12 @@ class ChartFlow:
         wanted_revision: int,
         *,
         suppress_emit: bool = False,
-        skip_subscribe: bool = False,
     ) -> bool:
         """The old feed is let go of whether or not the new one opens: a failed switch leaves no feed,
         and the next document switches from none. It is released after the new one is held, which
         may share its raw feed. Returns False when superseded by a newer spec while acquiring."""
         old, self.feed, self.feed_spec, self.feed_revision = self.feed, None, None, 0
-        self.replaced_sent = False
+        self.forget_window()
         for binding in self.bindings.values():
             binding.unbind()
         self.bindings.clear()
@@ -1081,8 +1083,7 @@ class ChartFlow:
         acquire_task = asyncio.create_task(self.hub.acquire(
             document.instrument, document.series, window_of=self.chart_id if self.extended else None,
             chart_type=document.chartType,
-            projection=self._effective_projection(document),
-            skip_subscribe=skip_subscribe))
+            projection=self._effective_projection(document)))
         self._acquire_task = acquire_task
         new_feed: Feed | ProjectedFeed | None = None
         superseded = False
@@ -1119,7 +1120,7 @@ class ChartFlow:
         self.feed = new_feed
         self.feed_spec, self.feed_revision, self.failure = spec, wanted_revision, None
         self.feed.listeners.append(self)
-        if self.current and not skip_subscribe:
+        if self.current:
             base = self.feed.raw
             await base.retry()  # opening a chart on a failed series is the user's retry
         if self.current and not suppress_emit and self.feed.ready.is_set() and not self.replaced_sent:
@@ -1258,22 +1259,7 @@ class ChartFlow:
             if not base.columns["time"]:
                 raise ContractError("unavailable", t("There are no closed bars to replay"))
             target_time = clock_ms if clock_ms is not None else at
-            out_of_window = (
-                target_time < base.columns["time"][0]
-                or (getattr(base, "has_more_after", False) and target_time > base.columns["time"][-1])
-            )
-            if out_of_window and (base.has_more_before or getattr(base, "has_more_after", False)):
-                self._pin_box_size_if_needed()
-                if not self.extended:
-                    self.extended = True
-                    switched = await self.switch_feed(
-                        self.document, self.feed_spec, self.feed_revision, suppress_emit=True, skip_subscribe=True,
-                    )
-                    if not switched or not self.current or self.feed is None:
-                        raise self.no_feed()
-                    base = self.feed.raw
-                await base.jump_to(target_time)
-            if not base.columns["time"] or target_time < base.columns["time"][0]:
+            if target_time < base.columns["time"][0]:
                 raise ContractError("invalid_input", t("Backfill the chart to the replay date first"))
             self.end_replay()
             document = self.document
@@ -1288,43 +1274,15 @@ class ChartFlow:
             await replay.open()
             replay.feed.listeners.append(ReplayListener(self))
             self.replay = replay
+            self.forget_window()  # the reader's bars become the replay's until it stops
             self._emit_replay_snapshot(replay)
             await self.follow_indicators(document, replay=True)
-            for comp in self.comparisons.values():
-                comp.schedule_sync_window()
             return replay.raw
-
-    async def _maybe_extend_replay_future(self, min_remaining: int) -> None:
-        """Auto-extend replay forward when stepping near the end of the loaded historical buffer,
-        advancing signal, derived, and comparison caches in lockstep."""
-        if self.replay is None:
-            return
-        raw = self.replay.raw
-        if not getattr(raw, "has_more_after", False) or not raw.all["time"]:
-            return
-        remaining = len(raw.all["time"]) - raw.shown
-        threshold = max(min_remaining, 500)
-        if remaining > threshold:
-            return
-        prev_end = (raw.all["closeTime"][-1] if raw.all.get("closeTime") else raw.all["time"][-1])
-        batch_size = max(10_000, min_remaining + 1_000)
-        newer_cols, has_more_after = await raw.base._fetch_forward(raw.all["time"][-1], batch_size)
-        added = raw.append_future(newer_cols, has_more_after)
-        if added > 0:
-            new_end = (raw.all["closeTime"][-1] if raw.all.get("closeTime") else raw.all["time"][-1])
-            for binding in list(self.replay_bindings.values()):
-                if binding.reads_signals:
-                    await binding.extend_replay_signals(prev_end, new_end)
-                if binding.instance is not None and hasattr(binding.instance, "ensure_replay_range"):
-                    await binding.instance.ensure_replay_range(new_end)
-            for comp in self.comparisons.values():
-                await comp.sync_window()
 
     async def step_replay(self, count: int) -> None:
         async with self.lock:
             if self.replay is None:
                 raise ContractError("conflict", t("The chart is not replaying"))
-            await self._maybe_extend_replay_future(count)
             prev_at = self.replay.raw.at
             next_open = self.replay.raw.peek_next_open()
             stepped_at = self.replay.raw.peek_step_at(count)
@@ -1346,16 +1304,6 @@ class ChartFlow:
         async with self.lock:
             if self.replay is None:
                 return
-            while (
-                getattr(self.replay.raw, "has_more_after", False)
-                and self.replay.raw.all["time"]
-                and self.replay.raw.all["time"][-1] < clock_ms
-            ):
-                prev_len = len(self.replay.raw.all["time"])
-                await self._maybe_extend_replay_future(10_000)
-                if len(self.replay.raw.all["time"]) == prev_len:
-                    break
-            await self._maybe_extend_replay_future(500)
             prev_at = self.replay.raw.at
             next_open = self.replay.raw.peek_next_open()
             recompute_after_step: list[tuple[IndicatorBinding, dict]] = []
@@ -1377,6 +1325,7 @@ class ChartFlow:
             if self.replay is not None:
                 self.end_replay(announce=True)
                 if self.feed is not None and self.feed.ready.is_set():
+                    self.forget_window()  # the live window replaces the replay's on the stream
                     self.on_replaced(self.feed)
                 for binding in self.bindings.values():
                     binding.resend()
@@ -1406,7 +1355,7 @@ class ChartFlow:
         else:
             last_at = raw.at
         return {"type": "replay", "active": True, "at": last_at,
-                "end": raw.shown >= len(raw.all["time"]) and raw.forming is None and not getattr(raw, "has_more_after", False)}
+                "end": raw.shown >= len(raw.all["time"]) and raw.forming is None}
 
     async def refresh(self) -> bool:
         """Throttled active refresh on the chart's live feed (no-op during replay)."""
@@ -1420,7 +1369,9 @@ class ChartFlow:
     def set_view(self, view: dict) -> None:
         """The chart's visible range: ``{"left", "right"}`` bar times, or ``{"bars"}``, the newest bars.
         The indicators that read it start again on it; while the chart is dragged only the newest range
-        runs (an instance on an older one is stopped when the next starts)."""
+        runs (an instance on an older one is stopped when the next starts). A pan that leaves the slice
+        the stream carries for it re-sends that slice once it settles (phase 2A)."""
+        moved = view != self.view
         first_view = not self._view_received
         self._view_received = True
         if self._view_grace is not None and not self._view_grace.done():
@@ -1431,6 +1382,33 @@ class ChartFlow:
             self.schedule_follow()
         if self.viewing is None or self.viewing.done():
             self.viewing = self.spawn(self.follow_view())
+        if moved:
+            self.schedule_slices()
+
+    def schedule_slices(self) -> None:
+        """Re-send the visible slices once the view has stopped for SLICE_DEBOUNCE_SECONDS; a pan
+        within the rows already on the stream sends nothing."""
+        if self._closed or self.replay is not None or self.muted:
+            return
+        task = self._slice_task
+        if task is not None and not task.done():
+            task.cancel()
+        self._slice_task = asyncio.create_task(self.resend_slices())
+        self._tasks.add(self._slice_task)
+        self._slice_task.add_done_callback(self._tasks.discard)
+
+    async def resend_slices(self) -> None:
+        await asyncio.sleep(SLICE_DEBOUNCE_SECONDS)
+        try:
+            if self._closed or self.replay is not None or self.muted or not self.current:
+                return
+            view = self.view
+            for binding in list(self.bindings.values()):
+                binding.resend_slice(view)
+            for binding in list(self.comparisons.values()):
+                binding.resend_slice(view)
+        except Exception:  # noqa: BLE001 -- the slices are a redraw, never the series' failure
+            LOG.exception("Chart %s could not re-send its slices", self.chart_id)
 
     async def follow_view(self) -> None:
         async with self.lock:
@@ -1448,9 +1426,11 @@ class ChartFlow:
                 if self.view == view:
                     return
 
-    async def backfill(self, to: int | None, bars: int | None, *,
-                       direction: str = "backward", end: int | None = None) -> dict:
+    async def backfill(self, to: int | None, bars: int | None,
+                       after: int | None = None, ahead: int | None = None) -> dict:
+        forward = after is not None or ahead is not None
         pinned: list = []
+        switched = False
         try:
             async with self.lock:
                 if self._closed or not self.current or self.feed is None:
@@ -1462,61 +1442,32 @@ class ChartFlow:
                 pinned.append(base)
             # Wait for the initial window outside self.lock so symbol switches and updates never block on I/O.
             await base.wait_whole(latest_rows=1)
-            need_jump = False
-            was_extended = False
-            in_replay = False
             async with self.lock:
                 if (self._closed or not self.current or self.feed is None
                         or self.feed.raw is not base or self.feed_revision != revision or self.feed_spec != spec):
                     raise self.no_feed()
-                series_dict = getattr(base, "series", None) or {}
-                tf_ms = timeframe_ms(series_dict.get("timeframe")) or 60_000
-                jump_dist = tf_ms * 10_000
-                has_more_after = bool(getattr(base, "has_more_after", False))
-                in_replay = getattr(self, "replay", None) is not None
-                if direction == "forward":
-                    if not has_more_after:
-                        return {
-                            "loaded": 0, "reachedStart": not base.has_more_before,
-                            "limitReached": False, "hasMoreAfter": False, "reattached": False,
-                        }
-                else:
-                    if to is not None and base.columns["time"]:
-                        first_t, last_t = base.columns["time"][0], base.columns["time"][-1]
-                        if first_t <= to <= last_t:
-                            return {
-                                "loaded": 0, "reachedStart": not base.has_more_before,
-                                "limitReached": False, "hasMoreAfter": has_more_after, "reattached": False,
-                            }
-                        if not in_replay:
-                            if to < first_t - jump_dist:
-                                need_jump = True
-                            elif has_more_after and to > last_t + jump_dist:
-                                need_jump = True
-                    if not need_jump and not base.has_more_before and not (
-                        to is not None and has_more_after and to > (base.columns["time"][-1] if base.columns["time"] else -1)
-                    ):
-                        return {
-                            "loaded": 0, "reachedStart": True,
-                            "limitReached": False, "hasMoreAfter": has_more_after, "reattached": False,
-                        }
-                was_extended = self.extended
+                if forward:
+                    if not base.has_more_after:  # already on the live tail: nothing newer, no resend
+                        return {"loaded": 0, "reachedStart": not base.has_more_before,
+                                "limitReached": False, "hasMoreAfter": False}
+                elif not base.has_more_before:  # nothing older: no window of its own, no resend
+                    return {"loaded": 0, "reachedStart": True, "limitReached": False,
+                            "hasMoreAfter": base.has_more_after}
                 if not self.extended:
                     self._pin_box_size_if_needed()
                     self.extended = True
-                    if in_replay or need_jump:
-                        switched = await self.switch_feed(
-                            self.document,
-                            self.feed_spec,
-                            self.feed_revision,
-                            suppress_emit=True,
-                            skip_subscribe=need_jump,
-                        )
-                    else:
-                        switched = await self.switch_feed(self.document, self.feed_spec, self.feed_revision)
-                    if not switched or not self.current:
+                    switched = True
+                    # The flow takes its own window now; the pages read to fill it are one screen's worth of history,
+                    # not a window each (the switch's first page can still be Market's newest short window).
+                    self.muted = True
+                    in_replay = getattr(self, "replay", None) is not None
+                    if not await (
+                        self.switch_feed(self.document, self.feed_spec, self.feed_revision, suppress_emit=True)
+                        if in_replay else
+                        self.switch_feed(self.document, self.feed_spec, self.feed_revision)
+                    ) or not self.current:
                         raise self.no_feed()
-                    if not need_jump and self.feed is not None and self.feed.ready.is_set() and self.current:
+                    if self.feed is not None and self.feed.ready.is_set() and self.current:
                         await self.follow_indicators(self.document)
                 extended_base = self.feed.raw
                 revision = self.feed_revision
@@ -1525,37 +1476,18 @@ class ChartFlow:
                     extended_base.users += 1
                     pinned.append(extended_base)
             # Perform network/disk backfill outside self.lock, then re-verify generation before returning.
-            if need_jump and to is not None:
-                try:
-                    result = await extended_base.jump_to(to, end_ms=end)
-                except BaseException:
-                    if not was_extended and not extended_base.columns["time"]:
-                        await self._restore_shared_feed_after_failed_jump(extended_base, revision, spec)
-                    raise
-                if not result["loaded"] and not was_extended and not extended_base.columns["time"]:
-                    await self._restore_shared_feed_after_failed_jump(extended_base, revision, spec)
-                    return result
-            else:
-                await extended_base.wait_whole(latest_rows=1)
-                if in_replay:
-                    result = await extended_base.backfill(to=to, bars=bars, direction=direction, end=end, slide=False)
-                elif direction == "backward" and end is None:
-                    result = await extended_base.backfill(to=to, bars=bars)
-                else:
-                    result = await extended_base.backfill(to=to, bars=bars, direction=direction, end=end)
+            await extended_base.wait_whole(latest_rows=1)
+            result = await extended_base.backfill(to=to, bars=bars, after=after, ahead=ahead)
             async with self.lock:
                 if (self._closed or not self.current or self.feed is None
                         or self.feed.raw is not extended_base or self.feed_revision != revision or self.feed_spec != spec):
                     raise self.no_feed()
-                if need_jump and self.feed is not None and self.feed.ready.is_set() and self.current:
-                    await self.follow_indicators(self.document)
                 if getattr(self, "replay", None) is not None and result["loaded"] > 0:
                     self.replay.raw.base = extended_base
                     added = self.replay.raw.prepend_history(extended_base.columns)
                     if added > 0:
                         for binding in self.comparisons.values():
                             binding.replace()
-                            binding.schedule_sync_window()
                         for binding in list(getattr(self, "replay_bindings", {}).values()):
                             if binding.reads_signals:
                                 self.spawn(binding.refresh_window_signals())
@@ -1582,61 +1514,45 @@ class ChartFlow:
                             LOG.warning("Failed to release pinned feed %s during backfill cleanup: %s", getattr(feed, "key", feed), exc)
                             if first_error is None:
                                 first_error = exc
+            if switched:
+                self.muted = False
+                self.finish_backfill()
             if cancelled:
                 raise asyncio.CancelledError
             if first_error is not None and sys.exc_info()[0] is None:
                 raise first_error
 
-    async def _restore_shared_feed_after_failed_jump(self, failed_base: Feed, revision: int, spec: tuple) -> None:
-        """If an initial one-step ``jump_to`` fails or yields zero bars on a fresh unsubscribed private
-        feed, switch cleanly back to the shared live feed instead of leaving the chart blank."""
-        async with self.lock:
-            if (
-                self._closed
-                or not self.current
-                or self.feed is None
-                or self.feed.raw is not failed_base
-                or self.feed_revision != revision
-                or self.feed_spec != spec
-            ):
-                return
-            self.extended = False
-            self._pinned_box_size = None
-            try:
-                switched = await self.switch_feed(self.document, self.feed_spec, self.feed_revision)
-                if switched and self.current and self.feed is not None and self.feed.ready.is_set():
-                    await self.follow_indicators(self.document)
-            except Exception:  # noqa: BLE001 -- preserve original jump_to error for the caller
-                LOG.warning("Failed to restore shared feed for chart %s after failed jump_to", self.chart_id)
-
-    async def jump_latest(self) -> dict:
-        """Switch cleanly back to the shared live 10k feed (user clicked 'Jump to latest')."""
-        async with self.lock:
-            if self._closed or not self.current or self.feed is None:
-                raise self.no_feed()
-            if not self.extended and not getattr(self.feed.raw, "has_more_after", False):
-                return {"switched": False, "rows": len(self.feed.columns["time"])}
-            self.extended = False
-            self._pinned_box_size = None
-            switched = await self.switch_feed(self.document, self.feed_spec, self.feed_revision)
-            if not switched or not self.current or self.feed is None:
-                raise self.no_feed()
-            if self.feed.ready.is_set():
-                await self.follow_indicators(self.document)
-            for comp in self.comparisons.values():
-                comp.schedule_sync_window()
-            return {"switched": True, "rows": len(self.feed.columns["time"])}
+    def finish_backfill(self) -> None:
+        """After a switched backfill: one window for the screen (the pages it read built it), then each indicator's
+        rows again and the comparisons, in that order."""
+        if self._closed or self.replay is not None or not self.current or self.feed is None or not self.feed.ready.is_set():
+            return
+        self.on_replaced(self.feed)
+        for binding in self.bindings.values():
+            binding.resend()
+        for binding in self.comparisons.values():
+            binding.replace()
+        if self.feed.status is not None:
+            self.on_status(self.feed)
 
     # ── feed events ──
 
     def on_replaced(self, feed) -> None:
-        if self.replay is not None or not self.current:
+        if self.muted or self.replay is not None or not self.current:
             return
         self.replaced_sent = True
-        self.out.put(bars_item(feed, "replace", 0))
+        version = getattr(feed, "window_version", None)
+        # A backfill ends with one on_replaced for the listeners that recompute the whole window
+        # (Pine, alerts) after its pages already went out as prepend/append items. The reader is
+        # already at that window then, and sending it again is exactly the whole-window re-send
+        # phase 2A removes; a real replace (open, switch, recovery) carries a new version.
+        carried = self.sent_window is not None and self.sent_window[0] is feed
+        if not (carried and version is not None and self.sent_window[1] == version):
+            self.out.put(bars_item(feed, "replace", 0))
+            self.sent_window = (feed, version)
+            self.sent_price_format = feed.price_format
         for binding in self.comparisons.values():
             binding.replace()
-            binding.schedule_sync_window()
         self.on_forming(feed)  # the window's forming bar goes out before rows computed from it
         if (self.latest_document is not None and not self._closed
                 and any(item.id not in self.bindings for item in self.latest_document.indicators)):
@@ -1656,22 +1572,42 @@ class ChartFlow:
                 ):
                     self.spawn(binding.refresh_window_signals())
 
+    def on_prepended(self, feed, count: int, drop_after: int) -> None:
+        """One older Market page went into the window: send only its rows (protocol 8.1). A
+        listener that does not apply prepends in place hears the on_replaced that ends the
+        backfill instead; the flow sends this page whole, never split."""
+        if self.muted or self.replay is not None or not self.current or not self.replaced_sent:
+            return
+        price_format = feed.price_format if feed.price_format != self.sent_price_format else None
+        self.out.put(bars_item(feed, "prepend", 0, count, drop_after=drop_after, price_format=price_format))
+        self.sent_window = (feed, feed.window_version)
+        self.sent_price_format = feed.price_format
+
     def on_appended(self, feed, count: int) -> None:
-        if self.replay is not None or not self.current or not self.replaced_sent:
+        if self.muted or self.replay is not None or not self.current or not self.replaced_sent:
             return
         start = len(feed.columns["time"]) - count
-        self.out.put(bars_item(feed, "append", start))
+        self.out.put(bars_item(feed, "append", start, drop_before=getattr(feed, "appended_drop", 0)))
+        self.sent_window = (feed, getattr(feed, "window_version", None))
         for binding in self.comparisons.values():
             binding.main_appended(start)
 
     def on_spliced(self, feed, start: int) -> None:
-        if self.replay is None and self.current and self.replaced_sent:
+        if not self.muted and self.replay is None and self.current and self.replaced_sent:
             self.out.put(bars_item(feed, "splice", start))
+            self.sent_window = (feed, getattr(feed, "window_version", None))
             for binding in self.comparisons.values():
                 binding.replace()
 
+    def on_format(self, feed) -> None:
+        if self.current:
+            self.out.put({"type": "price_format", "priceFormat": feed.price_format})
+            self.sent_price_format = feed.price_format
+
     def on_forming(self, feed) -> None:
-        if self.replay is None and self.current and self.replaced_sent and not feed.projected and feed.forming is not None:
+        if self.muted or self.replay is not None:
+            return
+        if self.current and self.replaced_sent and not feed.projected and feed.forming is not None:
             self.out.put({"type": "update", "replay": False, "bar": feed.forming})
             for binding in self.comparisons.values():
                 binding.latest()
@@ -1679,10 +1615,6 @@ class ChartFlow:
     def on_status(self, feed) -> None:
         if self.current and self.replay is None:
             self.out.put(feed.status)
-
-    def on_format(self, feed) -> None:
-        if self.current:
-            self.out.put({"type": "price_format", "priceFormat": feed.price_format})
 
     async def close(self) -> None:
         self._closed = True

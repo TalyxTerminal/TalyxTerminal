@@ -20,7 +20,7 @@ from __future__ import annotations
 
 from typing import Annotated, Literal, NotRequired, TypedDict
 
-from pydantic import Field, JsonValue
+from pydantic import Field, JsonValue, model_validator
 
 from vocabulary.python.types import FileRef
 
@@ -29,7 +29,11 @@ from .models import ResearchWindow
 
 Ms = Annotated[int, Field(ge=0)]
 Text = Annotated[str, Field(min_length=1, max_length=4000)]
-MAX_WINDOW = 50_000
+#: Bars a feed holds in memory at most. History itself is unlimited: a window reaching back
+#: past the budget slides (drops its newest tail) instead of refusing, and the tail can be
+#: fetched forward again. The budget is a memory bound, not a history bound (see feeds.Feed).
+RESIDENT_BUDGET = 100_000
+MAX_WINDOW = RESIDENT_BUDGET  # legacy alias: the resident budget, no longer a history limit
 DEFAULT_WINDOW = 10_000
 
 
@@ -120,14 +124,22 @@ class ChartSave(Model):
 
 
 class Backfill(Model):
-    """Extend or slide the window back to ``to`` (a time) or by ``bars`` more bars; ``direction="forward"``
-    slides toward newer history when viewing a historical window. The result arrives on the chart stream
-    as ``bars replace``."""
+    """Extend the window back to ``to`` (a time) or by ``bars`` more bars, or forward to
+    ``after`` (a time) or by ``ahead`` more bars; exactly one. The result arrives on the
+    chart stream as ``bars replace``. There is no total-history limit: a window that grows
+    past ``RESIDENT_BUDGET`` slides instead of refusing (``hasMoreAfter`` / ``hasMoreBefore``
+    say which sides still have bars in Market)."""
     chartId: Id
     to: Ms | None = None
-    bars: Annotated[int, Field(ge=1, le=MAX_WINDOW)] | None = None
-    direction: Literal["backward", "forward"] = "backward"
-    end: Ms | None = None
+    bars: Annotated[int, Field(ge=1, le=RESIDENT_BUDGET)] | None = None
+    after: Ms | None = None
+    ahead: Annotated[int, Field(ge=1, le=RESIDENT_BUDGET)] | None = None
+
+    @model_validator(mode="after")
+    def _exactly_one(self):
+        if sum(value is not None for value in (self.to, self.bars, self.after, self.ahead)) != 1:
+            raise ValueError("Give exactly one of to, bars, after and ahead")
+        return self
 
 
 class VisibleRange(Model):
@@ -139,25 +151,19 @@ class VisibleRange(Model):
     chartId: Id
     left: Ms | None = None
     right: Ms | None = None
-    bars: Annotated[int, Field(ge=1, le=MAX_WINDOW)] | None = None
-    rightMargin: Annotated[int, Field(ge=0, le=MAX_WINDOW)] = 0
+    bars: Annotated[int, Field(ge=1, le=RESIDENT_BUDGET)] | None = None
+    rightMargin: Annotated[int, Field(ge=0, le=RESIDENT_BUDGET)] = 0
 
 
 class BackfillResult(Model):
-    """``reachedStart``: Market has nothing older. ``limitReached``: always False on sliding windows.
-    ``hasMoreAfter``: newer bars exist after this historical window. ``reattached``: forward slide
-    smoothly re-attached to live updates."""
+    """``reachedStart``: Market has nothing older. ``hasMoreAfter``: Market has newer bars than
+    the (slid) window's end; fetch forward to rejoin the live tail. ``limitReached`` is kept
+    for compatibility and is always false now: history has no total limit, only the resident
+    budget, which slides rather than refuses."""
     loaded: int
     reachedStart: bool
-    limitReached: bool = False
+    limitReached: bool
     hasMoreAfter: bool = False
-    reattached: bool = False
-
-
-class JumpLatestResult(Model):
-    """Result of returning a historical/extended chart back to the shared live 10k feed."""
-    switched: bool
-    rows: int
 
 
 class AvwapPrefixRequest(Model):
@@ -543,7 +549,6 @@ ROUTES = {
     "/charts/redo": (ChartStep, ChartMutationState),
     "/charts/save": (ChartSave, Empty),
     "/charts/backfill": (Backfill, BackfillResult),
-    "/charts/jump-latest": (ChartTarget, JumpLatestResult),
     "/charts/avwap-prefix": (AvwapPrefixRequest, AvwapPrefixResult),
     "/charts/view": (VisibleRange, Empty),
     "/charts/refresh": (ChartTarget, Empty),
@@ -599,12 +604,14 @@ class PriceFormat(TypedDict):
 class BarsItem(TypedDict):
     """Closed bars as columns. ``replace``: the whole window (start, the fill to 10,000 bars when
     Market had fewer locally, revision, recovery, switch, backfill, replay start) — drop
-    everything and take these. ``append``: newly closed bars after the last one. ``splice``
-    (Heikin Ashi and brick chart types): drop bars from index ``start`` on, then append these.
-    ``volume`` items may be null. ``sourceTime`` only on projected types. A replace's
-    ``priceFormat`` may come from the data until Market's terms arrive (``price_format``)."""
+    everything and take these. ``prepend``: one older Market page inserted before the window (the
+    data-window second stage), never split. ``append``: newly closed bars after the last one.
+    ``splice`` (Heikin Ashi and brick chart types): drop bars from index ``start`` on, then append
+    these. ``volume`` items may be null. ``sourceTime`` only on projected types. A replace's
+    ``priceFormat`` may come from the data until Market's terms arrive (``price_format``); a
+    prepend carries it only when it changed."""
     type: Literal["bars"]
-    op: Literal["replace", "append", "splice"]
+    op: Literal["replace", "prepend", "append", "splice"]
     replay: bool
     time: list[int]
     closeTime: list[int]
@@ -615,11 +622,13 @@ class BarsItem(TypedDict):
     volume: list[float | None]
     sourceTime: NotRequired[list[int]]
     start: NotRequired[int]                 # splice
-    priceFormat: NotRequired[PriceFormat]   # replace
-    hasMoreBefore: NotRequired[bool]        # replace: Market has older bars
-    hasMoreAfter: NotRequired[bool]         # replace: newer bars exist after this historical window
+    priceFormat: NotRequired[PriceFormat]   # replace, or prepend when it changed
+    dropAfter: NotRequired[int]             # prepend: newest rows the sliding budget evicted (0 normally)
+    dropBefore: NotRequired[int]            # append: oldest rows the sliding budget evicted (only when non-zero)
+    hasMoreBefore: NotRequired[bool]        # replace/prepend: Market has older bars than the window start
+    hasMoreAfter: NotRequired[bool]         # replace: Market has newer bars than the window end (window slid back)
     windowRows: NotRequired[int]            # first frame of a window delivered in several pieces
-    limitReached: NotRequired[bool]         # replace: kept for wire compatibility (False on sliding window)
+    limitReached: NotRequired[bool]         # always false now (kept for compatibility; the window slides)
     partial: NotRequired[bool]              # replace: Market is still filling the initial window
     boxSize: NotRequired[float | None]      # replace on projected types: their box, if they have one
 

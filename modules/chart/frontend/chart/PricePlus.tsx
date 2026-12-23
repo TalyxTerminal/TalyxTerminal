@@ -1,6 +1,7 @@
 import { t } from "../i18n";
 /* TradingView's "+" by the price scale: it follows the crosshair's price in the price pane, and a click adds an alert
-   at that price. The binding leaves it in place while the pointer moves onto it. */
+   at that price. The binding keeps it in place while the pointer moves onto it (the engine stops reporting the
+   crosshair there); leaving the button clears it. */
 import { TxIconButton } from "@talyx/sdk";
 import { chartEntry, openOverlay, setPricePointer, useStore } from "../store";
 import { shownFormat } from "../engine/precision";

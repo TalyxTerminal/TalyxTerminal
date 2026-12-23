@@ -36,6 +36,7 @@ LOG = logging.getLogger(__name__)
 ROOT = Path(__file__).resolve().parents[4]
 LINE_LIMIT = 256 * 1024 * 1024
 OFFLOAD_BYTES = 65_536
+SHUTDOWN_SECONDS = 2.0     # SIGTERM first, then SIGKILL: see Job.stop (multiprocessing resource tracker cleanup)
 
 
 def _encode_message(message: dict) -> bytes:
@@ -202,9 +203,9 @@ class PineProcess:
         finally:
             self.replies.pop(request, None)
 
-    def kill(self) -> None:
+    async def kill(self) -> None:
         """Ends the process and what its scripts started; ``on_exit`` follows (a stuck user script)."""
-        self.job.terminate()
+        await self.job.stop(SHUTDOWN_SECONDS)
 
     async def close(self) -> None:
         self.closing = True
@@ -212,7 +213,7 @@ class PineProcess:
         if self.writer is not None:
             self.writer.cancel()
             await asyncio.gather(self.writer, return_exceptions=True)
-        self.job.terminate()
+        await self.job.stop(SHUTDOWN_SECONDS)
         await self.process.wait()
         await self.job.ended()
         self.job.close()
