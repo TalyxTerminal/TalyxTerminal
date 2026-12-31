@@ -84,6 +84,8 @@ Community-built modules use the same public contracts as official modules. Brows
 
 New to TALYX? The [user guide](docs/user-guide.md) walks through installing, workspaces, Market, Chart, Quant, Agent and Developer, and where your data lives. 中文版：[使用指南](docs/user-guide.zh-CN.md)。
 
+<p align="center"><img src=".github/assets/screenshot-home.jpg" alt="TALYX Home screen"></p>
+
 ## Quick start
 
 Download the installer from [Releases](https://github.com/talyxterminal/TalyxTerminal/releases) and run it. Or run from source:

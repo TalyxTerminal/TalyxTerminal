@@ -84,6 +84,8 @@ Los módulos creados por la comunidad usan exactamente los mismos contratos púb
 
 La guía explica cómo instalar TALYX y usar cada módulo. Está disponible en [inglés](../user-guide.md) y en [chino simplificado](../user-guide.zh-CN.md).
 
+<p align="center"><img src="../../.github/assets/screenshot-home.jpg" alt="Pantalla de inicio de TALYX"></p>
+
 ## Inicio rápido
 
 Descarga el instalador desde [Releases](https://github.com/talyxterminal/TalyxTerminal/releases) y ejecútalo. O ejecútalo desde el código fuente:

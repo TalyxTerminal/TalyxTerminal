@@ -84,6 +84,8 @@ TalyxTerminal はひとつの巨大なアプリケーションではありませ
 
 インストール方法と各モジュールの使い方は、[英語版](../user-guide.md)または[簡体字中国語版](../user-guide.zh-CN.md)で確認できます。
 
+<p align="center"><img src="../../.github/assets/screenshot-home.jpg" alt="TALYX ホーム画面"></p>
+
 ## クイックスタート
 
 [Releases](https://github.com/talyxterminal/TalyxTerminal/releases) からインストーラーをダウンロードして実行してください。ソースから動かすこともできます：

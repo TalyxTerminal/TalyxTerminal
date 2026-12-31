@@ -84,6 +84,8 @@ TalyxTerminal — это не одно большое приложение, а �
 
 Как установить TALYX и работать с каждым модулем, описано в руководстве на [английском](../user-guide.md) и [китайском (упрощённое письмо)](../user-guide.zh-CN.md).
 
+<p align="center"><img src="../../.github/assets/screenshot-home.jpg" alt="Главный экран TALYX"></p>
+
 ## Быстрый старт
 
 Скачайте установщик со страницы [Releases](https://github.com/talyxterminal/TalyxTerminal/releases) и запустите его. Или запустите из исходного кода:

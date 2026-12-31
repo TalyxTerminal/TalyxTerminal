@@ -84,6 +84,8 @@ TalyxTerminal 不是一個大而全的應用程式，而是一層很薄的平台
 
 [簡體中文版](../user-guide.zh-CN.md)和[英文版](../user-guide.md)介紹安裝方式與各模組的用法。
 
+<p align="center"><img src="../../.github/assets/screenshot-home.jpg" alt="TALYX 主畫面"></p>
+
 ## 快速開始
 
 從 [Releases](https://github.com/talyxterminal/TalyxTerminal/releases) 下載安裝程式執行即可。也可以從原始碼執行：

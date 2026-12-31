@@ -84,6 +84,8 @@ TalyxTerminal은 하나의 거대한 애플리케이션이 아닙니다. 얇은 
 
 설치 방법과 모듈별 사용법은 [영문 안내서](../user-guide.md)와 [중국어 간체 안내서](../user-guide.zh-CN.md)에서 확인할 수 있습니다.
 
+<p align="center"><img src="../../.github/assets/screenshot-home.jpg" alt="TALYX 홈 화면"></p>
+
 ## 빠른 시작
 
 [Releases](https://github.com/talyxterminal/TalyxTerminal/releases)에서 설치 파일을 내려받아 실행하세요. 소스에서 실행할 수도 있습니다:
