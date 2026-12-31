@@ -9,8 +9,10 @@ Every day boundary is UTC (OKX's ``1D`` is Hong Kong time; CCXT asks ``1Dutc``).
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import re
 import threading
+import time
 from collections import deque
 from typing import Any
 
@@ -209,6 +211,7 @@ _STATIC_TIMEFRAMES: dict[str, tuple[str, ...]] = {
 }
 _TIMEFRAMES: dict[str, dict] = {}
 _ccxt_ready = False
+_ccxt_pro_ready = False
 _ccxt_import_lock = threading.Lock()
 
 
@@ -221,15 +224,33 @@ def _import_ccxt() -> None:
             return
         import ccxt  # noqa: F401
         import ccxt.async_support  # noqa: F401
-        import ccxt.pro  # noqa: F401
         _ccxt_ready = True
 
 
+def _import_ccxt_pro() -> None:
+    global _ccxt_pro_ready
+    if _ccxt_pro_ready:
+        return
+    _import_ccxt()
+    with _ccxt_import_lock:
+        if _ccxt_pro_ready:
+            return
+        import ccxt.pro  # noqa: F401
+        _ccxt_pro_ready = True
+
+
 async def ensure_ccxt() -> None:
-    """Import CCXT off the event loop before the first REST/WS call touches it."""
+    """Import CCXT REST modules off the event loop before the first REST call touches them."""
     if _ccxt_ready:
         return
     await asyncio.to_thread(_import_ccxt)
+
+
+async def ensure_ccxt_pro() -> None:
+    """Import CCXT Pro WebSocket modules lazily off the event loop only when live WS is needed."""
+    if _ccxt_pro_ready:
+        return
+    await asyncio.to_thread(_import_ccxt_pro)
 
 
 def _venue_timeframes(source_id: str) -> dict:
@@ -285,6 +306,9 @@ class CryptoSource(Source):
         super().__init__(market)
         self._clients: dict[tuple[str, str], Any] = {}
         self._pro: dict[tuple[str, str], Any] = {}
+        self._client_used_at: dict[tuple[str, str], float] = {}
+        self._pro_used_at: dict[tuple[str, str], float] = {}
+        self._pro_active: dict[tuple[str, str], int] = {}
         self._loading: dict[tuple[str, str], asyncio.Task] = {}
         self._pools: dict[str, Any] = {}
         self._native_id_cache: dict[str, dict[str, dict[str, Any]]] = {}
@@ -416,14 +440,16 @@ class CryptoSource(Source):
         if client is None:
             client = network.ccxt_client(venue, environment=environment, **self._route_kwargs(venue))
             self._clients[key] = client
+        self._client_used_at[key] = time.monotonic()
         return client
 
     async def markets(self, venue: str, environment: str = "production") -> dict:
         await ensure_ccxt()
         client = self.client(venue, environment)
+        key = (venue, environment)
+        self._client_used_at[key] = time.monotonic()
         if client.markets:
             return client.markets
-        key = (venue, environment)
         task = self._loading.get(key)
         if task is None or task.done():
             task = self._loading[key] = asyncio.create_task(self._load(venue, client, environment))
@@ -431,10 +457,8 @@ class CryptoSource(Source):
         await asyncio.shield(task)
         return client.markets
 
-    async def _load(self, venue: str, client, environment: str) -> None:
-        """The venue's market list, fetched and parsed by a synchronous client in a worker thread, then handed to
-        ``client`` as it is (CCXT's ``set_markets_from_exchange``): parsing it on the event loop stalled every chart
-        and quote 0.4-0.75 s on Binance."""
+    async def _load_sync_loader(self, venue: str, environment: str):
+        """Fetch and parse a venue's market list in a worker thread using a short-lived sync client."""
         def load():
             loader = network.ccxt_client(
                 venue,
@@ -449,20 +473,50 @@ class CryptoSource(Source):
 
         async def in_thread():
             return await asyncio.to_thread(load)
-        client.set_markets_from_exchange(await self._call(venue, in_thread))
+
+        return await self._call(venue, in_thread)
+
+    async def _load(self, venue: str, client, environment: str) -> None:
+        """Hand the worker-loaded market table into ``client`` without stalling the event loop."""
+        loader = await self._load_sync_loader(venue, environment)
+        client.set_markets_from_exchange(loader)
 
     async def catalog(self, source_id: str, scope: dict, environment: str, cursor: str | None
                       ) -> tuple[list[dict], str | None]:
-        markets = await self.markets(source_id, environment)
+        await ensure_ccxt()
+        key = (source_id, environment)
+        existing = self._clients.get(key)
+        temp_loader = None
+        if existing is not None and existing.markets:
+            self._client_used_at[key] = time.monotonic()
+            markets = existing.markets
+        else:
+            # One-shot catalog scan uses a temporary sync loader and drops it immediately after
+            # extracting records so all 14 exchanges' raw CCXT market trees do not stay resident in RAM.
+            temp_loader = await self._load_sync_loader(source_id, environment)
+            markets = temp_loader.markets or {}
         categories = {}
         if source_id == "gate" and environment == "production":
-            client = self.client(source_id, environment)
-            rows = await self._call(source_id, client.publicSpotGetCurrencies)
+            if existing is not None:
+                rows = await self._call(source_id, existing.publicSpotGetCurrencies)
+            else:
+                temp_async = network.ccxt_client(source_id, environment=environment, **self._route_kwargs(source_id))
+                try:
+                    rows = await self._call(source_id, temp_async.publicSpotGetCurrencies)
+                finally:
+                    await temp_async.close()
             categories = {item["currency"]: item.get("category") for item in rows}
         records = [record_of(source_id, market, categories) for market in markets.values()
                    if market["expiry"] is None or market["expiry"] > now_ns() // MS]
         if source_id == "binance" and environment == "production":
             records += await self._binance_delisted(markets)
+        if temp_loader is not None:
+            close_fn = getattr(temp_loader, "close", None)
+            if callable(close_fn):
+                res = close_fn()
+                if asyncio.iscoroutine(res):
+                    await res
+            temp_loader = None
         return [{"type": "contract", "instrument": record} for record in records], None
 
     async def _binance_delisted(self, markets: dict) -> list[dict]:
@@ -2066,14 +2120,15 @@ class CryptoSource(Source):
             finally:
                 await hub_iter.aclose()
             return
-        client = self.pro_client(source_id, target.environment)
-        try:
-            async for event in crypto_live.ccxt_observations(client, symbol, kind, depth, instrument=target.instrument):
-                yield event
-        except MarketError:
-            raise
-        except Exception as exc:  # noqa: BLE001 - CCXT errors map to Market codes
-            raise await self._mapped(source_id, exc) from exc
+        await ensure_ccxt_pro()
+        with self._use_pro_client(source_id, target.environment) as client:
+            try:
+                async for event in crypto_live.ccxt_observations(client, symbol, kind, depth, instrument=target.instrument):
+                    yield event
+            except MarketError:
+                raise
+            except Exception as exc:  # noqa: BLE001 - CCXT errors map to Market codes
+                raise await self._mapped(source_id, exc) from exc
 
     async def _poll(self, source_id: str, target: Target, kind: str):
         """Funding and open interest: few venues push them, so the REST value is polled."""
@@ -2209,25 +2264,44 @@ class CryptoSource(Source):
             finally:
                 await bars_iter.aclose()
             return
-        client = self.pro_client(source_id, target.environment)
-        if kind == "bars" and source_id == "coinbase" and timeframe == "1m":
-            scale, is_inverse = _volume_conversion(source_id, target.instrument, price_basis)
-            iterator = crypto_live.coinbase_minutes(client, symbol, volume_scale=scale, inverse_volume=is_inverse)
-        elif kind == "bars":
-            scale, is_inverse = _volume_conversion(source_id, target.instrument, price_basis)
-            iterator = crypto_live.ccxt_bars(client, symbol, timeframe, {},
-                                             volume_scale=scale, inverse_volume=is_inverse)
-        else:
-            iterator = crypto_live.ccxt_ticker(client, symbol)
+        await ensure_ccxt_pro()
+        with self._use_pro_client(source_id, target.environment) as client:
+            if kind == "bars" and source_id == "coinbase" and timeframe == "1m":
+                scale, is_inverse = _volume_conversion(source_id, target.instrument, price_basis)
+                iterator = crypto_live.coinbase_minutes(client, symbol, volume_scale=scale, inverse_volume=is_inverse)
+            elif kind == "bars":
+                scale, is_inverse = _volume_conversion(source_id, target.instrument, price_basis)
+                iterator = crypto_live.ccxt_bars(client, symbol, timeframe, {},
+                                                 volume_scale=scale, inverse_volume=is_inverse)
+            else:
+                iterator = crypto_live.ccxt_ticker(client, symbol)
+            try:
+                async for event in iterator:
+                    yield event
+            except MarketError:
+                raise
+            except Exception as exc:  # noqa: BLE001 - CCXT errors map to Market codes
+                raise await self._mapped(source_id, exc) from exc
+
+    @contextlib.contextmanager
+    def _use_pro_client(self, venue: str, environment: str = "production"):
+        """Pin a CCXT Pro client against idle eviction while an active live stream consumes it."""
+        key = (venue, environment)
+        client = self.pro_client(venue, environment)
+        self._pro_active[key] = self._pro_active.get(key, 0) + 1
         try:
-            async for event in iterator:
-                yield event
-        except MarketError:
-            raise
-        except Exception as exc:  # noqa: BLE001 - CCXT errors map to Market codes
-            raise await self._mapped(source_id, exc) from exc
+            yield client
+        finally:
+            remaining = self._pro_active.get(key, 0) - 1
+            if remaining > 0:
+                self._pro_active[key] = remaining
+            else:
+                self._pro_active.pop(key, None)
+                if key in self._pro:
+                    self._pro_used_at[key] = time.monotonic()
 
     def pro_client(self, venue: str, environment: str = "production"):
+        _import_ccxt_pro()
         key = (venue, environment)
         client = self._pro.get(key)
         if client is None:
@@ -2242,7 +2316,43 @@ class CryptoSource(Source):
             rest = self._clients.get(key)
             if rest is not None and rest.markets:
                 client.set_markets_from_exchange(rest)
+        self._pro_used_at[key] = time.monotonic()
         return client
+
+    async def evict_idle_clients(self, *, idle_seconds: float = 3600.0) -> int:
+        """Close and release CCXT REST/Pro clients that have been idle longer than ``idle_seconds``."""
+        now_t = time.monotonic()
+        evicted = 0
+        for key in list(self._clients):
+            task = self._loading.get(key)
+            if task is not None and not task.done():
+                continue
+            last_used = self._client_used_at.get(key, 0.0)
+            if (now_t - last_used) < idle_seconds:
+                continue
+            client = self._clients.pop(key, None)
+            self._client_used_at.pop(key, None)
+            if client is not None:
+                await client.close()
+                evicted += 1
+        active_hub_keys = {(k[0], k[1]) for k in getattr(self._trade_hub, "_tasks", ())}
+        for key in list(self._pro):
+            if self._pro_active.get(key, 0) > 0 or key in active_hub_keys:
+                continue
+            last_used = self._pro_used_at.get(key, 0.0)
+            if (now_t - last_used) < idle_seconds:
+                continue
+            client = self._pro.pop(key, None)
+            self._pro_used_at.pop(key, None)
+            self._pro_active.pop(key, None)
+            if client is not None:
+                await client.close()
+                evicted += 1
+        for venue in list(self._native_id_cache_at):
+            if (now_t - self._native_id_cache_at.get(venue, 0.0)) >= idle_seconds:
+                self._native_id_cache.pop(venue, None)
+                self._native_id_cache_at.pop(venue, None)
+        return evicted
 
     async def _mapped(self, venue: str, exc: BaseException) -> MarketError:
         async def fail():
@@ -2402,9 +2512,12 @@ class CryptoSource(Source):
             await pool.close()
         for key in [k for k in self._clients if k[0] == venue]:
             client = self._clients.pop(key)
+            self._client_used_at.pop(key, None)
             await client.close()
         for key in [k for k in self._pro if k[0] == venue]:
             client = self._pro.pop(key)
+            self._pro_used_at.pop(key, None)
+            self._pro_active.pop(key, None)
             await client.close()
 
     async def reset_network(self, source_id: str) -> None:
@@ -2422,6 +2535,9 @@ class CryptoSource(Source):
             await client.close()
         self._clients.clear()
         self._pro.clear()
+        self._client_used_at.clear()
+        self._pro_used_at.clear()
+        self._pro_active.clear()
 
 
 _STATUS = re.compile(r"\b(?:GET|POST|PUT|DELETE)\s+\S+\s+([1-5]\d\d)\b|^\S+\s+([1-5]\d\d)\b")

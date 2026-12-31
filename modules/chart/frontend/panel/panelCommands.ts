@@ -39,6 +39,7 @@ export interface NavigateCommandResult {
   to: number | null;
   autoScale: boolean;
   backfilling: boolean;
+  clampedReason?: string | null;
 }
 
 function usedInOtherPanels(panelId: string, chartId: string): boolean {
@@ -184,27 +185,40 @@ export async function executeChartNavigation(
   }
   const times = entry.feed.bars.time;
   let backfilling = false;
+  let clampedReason: string | null = null;
   switch (command.op) {
     case "goto_time": {
       if (typeof command.at !== "number" || !Number.isFinite(command.at)) {
         throw failure("invalid_input", t("goto_time requires a timestamp"));
       }
-      backfilling = times.length > 0 && (
-        (command.at < times[0] && entry.feed.hasMoreBefore)
-        || (command.at > times[times.length - 1] && entry.feed.hasMoreAfter)
-      );
-      focusChart(chartId, { at: command.at });
+      if (typeof binding?.navigateTo === "function") {
+        const nav = await binding.navigateTo({ op: "goto_time", at: command.at });
+        backfilling = nav.backfilling;
+        clampedReason = nav.clampedReason;
+      } else {
+        backfilling = times.length > 0 && (
+          (command.at < times[0] && entry.feed.hasMoreBefore)
+          || (command.at > times[times.length - 1] && entry.feed.hasMoreAfter)
+        );
+        focusChart(chartId, { at: command.at });
+      }
       break;
     }
     case "goto_range": {
       if (typeof command.from !== "number" || !Number.isFinite(command.from)) {
         throw failure("invalid_input", t("goto_range requires a start timestamp"));
       }
-      backfilling = times.length > 0 && (
-        (command.from < times[0] && entry.feed.hasMoreBefore)
-        || (command.from > times[times.length - 1] && entry.feed.hasMoreAfter)
-      );
-      focusChart(chartId, { from: command.from, to: command.to ?? null });
+      if (typeof binding?.navigateTo === "function") {
+        const nav = await binding.navigateTo({ op: "goto_range", from: command.from, to: command.to ?? null });
+        backfilling = nav.backfilling;
+        clampedReason = nav.clampedReason;
+      } else {
+        backfilling = times.length > 0 && (
+          (command.from < times[0] && entry.feed.hasMoreBefore)
+          || (command.from > times[times.length - 1] && entry.feed.hasMoreAfter)
+        );
+        focusChart(chartId, { from: command.from, to: command.to ?? null });
+      }
       break;
     }
     case "jump_latest":
@@ -231,6 +245,7 @@ export async function executeChartNavigation(
     to,
     autoScale: Boolean(chartEntry(chartId)?.autoScale),
     backfilling,
+    ...(clampedReason ? { clampedReason } : {}),
   };
   return result as unknown as Record<string, unknown>;
 }

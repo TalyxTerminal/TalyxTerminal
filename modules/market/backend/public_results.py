@@ -31,7 +31,7 @@ class CodePeriod(Model):
 
 
 class Match(Model):
-    status: Literal["found", "redirect", "ambiguous", "not_found"]
+    status: Literal["found", "redirect", "ambiguous", "not_found", "unavailable"]
     symbol: str
     instrument: m.Instrument | None = None
     previousId: str | None = None
@@ -39,6 +39,7 @@ class Match(Model):
     codes: list[CodePeriod] | None = None
     externalIds: dict[str, str] | None = None
     conflicts: list[m.Conflict] | None = None
+    problem: m.Problem | None = None
 
 
 class Matches(Model):
@@ -137,7 +138,7 @@ class Quote(Model):
 
 class QuoteItem(Model):
     symbol: str
-    instrumentId: str
+    instrumentId: str | None = None
     quote: Quote | None
     problem: dict[str, Any] | None
 
@@ -284,6 +285,8 @@ class Download(DownloadState):
     rows: int
     bytes: int
     failed: int
+    canRetry: bool = False
+    failures: list[m.Failure] = Field(default_factory=list)
     waitingFor: str | None
     waitingUntil: str | None
     interruption: str | None

@@ -1,7 +1,7 @@
 /* Market Data panel · Sources tab · MT5 local terminal status, terminal selector,
    startup auto-launch toggle, and server clock timezone editor. */
-import { useEffect, useState } from "react";
-import { TxButton, TxIcon, TxInput, TxSelect, TxSwitch, TxTooltip } from "@talyx/sdk";
+import { useContext, useEffect, useState } from "react";
+import { isImeComposing, ModuleContextProvider, TxButton, TxIcon, TxInput, TxSelect, TxSwitch, TxTooltip } from "@talyx/sdk";
 import { t } from "../i18n";
 import type { Mt5CachedStatus } from "./dataPanelShared";
 import {
@@ -13,6 +13,7 @@ import {
 } from "./dataSourcesModel";
 import { num } from "./format";
 import { isSelectedMt5Terminal } from "./sourceHealth";
+import { isUnsupportedPickerError } from "../panel/importUtils";
 
 const TZ_OFFSETS = Array.from({ length: 27 }, (_, i) => i - 12);
 const formatUtc = (h: number) => h === 0 ? "UTC" : `UTC${h > 0 ? "+" : "−"}${Math.abs(h)}`;
@@ -44,6 +45,10 @@ export function DataSourceMt5Section({
   launching,
   installingBridge = false,
 }: DataSourceMt5SectionProps) {
+  const ctx = useContext(ModuleContextProvider);
+  const [pickerUnsupported, setPickerUnsupported] = useState(false);
+  const pickPath = ctx?.platform?.files?.pickPath;
+  const canPick = Boolean(ctx?.platform?.files?.canPickPath && pickPath) && !pickerUnsupported;
   const terminals = mt5.terminals ?? [];
   const currentPath = (mt5.selectedPath || mt5.path || "").trim();
   const effectiveRule = mt5.effectiveTimezoneRule || (mt5.timezoneRule && mt5.timezoneRule !== "auto" ? mt5.timezoneRule : "");
@@ -92,6 +97,23 @@ export function DataSourceMt5Section({
   const openPathEditor = () => {
     setManualPath(currentPath);
     setEditingPath(true);
+  };
+
+  const browseTerminalPath = () => {
+    if (!canPick || !pickPath || busy) return;
+    void pickPath({
+      mode: "file",
+      title: t("Choose MetaTrader 5 terminal"),
+      allowPackages: true,
+    })
+      .then(picked => {
+        if (!picked) return;
+        setManualPath(picked);
+        setEditingPath(true);
+      })
+      .catch(error => {
+        if (isUnsupportedPickerError(error)) setPickerUnsupported(true);
+      });
   };
 
   const canApplyPath = canApplyMt5TerminalPath(manualPath, currentPath, terminals.length > 0);
@@ -209,10 +231,15 @@ export function DataSourceMt5Section({
             placeholder={t("/Applications/MetaTrader 5.app or C:\\Program Files\\MetaTrader 5")}
             onChange={e => setManualPath(e.target.value)}
             onKeyDown={e => {
-              if (e.key === "Enter" && canApplyPath && !busy) applyPath();
+              if (e.key === "Enter" && !isImeComposing(e) && canApplyPath && !busy) applyPath();
             }}
           />
           <div className="mkb-dp-acts mkb-dp-term-acts">
+            {canPick && (
+              <TxButton size="sm" variant="quiet" disabled={busy} onClick={browseTerminalPath}>
+                <span>{t("Browse…")}</span>
+              </TxButton>
+            )}
             <TxButton size="sm" variant="primary" disabled={busy || !canApplyPath} onClick={applyPath}>
               <span>{t("Save")}</span>
             </TxButton>

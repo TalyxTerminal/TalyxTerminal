@@ -45,8 +45,9 @@ class ModuleLogBuffer:
         self.entries: collections.deque[tuple[int, str, str]] = collections.deque(maxlen=maxlen)
 
     def append(self, line: str) -> tuple[int, str, str]:
+        ts = datetime.now(UTC).isoformat(timespec="milliseconds").replace("+00:00", "Z")
         self.seq += 1
-        entry = (self.seq, datetime.now(UTC).isoformat(timespec="milliseconds").replace("+00:00", "Z"), line)
+        entry = (self.seq, ts, line)
         self.entries.append(entry)
         return entry
 
@@ -375,7 +376,7 @@ class Supervisor:
         buf = self.log_buffers.get(module_id)
         if buf is None:
             buf = self.log_buffers[module_id] = ModuleLogBuffer()
-        buf.append(line)
+        buf.append(self.redact_text(module_id, line))
 
     def read_logs(self, module_id: str, tail: int = 200) -> tuple[int, list[tuple[int, str, str]]]:
         buf = self.log_buffers.get(module_id)

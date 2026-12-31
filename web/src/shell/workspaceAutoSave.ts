@@ -82,7 +82,7 @@ export function useWorkspaceAutoSave({
   blocked: boolean;
   onSaveSilent: () => Promise<void>;
   onSaveError: (reason: unknown) => void;
-  onSettingError: (reason: unknown) => void;
+  onSettingError?: (reason: unknown) => void;
 }) {
   const [autoSave, setAutoSave] = useState(false);
   const callbacks = useRef({ onSaveSilent, onSaveError });
@@ -140,18 +140,21 @@ export function useWorkspaceAutoSave({
     ensureController().sync({ enabled: autoSave, workspace, saving, blocked });
   }, [ensureController, autoSave, workspace, saving, blocked]);
 
-  const toggleAutoSave = useCallback(() => {
+  const toggleAutoSave = useCallback(async () => {
     const next = !autoSave;
     setAutoSave(next);
     if (next) controllerRef.current?.resetFailure();
-    void platformRuntime().platform["settings.write"]({
-      module: "platform",
-      workspaceId: "global",
-      values: { autoSaveWorkspaces: next },
-    }).catch(reason => {
+    try {
+      await platformRuntime().platform["settings.write"]({
+        module: "platform",
+        workspaceId: "global",
+        values: { autoSaveWorkspaces: next },
+      });
+    } catch (reason) {
       setAutoSave(!next);
-      onSettingError(reason);
-    });
+      onSettingError?.(reason);
+      throw reason;
+    }
   }, [autoSave, onSettingError]);
 
   const resetAutoSaveFailure = useCallback(() => {

@@ -200,7 +200,8 @@ direction?: ("backward" | "forward")
 /**
  * ``reachedStart``: Market has nothing older. ``limitReached``: always False on sliding windows.
  * ``hasMoreAfter``: newer bars exist after this historical window. ``reattached``: forward slide
- * smoothly re-attached to live updates.
+ * smoothly re-attached to live updates. ``clampedReason``: set when a requested ``[to, end]`` range
+ * exceeded ``MAX_WINDOW`` and was clamped.
  */
 export interface BackfillResult {
 loaded: number
@@ -209,6 +210,7 @@ limitReached?: boolean
 hasMoreAfter?: boolean
 reattached?: boolean
 historyNotice?: (string | null)
+clampedReason?: (string | null)
 }
 export interface CommunityCheckConflictInput {
 itemId: string
@@ -325,6 +327,7 @@ from?: (string | null)
 to?: (string | null)
 autoScale: boolean
 backfilling?: boolean
+clampedReason?: (string | null)
 }
 export interface ReadAlertInput {
 view: ("list" | "one" | "log")

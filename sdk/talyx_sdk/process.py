@@ -8,6 +8,7 @@ each handler.
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import dataclasses
 import importlib
 import importlib.util
@@ -26,7 +27,7 @@ from typing import Any, is_typeddict
 
 from pydantic import BaseModel, ConfigDict, TypeAdapter, ValidationError
 
-from . import i18n, memory, stall, upgrade, wire
+from . import i18n, jobs, memory, stall, upgrade, wire
 from .declare import ActionSpec, Module, StreamSpec
 from .errors import ContractError
 from .i18n import platform_t
@@ -490,6 +491,14 @@ class ModuleProcess:
             self.pending.pop(request_id, None)
 
 
+    def _terminate_child_jobs(self) -> None:
+        """Terminate all registered child process trees before exiting on abrupt Host disconnect."""
+        for activity in list(self.activities.values()):
+            for job in list(activity.jobs):
+                with contextlib.suppress(Exception):
+                    job.terminate()
+        jobs.terminate_all_jobs()
+
     # ── serving ──────────────────────────────────────────────────────────
 
     async def serve(self) -> None:
@@ -499,6 +508,7 @@ class ModuleProcess:
                     envelope, body = await wire.read_frame(self.reader)
                 except (asyncio.IncompleteReadError, ConnectionError):
                     log.info("The Host closed the connection")
+                    self._terminate_child_jobs()
                     os._exit(0)
                 try:
                     self._dispatch_frame(envelope, body)
@@ -921,6 +931,7 @@ def _route_server(module: Module, ctx: Context):
     wire.patch_uvicorn_ws_shutdown()
     config = uvicorn.Config(
         guarded,
+        loop="asyncio",
         log_level="warning",
         lifespan="off",
         ws="websockets-sansio",
@@ -1029,6 +1040,7 @@ async def main() -> None:
         process.send({"t": "failed"}, wire.encode(error_value(exc)))
         await writer.drain()
         log.error("Start failed\n%s", "".join(traceback.format_exception(exc)))
+        process._terminate_child_jobs()
         os._exit(3)
     await serving
 

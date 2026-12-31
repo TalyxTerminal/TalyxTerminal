@@ -776,7 +776,12 @@ def test_activity_stop_waits_for_job_ended_and_same_tick_task_cancel_no_leak():
         fake_job_obj = Job.__new__(Job)
         fake_job_obj.process = SimpleNamespace(pid=0, returncode=0, poll=lambda: 0)
         fake_job_obj.handle = None
-        fake_job_obj._still_ending = lambda: True  # type: ignore[method-assign]
+        if sys.platform == "win32":
+            fake_job_obj._still_ending = lambda: True  # type: ignore[method-assign]
+        else:
+            fake_job_obj.own_process_group = True
+            fake_job_obj._posix_group_gone = False
+            fake_job_obj._posix_group_alive = lambda: True  # type: ignore[method-assign]
         assert fake_job_obj.alive() is True
 
         job_gate = asyncio.Event()

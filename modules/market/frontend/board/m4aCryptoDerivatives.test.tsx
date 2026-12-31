@@ -910,14 +910,16 @@ describe("M4A real Chromium DOM: CryptoPage (perp:all panorama/map/detail/Enter)
     );
 
     // Import Spot Watchlist -> Liquidations checkbox MUST be disabled!
-    await page.locator("select.mkb-dp-rec-wl").selectOption("wl-spot");
+    await page.locator(".mkb-dp-rec-wl").click();
+    await page.locator('.tx-select-menu [role="option"][data-value="wl-spot"]').click();
     await page.waitForFunction(() => {
       const opt = [...document.querySelectorAll(".mkb-dp-rec-stream-opt")].find(el => el.textContent?.includes("Liquidations"));
       return opt?.getAttribute("data-disabled") === "true";
     });
     // Remove spot chip, then import Perp Watchlist -> Liquidations enabled & included in start_recording batch!
     await page.getByRole("button", { name: "Remove" }).click();
-    await page.locator("select.mkb-dp-rec-wl").selectOption("wl-perps");
+    await page.locator(".mkb-dp-rec-wl").click();
+    await page.locator('.tx-select-menu [role="option"][data-value="wl-perps"]').click();
     await page.waitForFunction(() => {
       const opt = [...document.querySelectorAll(".mkb-dp-rec-stream-opt")].find(el => el.textContent?.includes("Liquidations"));
       return opt?.getAttribute("data-disabled") !== "true";

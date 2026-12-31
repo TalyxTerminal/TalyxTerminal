@@ -1,7 +1,7 @@
 import { t } from "./i18n";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
-  TxAlert, TxButton, TxIcon, TxIconButton, TxMenu, TxSearch, TxSkeleton, TxStatus, TxTooltip,
+  isImeComposing, TxAlert, TxButton, TxIcon, TxIconButton, TxMenu, TxSearch, TxSkeleton, TxStatus, TxTooltip,
   useTxToast, type TxMenuItem,
 } from "@talyx/sdk";
 import { openPlatformSettings } from "./PlatformControls";
@@ -216,7 +216,7 @@ export function Installed({
   useEffect(() => {
     if (!active || (!editPinned && !currentDetail)) return;
     const onKeyDown = (event: KeyboardEvent) => {
-      if (event.key !== "Escape" || event.defaultPrevented || event.repeat) return;
+      if (isImeComposing(event) || event.key !== "Escape" || event.defaultPrevented || event.repeat) return;
       if (event.metaKey || event.ctrlKey || event.altKey) return;
       if (!scrollRef.current || scrollRef.current.getClientRects().length === 0) return;
       if (hasOpenOverlay(document)) return;

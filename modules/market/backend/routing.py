@@ -397,12 +397,15 @@ class Registry:
             self.set_rejected(source_id, None)
 
     def unreached(self, source_id: str, error: MarketError, retry_at: int | None = None) -> None:
-        """A real request or live stream did not get through: the source is failing for this reason (and is tried again at
-        ``retry_at`` when that is known) until one gets an answer. A keyless source refusing (HTTP 403, 451) is blocked."""
+        """A real request or live stream did not get through: the source is failing until one gets an answer."""
         entry = self.entry(source_id)
         if error.code in UNREACHED or (error.code == "forbidden" and entry.descriptor["credentials"] != "required"):
             problem = error.problem()
-            entry.failed = {**problem, "sourceId": source_id, "retryAt": str(retry_at) if retry_at is not None else problem["retryAt"]}
+            entry.failed = {
+                **problem,
+                "sourceId": source_id,
+                "retryAt": str(retry_at) if retry_at is not None else problem["retryAt"],
+            }
 
     def configured(self, entry: SourceEntry) -> bool:
         """Whether all required credentials and required non-secret settings without defaults are present."""

@@ -118,10 +118,74 @@ describe("Bipolar theme engine & OKLCH derivation", () => {
         return { close: async () => {} };
       }),
     };
-    await followTheme(bridge, "W1");
+    const stop = await followTheme(bridge, "W1");
     expect(root.dataset.theme).toBe("light");
     preset = "dark";
     changed!({ module: "platform", workspaceId: "global", keys: ["themePreset"] });
     await vi.waitFor(() => expect(root.dataset.theme).toBe("dark"));
+    stop();
+  });
+
+  it("switches theme layers dynamically across workspaces, restores global on home, and stops cleanly on unsubscribe", async () => {
+    const { root } = mockRoot();
+    initTheme();
+
+    const closeFns: ReturnType<typeof vi.fn>[] = [];
+    const callbacks: Array<(item: unknown) => void> = [];
+    const presets: Record<string, string> = {
+      global: "dark",
+      W1: "light",
+      W2: "dark",
+    };
+
+    const bridge = {
+      call: vi.fn(async (_name: string, input: unknown) => {
+        const layer = (input as { workspaceId: string }).workspaceId;
+        return {
+          values: {
+            themePreset: { value: presets[layer] ?? "dark" },
+            themeContrast: { value: 50 },
+            themeBackground: { value: null },
+            themeAccent: { value: null },
+          },
+        };
+      }),
+      subscribe: vi.fn(async (_name: string, _params: unknown, cb: (item: unknown) => void) => {
+        callbacks.push(cb);
+        const close = vi.fn(async () => undefined);
+        closeFns.push(close);
+        return { close };
+      }),
+    };
+
+    const stopW1 = await followTheme(bridge, "W1");
+    expect(root.dataset.theme).toBe("light");
+
+    // Switching to W2 supersedes and closes W1's subscription automatically.
+    const stopW2 = await followTheme(bridge, "W2");
+    expect(closeFns[0]).toHaveBeenCalledTimes(1);
+    expect(root.dataset.theme).toBe("dark");
+
+    // Events on the superseded W1 listener must be ignored.
+    presets.W1 = "light";
+    callbacks[0]({ module: "platform", workspaceId: "W1", keys: ["themePreset"] });
+    await Promise.resolve();
+    expect(root.dataset.theme).toBe("dark");
+
+    // Returning to Home (null -> "global") restores global theme.
+    presets.global = "light";
+    const stopGlobal = await followTheme(bridge, null);
+    expect(closeFns[1]).toHaveBeenCalledTimes(1);
+    expect(root.dataset.theme).toBe("light");
+
+    // Unsubscribing closes the active subscription and ignores subsequent events.
+    stopGlobal();
+    stopW1();
+    stopW2();
+    expect(closeFns[2]).toHaveBeenCalledTimes(1);
+    presets.global = "dark";
+    callbacks[2]({ module: "platform", workspaceId: "global", keys: ["themePreset"] });
+    await Promise.resolve();
+    expect(root.dataset.theme).toBe("light");
   });
 });

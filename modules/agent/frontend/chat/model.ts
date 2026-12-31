@@ -14,12 +14,16 @@ export interface WebSource { n: number; title: string; site: string; published: 
 
 /** What a step does, by its side effect only (never by module): reads, changes, deletes, runs code, sends or reaches outside. */
 export type StepIcon = "read" | "change" | "delete" | "run" | "send";
+export type StepKind = "thinking" | "tool" | "note";
 
 export interface Step {
   id: string;
   label: string;
+  kind?: StepKind;
   state?: "running" | "failed";
-  /** What a click on the step shows: the call's input and a slice of its result. */
+  /** Duration in seconds, when known (e.g. finished thinking). */
+  seconds?: number;
+  /** What a click on the step shows: the call's input and a slice of its result, or full thinking prose. */
   detail?: string;
   icon?: StepIcon;
   /** What the AI says between steps while it works; shown as text, not as a step. */
@@ -47,7 +51,7 @@ export type Item =
   /** `expires`: work that woke without you (a schedule, a module event, a bot in a group) stops waiting at that time, then it is "expired". */
   | { kind: "approval"; id: string; action: string; target: string; lines: string[]; canAlwaysAllow: boolean; state: "waiting" | "allowed" | "denied" | "expired"; expires?: number }
   | { kind: "result"; id: string; title: string; subtitle: string; target?: ObjectRef["target"]; numbers: { label: string; value: string; tone?: "up" | "down" }[] }
-  | { kind: "answer"; id: string; text: string; refs: Record<string, ObjectRef>; sources?: WebSource[] }
+  | { kind: "answer"; id: string; text: string; refs: Record<string, ObjectRef>; sources?: WebSource[]; streaming?: boolean }
   | { kind: "changes"; id: string; changes: Change[]; undone: boolean }
   | { kind: "memory"; id: string; text: string; undone: boolean }
   | { kind: "experience"; id: string; text: string; undone: boolean }

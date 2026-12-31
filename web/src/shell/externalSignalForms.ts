@@ -1,5 +1,5 @@
 /* Pure form schemas, validators, snippet builders, and stream merge helpers for External Signals settings. */
-import { intlLocale, type Json, type Platform } from "@talyx/sdk";
+import { intlLocale, isMacPlatform, type Json, type Platform } from "@talyx/sdk";
 import { t } from "./i18n";
 
 export type SignalChannel = Platform.SignalChannel;
@@ -18,6 +18,11 @@ export type SignalAuditOutcome = SignalAuditEntry["outcome"];
 export type SignalAuditDirection = SignalAuditEntry["direction"];
 export type SignalChannelChange = Platform.SignalChannelChange;
 export type WebhookExampleFormat = "powershell" | "python" | "curl";
+
+/** Platform-appropriate default snippet format: `cURL` on macOS, `PowerShell` on Windows. */
+export function defaultWebhookExampleFormat(mac = isMacPlatform()): WebhookExampleFormat {
+  return mac ? "curl" : "powershell";
+}
 
 export const DEFAULT_WEBHOOK_PORT = 8752;
 export const MIN_WEBHOOK_PORT = 1024;

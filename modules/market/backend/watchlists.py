@@ -394,6 +394,7 @@ class Watchlists:
             "sections": checked_sections(sections),
         }
         self.store.put_watchlist(value, call=call)
+        self.store.mark_seeded()
         self.publish({"type": "watchlist", "value": value})
         return value
 
@@ -443,6 +444,7 @@ class Watchlists:
     ) -> None:
         current = self.get(watchlist_id_or_workspace, legacy_watchlist_id)
         self.store.delete_watchlist(current["id"], call=call)
+        self.store.mark_seeded()
         self.publish({"type": "watchlist_removed", "id": current["id"]})
 
     # ── migration & seeding ─────────────────────────────────────────────────
@@ -641,6 +643,8 @@ class Watchlists:
         _ = workspace
         view = value.get("view", "list")
         if view == "list":
+            if not self.all() and not self.store.is_seeded() and not self.migration_pending():
+                await self.ensure_seeded(workspace)
             lists = self.all()
             start = offset(value)
             limit = min(int(value.get("limit") or 50), 200)

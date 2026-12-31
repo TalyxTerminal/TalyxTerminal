@@ -7,7 +7,6 @@ import contextvars
 import hashlib
 import json
 import logging
-import ssl
 import time
 from urllib.parse import urlsplit
 
@@ -17,6 +16,7 @@ from talyx_sdk import ContractError
 from talyx_sdk.i18n import t
 from talyx_sdk.network import (
     await_network_route,
+    create_system_ssl_context,
     proxy_fingerprint,
     system_route,
 )
@@ -101,7 +101,8 @@ class ProviderService:
                                     {"field": "baseUrl"})
         try:
             proxy = None if is_local_network(base) else transport_proxy_url(await asyncio.to_thread(system_route, base))
-            async with httpx2.AsyncClient(base_url=base, proxy=proxy, trust_env=False, verify=ssl.create_default_context(), timeout=3) as client:
+            tls = await asyncio.to_thread(create_system_ssl_context)
+            async with httpx2.AsyncClient(base_url=base, proxy=proxy, trust_env=False, verify=tls, timeout=3) as client:
                 response = await client.get("/api/tags" if kind == "ollama" else "/api/v0/models")
                 response.raise_for_status()
                 data = response.json()
@@ -136,7 +137,8 @@ class ProviderService:
         fingerprint = proxy_fingerprint()
         route = await asyncio.to_thread(system_route, MODELS_DEV)
         async def fetch():
-            async with httpx2.AsyncClient(proxy=transport_proxy_url(route), trust_env=False, verify=ssl.create_default_context(), timeout=30) as client:
+            tls = await asyncio.to_thread(create_system_ssl_context)
+            async with httpx2.AsyncClient(proxy=transport_proxy_url(route), trust_env=False, verify=tls, timeout=30) as client:
                 async with client.stream("GET", MODELS_DEV) as response:
                     response.raise_for_status()
                     content = bytearray()

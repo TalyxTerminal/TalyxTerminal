@@ -558,7 +558,9 @@ def upgrade_v9_canonical_financials_sync(root: Path, *, running=None) -> dict[st
                 mkt.merged._write_financials()
                 mkt.merged._write_shares()
             finally:
-                mkt.screener._duck.close()
+                if mkt.screener._duck is not None:
+                    mkt.screener._duck.close()
+                    mkt.screener._duck = None
                 mkt.intel.close()
                 mkt.workspace_store.close()
                 mkt.identity.close()

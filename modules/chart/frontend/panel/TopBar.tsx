@@ -4,12 +4,13 @@ import { t } from "../i18n";
 import { useCallback, useEffect, useRef, useState, type ReactNode, type WheelEvent } from "react";
 import type { ModuleContext } from "@talyx/sdk";
 import { formatShortcut, isMacPlatform, TxButton, TxIcon, TxIconButton, TxTooltip } from "@talyx/sdk";
-import { commit, openOverlay, toggleChartLock, undo, useStore, chartAction } from "../store";
+import { DEFAULT_FAVORITES, commit, openOverlay, toggleChartLock, undo, useStore, chartAction } from "../store";
 import { PRICE_PANE, type Indicator, type Pane } from "../wire";
 import { TemplateMenu } from "./TemplateMenu";
-import { ChartGlyph } from "../chart/icons";
+import { ChartGlyph, ChartTypeGlyph } from "../chart/icons";
 import type { ChartBinding } from "../chart/binding";
 import { stopChartReplay, toggleReplayPick } from "../chart/Replay";
+import { timeframeLabel } from "../chart/timeframes";
 import { Timeframes, isSubMinuteTimeframe } from "./TimeframeMenu";
 import { ChartTypes } from "./ChartTypeMenu";
 import { LayoutMenu } from "./LayoutMenu";
@@ -78,11 +79,61 @@ export function supportsPriceBasis(instrument: { marketType?: string | null }): 
   return mt === "swap" || mt === "future" || mt === "perpetual";
 }
 
-export function TopBar({ ctx, panelId, chartId, binding }: { ctx: ModuleContext; panelId: string; chartId: string; binding: () => ChartBinding | undefined }) {
-  const chart = useStore(state => state.charts[chartId]?.chart);
-  const replaying = useStore(state => Boolean(state.charts[chartId]?.replay?.active));
-  const picking = useStore(state => state.ui[panelId]?.replayPick === chartId);
-  const locked = useStore(state => Boolean(state.layouts[panelId]?.lockedCharts?.[chartId]));
+export function TopBar({
+  ctx,
+  panelId,
+  chartId,
+  binding,
+  empty = false,
+  opening = false,
+  disabled = false,
+  onOpenSymbolSearch,
+}: {
+  ctx: ModuleContext;
+  panelId: string;
+  chartId: string;
+  binding: () => ChartBinding | undefined;
+  empty?: boolean;
+  opening?: boolean;
+  disabled?: boolean;
+  onOpenSymbolSearch?: () => void;
+}) {
+  const chart = useStore(state => (chartId ? state.charts[chartId]?.chart : undefined));
+  const replaying = useStore(state => Boolean(chartId && state.charts[chartId]?.replay?.active));
+  const picking = useStore(state => Boolean(chartId && state.ui[panelId]?.replayPick === chartId));
+  const locked = useStore(state => Boolean(chartId && state.layouts[panelId]?.lockedCharts?.[chartId]));
+  if (empty) {
+    const search = () => {
+      if (onOpenSymbolSearch) onOpenSymbolSearch();
+      else openOverlay(panelId, { kind: "symbol", mode: "symbol", query: "" });
+    };
+    return <ScrollableBar wrapClassName="chart-topbar-wrap" className="chart-topbar" role="toolbar" ariaLabel={t("Chart")}>
+      <TxButton variant="tool" size="sm" className="chart-tb-symbol" loading={opening} disabled={disabled} onClick={search}>
+        <TxIcon name="search" />{t("Symbol search")}
+      </TxButton>
+      <TxIconButton variant="tool" size="sm" icon="plus" label={t("Compare or add symbol")} disabled />
+      <span className="chart-tb-divider" />
+      {DEFAULT_FAVORITES.timeframes.map(tf => (
+        <TxButton key={tf} variant="tool" size="sm" disabled>{timeframeLabel(tf)}</TxButton>
+      ))}
+      <TxButton variant="tool" size="sm" aria-label={t("Timeframes")} disabled><TxIcon name="chevron-down" /></TxButton>
+      <span className="chart-tb-divider" />
+      <TxButton variant="tool" size="sm" aria-label={t("Chart type")} disabled><ChartTypeGlyph type="candles" /></TxButton>
+      <span className="chart-tb-divider" />
+      <TxButton variant="tool" size="sm" disabled><TxIcon name="function" />{t("Indicators")}</TxButton>
+      <span className="chart-tb-divider" />
+      <TxButton variant="tool" size="sm" disabled><TxIcon name="bell" />{t("Alert")}</TxButton>
+      <TxButton variant="tool" size="sm" disabled><ChartGlyph name="replay" />{t("Replay")}</TxButton>
+      <span className="chart-tb-divider" />
+      <TxIconButton variant="tool" size="sm" icon="undo" label={t("Undo")} disabled />
+      <TxIconButton variant="tool" size="sm" icon="redo" label={t("Redo")} disabled />
+      <span className="chart-tb-spacer" />
+      <TxButton variant="tool" size="sm" aria-label={t("Lock active chart")} disabled><ChartGlyph name="unlock" /></TxButton>
+      <TxButton variant="tool" size="sm" aria-label={t("Layout")} disabled><ChartGlyph name="layout" /></TxButton>
+      <TxIconButton variant="tool" size="sm" icon="settings" label={t("Settings")} disabled />
+      <TxButton variant="tool" size="sm" aria-label={t("Snapshot and export")} disabled><TxIcon name="camera" /></TxButton>
+    </ScrollableBar>;
+  }
   if (!chart) return <div className="chart-bar-wrap chart-topbar-wrap"><div className="chart-topbar" /></div>;
   const { document } = chart;
   const step = (redo: boolean) => chartAction(chartId, () => undo(ctx, chartId, redo));

@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import {
-  language, TxButton, TxIcon, TxIconButton, TxMenu, TxSearch, TxSkeleton, TxTooltip,
+  isImeComposing, language, TxButton, TxIcon, TxIconButton, TxMenu, TxSearch, TxSkeleton, TxTooltip,
   useTxToast, type TxMenuItem,
 } from "@talyx/sdk";
 import { platformRuntime } from "../kernel/runtime";
@@ -282,7 +282,7 @@ export function Discover({
   useEffect(() => {
     if (!active || !openedItem) return;
     const onKeyDown = (event: KeyboardEvent) => {
-      if (event.key !== "Escape" || event.defaultPrevented || event.repeat) return;
+      if (isImeComposing(event) || event.key !== "Escape" || event.defaultPrevented || event.repeat) return;
       if (event.metaKey || event.ctrlKey || event.altKey) return;
       if (!mainRef.current || mainRef.current.getClientRects().length === 0) return;
       if (hasOpenOverlay(document)) return;

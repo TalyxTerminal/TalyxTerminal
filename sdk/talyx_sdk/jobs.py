@@ -14,7 +14,36 @@ import os
 import signal
 import subprocess
 import sys
+import threading
 from collections.abc import Sequence
+from weakref import WeakSet
+
+_JOBS_LOCK = threading.Lock()
+_LIVE_JOBS: WeakSet[Job] = WeakSet()
+
+
+def _posix_pid_exists(pid: int) -> bool:
+    """Return True when ``pid`` currently exists in the POSIX process table."""
+    if os.name != "posix":
+        return False
+    try:
+        os.kill(pid, 0)
+        return True
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    except OSError:
+        return False
+
+
+def terminate_all_jobs() -> None:
+    """Synchronously terminate every live ``Job`` registered in this process (used on abrupt parent disconnect)."""
+    with _JOBS_LOCK:
+        jobs = list(_LIVE_JOBS)
+    for job in jobs:
+        with contextlib.suppress(Exception):
+            job.terminate()
 
 if sys.platform == "win32":
     from ctypes import wintypes
@@ -102,6 +131,8 @@ class Job:
                 _kernel.CloseHandle(self.handle)
                 self.handle = None
                 raise
+        with _JOBS_LOCK:
+            _LIVE_JOBS.add(self)
 
     def _leader_alive(self) -> bool:
         poll = getattr(self.process, "poll", None)
@@ -112,11 +143,16 @@ class Job:
     def _posix_group_alive(self) -> bool:
         """True if any process remains in the POSIX process group ``pgid == process.pid``.
 
-        POSIX kernels cannot recycle ``pid`` while any member remains in process group ``pgid == pid``,
-        so probing ``os.killpg(pid, 0)`` stays PID-reuse-safe until the whole group disappears.
+        POSIX kernels cannot recycle ``pid`` while any member remains in process group ``pgid == pid``. Once our
+        leader has been reaped (``not self._leader_alive()``), if ``pid`` reappears in the process table
+        (``_posix_pid_exists(pid)``), the kernel has recycled ``pid`` for an unrelated process and we must stop
+        signaling ``pgid == pid`` immediately.
         """
         pid = self.process.pid
         if not pid or pid <= 0:
+            return False
+        if not self._leader_alive() and _posix_pid_exists(pid):
+            self._posix_group_gone = True
             return False
         killpg = getattr(os, "killpg", None)
         if killpg is None:
@@ -219,6 +255,8 @@ class Job:
         return bool(running)
 
     def close(self) -> None:
+        with _JOBS_LOCK:
+            _LIVE_JOBS.discard(self)
         if sys.platform == "win32":
             for handle in self.ending:
                 _kernel.CloseHandle(handle)

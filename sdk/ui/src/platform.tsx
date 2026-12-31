@@ -239,9 +239,17 @@ output: Configured
 input: SecretKey
 output: SecretValue
 }
+"secrets.recover": {
+input: SecretStoreRecoverInput
+output: SecretStoreRecoverResult
+}
 "secrets.set": {
 input: SecretWrite
 output: Empty
+}
+"secrets.status": {
+input: Empty
+output: SecretStoreStatus
 }
 "settings.read": {
 input: SettingsRead
@@ -1436,9 +1444,27 @@ configured: boolean
 export interface SecretValue {
 value: (string | null)
 }
+export interface SecretStoreRecoverInput {
+action: ("retry" | "reset")
+}
+export interface SecretStoreRecoverResult {
+healthy: boolean
+problem?: (SecretStoreProblem | null)
+reloadedModules?: string[]
+}
+export interface SecretStoreProblem {
+code: string
+message: string
+recoverable?: boolean
+}
 export interface SecretWrite {
 key: string
 value: (string | null)
+}
+export interface SecretStoreStatus {
+healthy: boolean
+problem?: (SecretStoreProblem | null)
+canReset?: boolean
 }
 export interface SettingsRead {
 /**
@@ -2096,7 +2122,7 @@ action?: (string | null)
 }
 
 export const MODULE = "platform";
-export const ACTIONS = ["activity.list", "activity.stop", "ai.call", "ai.calls", "ai.catalog", "ai.external_disconnect", "ai.external_status", "ai.guide", "catalog.implementations", "changes.list", "changes.revert", "community.catalog", "community.check_conflict", "community.detail", "community.import", "migration.acknowledge_report", "migration.apply_import", "migration.export", "migration.import_readiness", "migration.inspect_export", "migration.inspect_import", "migration.last_report", "modules.accept_third_party_warning", "modules.check_updates", "modules.definitions", "modules.disable", "modules.enable", "modules.generate_contract", "modules.inspect_source", "modules.install", "modules.list", "modules.logs", "modules.reload", "modules.sources", "modules.trust_state", "modules.uninstall", "modules.upgrade", "network.pac_problem", "network.proxy_configure", "network.proxy_read", "network.test_proxy", "notifications.channels", "notifications.configure", "notifications.read_delivery", "notifications.send", "notifications.test", "notifications.toast", "panels.activate", "panels.arrange", "panels.capture", "panels.close", "panels.list", "panels.open", "panels.open_target", "runs.calls", "runs.end", "runs.start", "secrets.configured", "secrets.get", "secrets.set", "settings.read", "settings.reset", "settings.write", "signals.channels", "signals.configure", "signals.log", "signals.read", "signals.simulate", "signals.status", "signals.test", "storage.directories", "tasks.cancel", "tasks.get", "tasks.start", "updates.check", "updates.download", "updates.notes_seen", "updates.open", "updates.read", "workspace.close", "workspace.copy", "workspace.delete", "workspace.delete_preview", "workspace.focus", "workspace.folder", "workspace.list", "workspace.list_open", "workspace.load", "workspace.open", "workspace.register_shell", "workspace.rename", "workspace.reorder", "workspace.rollback_save", "workspace.save", "workspace.save_current", "workspace.set_folder", "workspace.shown"] as const;
+export const ACTIONS = ["activity.list", "activity.stop", "ai.call", "ai.calls", "ai.catalog", "ai.external_disconnect", "ai.external_status", "ai.guide", "catalog.implementations", "changes.list", "changes.revert", "community.catalog", "community.check_conflict", "community.detail", "community.import", "migration.acknowledge_report", "migration.apply_import", "migration.export", "migration.import_readiness", "migration.inspect_export", "migration.inspect_import", "migration.last_report", "modules.accept_third_party_warning", "modules.check_updates", "modules.definitions", "modules.disable", "modules.enable", "modules.generate_contract", "modules.inspect_source", "modules.install", "modules.list", "modules.logs", "modules.reload", "modules.sources", "modules.trust_state", "modules.uninstall", "modules.upgrade", "network.pac_problem", "network.proxy_configure", "network.proxy_read", "network.test_proxy", "notifications.channels", "notifications.configure", "notifications.read_delivery", "notifications.send", "notifications.test", "notifications.toast", "panels.activate", "panels.arrange", "panels.capture", "panels.close", "panels.list", "panels.open", "panels.open_target", "runs.calls", "runs.end", "runs.start", "secrets.configured", "secrets.get", "secrets.recover", "secrets.set", "secrets.status", "settings.read", "settings.reset", "settings.write", "signals.channels", "signals.configure", "signals.log", "signals.read", "signals.simulate", "signals.status", "signals.test", "storage.directories", "tasks.cancel", "tasks.get", "tasks.start", "updates.check", "updates.download", "updates.notes_seen", "updates.open", "updates.read", "workspace.close", "workspace.copy", "workspace.delete", "workspace.delete_preview", "workspace.focus", "workspace.folder", "workspace.list", "workspace.list_open", "workspace.load", "workspace.open", "workspace.register_shell", "workspace.rename", "workspace.reorder", "workspace.rollback_save", "workspace.save", "workspace.save_current", "workspace.set_folder", "workspace.shown"] as const;
 /** Actions that answer with a task id at once; read the result with platform.tasks. */
 export const TASKS = ["migration.apply_import", "migration.export"] as const;
 export type Actions = { [K in (typeof ACTIONS)[number]]: ContractTypes[K] };

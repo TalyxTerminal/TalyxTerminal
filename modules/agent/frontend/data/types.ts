@@ -26,13 +26,13 @@ export interface Step extends Stamp { id: string; callId?: string; title: string
 /** What an approval asks: the action and its effects beyond reading (write, delete, code, external, funds). */
 export interface Proposal { risks: string[] }
 export type AgentCard = Stamp & {turnId?: string} & (
-  | { id: string; type: "plan"; text: string; state: "waiting" | "accepted" | "skipped" }
+  | { id: string; type: "plan"; text: string; modelStepId?: string | null; state: "waiting" | "accepted" | "skipped" }
   | { id: string; type: "changes"; items: {callId: string; label: string; objectId: string | null; kind: string; reversible: boolean; action?: string | null; openTarget: {module: string; panelType: string; objectId: string} | null}[]; undone: boolean }
   | { id: string; type: "todos"; items: {content: string; status: "pending" | "in_progress" | "completed"}[] }
   | { id: string; type: "summary"; title: string; subtitle: string; keyNumbers: {label: string; value: string; unit: string; direction: "up" | "down" | "none"}[]; openTarget: {module: string; panelType: string; objectId: string} }
   | { id: string; type: "answer"; role: "user" | "assistant"; modelStepId?: string | null; text: string; references: Reference[]; sources: Source[]; view: Json; attachments: string[]; materials?:{id:string;name:string}[] }
   | { id: string; type: "process_group"; title: string; steps: Step[] }
-  | { id: string; type: "thinking"; text: string; startedAt: number; finishedAt: number | null }
+  | { id: string; type: "thinking"; text: string; startedAt: number; finishedAt: number | null; modelRunId?: string }
   | { id: string; type: "approval"; version: number; turnId: string; conversationId: string; childRunId: string | null; toolCallId: string; callId: string; action: string; input: Json; proposal: Proposal; state: "waiting" | "allowed" | "denied" | "consumed" | "interrupted" | "expired"; decision: string | null; reason: string; createdAt: number; expiresAt: number | null }
   | { id: string; type: "task" | "result"; callId: string; state: string; action: string; op: string | null; title: string; task?: {progress?: Json}; result: Json; summary: Json; error: Json; openTarget: {module: string; panelType: string; objectId: string} | null }
   | { id: string; type: "compaction"; startedAt: number; finishedAt: number; text: string }
@@ -44,7 +44,7 @@ export type AgentCard = Stamp & {turnId?: string} & (
 export interface ConversationSnapshot { conversation: Conversation; cards: AgentCard[]; turns: Turn[]; watermark: number; nextBefore: number | null }
 export interface ConversationEvent { conversationId: string; turnId: string | null; seq: number; type: "card" | "turn" | "conversation" | "child_detail" | "rewind"; payload: Json; activity: ConversationActivity; at: number }
 
-export interface CredentialStatus { configured: boolean; mask: string | null }
+export interface CredentialStatus { configured: boolean; mask: string | null; locked?: boolean; problem?: { code: string; message: string } }
 export interface ModelConnection { id: string; name: string; providerId: string; kind: "official" | "relay" | "local"; protocol: "openai" | "anthropic" | "google" | "ollama"; site: ProviderSite | null; baseUrl: string; secretRef: string | null; credential: CredentialStatus }
 export interface ModelPrice { input: string; output: string; version: string; currency?: string; cache_read?: string | null; cache_write?: string | null; cache_write_5m?: string | null; cache_write_1h?: string | null; search?: Record<string, string> | null; multiplier?: string }
 export interface ModelConfiguration { id: string; connectionId: string; model: string; profileProvider?: string | null; profileModel?: string | null; contextWindow?: number | null; maxOutputTokens?: number | null; tools?: boolean | null; images?: boolean | null; pdf?: boolean | null; thinkingSchema?: Record<string, Json> | null; price?: ModelPrice | null; priceMultiplier?: string; showPrice?: boolean; searchMode?: "provider" | "talyx" }

@@ -84,7 +84,7 @@ export function buildWindowsInstallScript(opts: WindowsInstallScriptOptions): st
   const targetDir = opts.installDir ?? opts.workingDir;
   let waitLine = `try { (Get-Process -Id ${opts.pid} -ErrorAction Stop).WaitForExit(${INSTALL_WAIT_MS}) | Out-Null } catch {}`;
   if (targetDir) {
-    const prefix = `${path.resolve(targetDir).replace(/\\+$/, "")}\\`;
+    const prefix = `${path.win32.resolve(targetDir).replace(/\\+$/, "")}\\`;
     waitLine +=
       `; $installPrefix = ${quotePowerShell(prefix)}`
       + `; $deadline = [DateTime]::UtcNow.AddMilliseconds(${INSTALL_WAIT_MS})`
@@ -103,10 +103,10 @@ export function buildWindowsInstallScript(opts: WindowsInstallScriptOptions): st
       + " };"
       + " if ($alive.Count -eq 0) { break }; Start-Sleep -Milliseconds 250 }";
   }
-  const logPath = path.join(path.dirname(opts.resultPath), "install.log");
+  const logPath = path.win32.join(path.win32.dirname(opts.resultPath), "install.log");
   const installerArgs = `/SILENT /SUPPRESSMSGBOXES /NORESTART /LOG="${logPath}"`;
   const versionJson = JSON.stringify(opts.version).replaceAll("'", "''");
-  const installerNameJson = JSON.stringify(path.basename(opts.installerPath)).replaceAll("'", "''");
+  const installerNameJson = JSON.stringify(path.win32.basename(opts.installerPath)).replaceAll("'", "''");
   const relaunchArgs = opts.command.length > 1 ? joinWindowsArgs(opts.command.slice(1)) : "";
   const relaunchLine = relaunchArgs
     ? `Start-Process -FilePath ${quotePowerShell(opts.command[0])} -ArgumentList ${quotePowerShell(relaunchArgs)} -WorkingDirectory ${quotePowerShell(opts.workingDir)}`
@@ -122,6 +122,11 @@ export function buildWindowsInstallScript(opts: WindowsInstallScriptOptions): st
   ].join("\n");
 }
 
+/** Whether in-app update installer handoff is supported on `platform` (aligned with `host/updates.py`). */
+export function isInAppUpdateSupported(platform: NodeJS.Platform = process.platform): boolean {
+  return platform === "win32";
+}
+
 /** Launch the detached PowerShell update installer helper on Windows right before Electron exits. */
 export function startUpdateInstall(opts: {
   installerPath: string;
@@ -130,7 +135,7 @@ export function startUpdateInstall(opts: {
   packaged: boolean;
   installRoot: string;
 }): void {
-  if (process.platform !== "win32") {
+  if (!isInAppUpdateSupported(process.platform)) {
     throw new Error("In-app update installation handoff is only supported on Windows in this release");
   }
   const { command, workingDir } = resolveRelaunchCommand({

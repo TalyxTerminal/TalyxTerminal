@@ -2,7 +2,7 @@ import { t } from "../i18n";
 /* The left drawing toolbar (TradingView): the cursor, then one button per tool group showing the last tool used (its
    arrow opens the group); below, magnet, keep drawing, lock all, hide all and remove. */
 import { useState } from "react";
-import { TxButton, TxIcon, TxIconButton, TxMenu, TxPopover, TxTooltip, type ModuleContext } from "@talyx/sdk";
+import { formatShortcut, TxButton, TxIcon, TxIconButton, TxMenu, TxPopover, TxTooltip, type ModuleContext } from "@talyx/sdk";
 import { OVERLAY_GROUPS, OVERLAY_TOOL_REGISTRY, type OverlayGroup, type OverlayType } from "../drawings/registry";
 import { DEFAULT_FAVORITES, commit, removeObjects, setLayout, setUi, toggleFavorite, useStore } from "../store";
 import { BRICK_TYPES, PRICE_PANE } from "../wire";
@@ -41,7 +41,7 @@ function GroupButton({ panelId, group, last, armed, favorites, onLast }: {
         {tools.map(tool => <div key={tool.id} className="chart-dt-row">
           <TxButton variant="row" size="sm" role="menuitemradio" aria-checked={armed === tool.id}
             onClick={() => { setOpen(false); onLast(tool.id as OverlayType); arm(tool.id as OverlayType); }}>
-            <DrawingToolGlyph type={tool.id as OverlayType} /><span>{tool.label}</span>{TOOL_SHORTCUTS[tool.id as OverlayType] && <kbd>{TOOL_SHORTCUTS[tool.id as OverlayType]}</kbd>}
+            <DrawingToolGlyph type={tool.id as OverlayType} /><span>{tool.label}</span>{TOOL_SHORTCUTS[tool.id as OverlayType] && <kbd>{formatShortcut(TOOL_SHORTCUTS[tool.id as OverlayType]!)}</kbd>}
           </TxButton>
           {star(tool.id as OverlayType)}
         </div>)}
@@ -50,15 +50,33 @@ function GroupButton({ panelId, group, last, armed, favorites, onLast }: {
   </div>;
 }
 
-export function DrawingToolbar({ ctx, panelId }: { ctx: ModuleContext; panelId: string }) {
+export function DrawingToolbar({ ctx, panelId, disabled = false }: { ctx: ModuleContext; panelId: string; disabled?: boolean }) {
   const ui = useStore(state => state.ui[panelId]);
   const layout = useStore(state => state.layouts[panelId]);
   const favorites = layout?.favorites?.drawingTools ?? DEFAULT_FAVORITES.drawingTools;
-  const active = layout.active;
-  const multiChart = layout.charts.length > 1;
-  const chart = useStore(state => state.charts[active]?.chart);
+  const active = layout?.active ?? "";
+  const multiChart = (layout?.charts.length ?? 0) > 1;
+  const chart = useStore(state => (active ? state.charts[active]?.chart : undefined));
   const [last, setLast] = useState<Record<OverlayGroup, OverlayType>>(() => Object.fromEntries(OVERLAY_GROUPS.map(group =>
     [group, OVERLAY_TOOL_REGISTRY.find(tool => tool.group === group)!.id])) as Record<OverlayGroup, OverlayType>);
+  if (disabled || !layout || !ui) {
+    return <div className="chart-drawbar" role="toolbar" aria-label={t("Drawing tools")} aria-orientation="vertical">
+      <TxButton variant="tool" size="sm" aria-label={t("Cross")} disabled><ChartGlyph name="cursor-cross" /></TxButton>
+      <span className="chart-dt-divider" />
+      {OVERLAY_GROUPS.map(group => (
+        <div key={group} className="chart-dt-group">
+          <TxButton variant="tool" size="sm" aria-label={OVERLAY_TOOL_REGISTRY.find(tool => tool.id === last[group])!.label} disabled>
+            <DrawingToolGlyph type={last[group]} />
+          </TxButton>
+        </div>
+      ))}
+      <span className="chart-dt-spacer" />
+      <TxIconButton variant="tool" size="sm" icon="star" label={t("Show favorite tools")} disabled />
+      <TxIconButton variant="tool" size="sm" icon="magnet" label={t("Magnet")} disabled />
+      <TxIconButton variant="tool" size="sm" icon="edit" label={t("Keep drawing")} disabled />
+      <TxIconButton variant="tool" size="sm" icon="eye" label={t("Hide all drawings")} disabled />
+    </div>;
+  }
   const drawings = chart ? chart.document.drawings[chart.drawingGroup] ?? [] : [];
   const isBrick = chart ? BRICK_TYPES.includes(chart.document.chartType) : false;
   const mainDrawings = isBrick ? [] : drawings.filter(drawing => drawing.paneId === PRICE_PANE);

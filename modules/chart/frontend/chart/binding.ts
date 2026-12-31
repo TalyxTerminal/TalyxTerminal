@@ -14,7 +14,7 @@ import { positionUnits } from "../drawings/positionMetrics";
 import type { AnchoredVwapPrefix } from "../drawings/statisticalOverlays";
 import type { Drawing } from "../drawings/types";
 import { post } from "../api";
-import { chartEntry, commit, isDrawingEffectivelyHidden, message, selectDrawing, setAtStart, setAutoScale, setExchangeZone, setHover, setPricePointer, setViewReady, store, upsertAlert, type PanelUi } from "../store";
+import { chartEntry, clearDataLoading, commit, focusChart, isDrawingEffectivelyHidden, message, selectDrawing, setAtStart, setAutoScale, setDataLoading, setExchangeZone, setHover, setPricePointer, setViewReady, store, upsertAlert, type PanelUi } from "../store";
 import { BRICK_TYPES, type ChartDocument, type ChartState } from "../wire";
 import { isDailyOrLonger, isSubMinuteTimeframe, timeframeLabel, timeframeMs } from "./timeframes";
 import { keepsCenterOnTimeframe, visibleCenterTime } from "./timeframeCenter";
@@ -110,6 +110,7 @@ export class ChartBinding {
   private document: ChartDocument | null = null;
   private backfilling = false;
   private backfillToken = 0;
+  private navigating = false;
   private anchorOnNextReplace = false;
   private readonly avwapPrefixes = new Map<string, AnchoredVwapPrefix>();
   private readonly avwapInflight = new Set<string>();
@@ -560,6 +561,12 @@ export class ChartBinding {
     const brickNow = BRICK_CHART_TYPES.has(document.chartType);
     const brickChanged = (readyWindow || emptyJumpReady) && this.barsSeries !== "" && this.barsBrick !== brickNow;
     const seriesChanged = (readyWindow || emptyJumpReady) && this.barsSeries !== "" && this.barsSeries !== document.series.seriesId;
+    const isFirstPartialForSeries = Boolean(
+      hasBars && feed.partial && this.barsSeries !== "" && this.barsSeries !== document.series.seriesId && this.partialSeriesId !== document.series.seriesId,
+    );
+    if (isFirstPartialForSeries) {
+      this.partialSeriesId = document.series.seriesId;
+    }
     const keepCenter = (readyWindow || emptyJumpReady) && !brickChanged && keepsCenterOnTimeframe(document, {
       instrumentId: this.barsInstrument,
       timeframe: this.barsTimeframe,
@@ -576,12 +583,13 @@ export class ChartBinding {
     const anchorJumpLatest = hasBars && this.anchorOnNextReplace;
     if (anchorJumpLatest) this.anchorOnNextReplace = false;
     let initialViewport: SetBarsOptions | undefined;
+    const resetOnFirstPartial = isFirstPartialForSeries && this.keepCenterAt === null && !keepCenter;
     if (anchorJumpLatest) {
       initialViewport = { anchorLatest: true };
     } else if (center !== null && readyWindow && !awaitingBackfill) {
       const latest = feed.bars.time[feed.bars.time.length - 1];
       initialViewport = { centerAt: Math.min(Math.max(center, feed.bars.time[0]), latest), interactive: false };
-    } else if ((resetAfterBuild || seriesChanged || brickChanged) && !awaitingBackfill) {
+    } else if ((resetAfterBuild || seriesChanged || brickChanged || resetOnFirstPartial) && !awaitingBackfill) {
       initialViewport = { resetView: true, interactive: false };
     }
     this.teardown();
@@ -591,7 +599,7 @@ export class ChartBinding {
       this.barsInstrument = document.series.instrumentId;
       this.barsBrick = brickNow;
       this.keepCenterAt = awaitingBackfill ? center : null;
-      this.backfilling = false;
+      if (!this.navigating) this.backfilling = false;
     } else if (!this.barsSeries && !hasBars) {
       this.barsSeries = document.series.seriesId;
       this.barsBrick = brickNow;
@@ -674,6 +682,108 @@ export class ChartBinding {
     if (!this.view.syncCenterOn(time) && time > latest) {
       this.view.syncCenterOn(latest);
     }
+  }
+
+  /** Navigate asynchronously to a timestamp or `[from, to]` range (Q-15): awaits any required backend range
+      backfill and stream replace before applying the target viewport, returning any MAX_WINDOW `clampedReason`. */
+  async navigateTo(
+    target: { op: "goto_time"; at: number } | { op: "goto_range"; from: number; to: number | null },
+  ): Promise<{ backfilling: boolean; clampedReason: string | null }> {
+    const entry = chartEntry(this.chartId);
+    const feed = entry?.feed;
+    if (!this.view || !entry || !feed) {
+      return { backfilling: false, clampedReason: null };
+    }
+    const wantStart = target.op === "goto_time" ? target.at : target.from;
+    const wantEnd = target.op === "goto_range" ? target.to : null;
+    const times = feed.bars.time;
+    const needsBackfill = times.length === 0
+      || (wantStart < times[0] && feed.hasMoreBefore)
+      || (wantStart > times[times.length - 1] && feed.hasMoreAfter)
+      || (wantEnd !== null && wantEnd > times[times.length - 1] && feed.hasMoreAfter);
+    const token = ++this.backfillToken;
+    const seriesId = this.document?.series.seriesId;
+    const applyViewport = () => {
+      if (this.disposed || !this.view) return;
+      focusChart(this.chartId, null);
+      const updatedTimes = chartEntry(this.chartId)?.feed.bars.time ?? [];
+      if (target.op === "goto_time") {
+        const clamped = updatedTimes.length
+          ? Math.min(Math.max(target.at, updatedTimes[0]), updatedTimes[updatedTimes.length - 1])
+          : target.at;
+        if (!this.view.centerOn(clamped) && updatedTimes.length > 0) {
+          this.view.centerOn(updatedTimes[updatedTimes.length - 1]);
+        }
+      } else {
+        const rangeFrom = updatedTimes.length ? Math.max(target.from, updatedTimes[0]) : target.from;
+        const rawTo = target.to ?? (updatedTimes.length ? updatedTimes[updatedTimes.length - 1] : target.from);
+        const rangeTo = updatedTimes.length ? Math.min(rawTo, updatedTimes[updatedTimes.length - 1]) : rawTo;
+        this.view.showTimes(rangeFrom, Math.max(rangeFrom, rangeTo));
+      }
+      syncAutoScale(this.view, this.chartId, true);
+      this.updateAwayFromLatest();
+    };
+    let clampedReason: string | null = null;
+    if (!needsBackfill) {
+      if (this.navigating) {
+        this.navigating = false;
+        this.backfilling = false;
+        clearDataLoading(this.chartId, "history");
+      }
+      applyViewport();
+      return { backfilling: false, clampedReason };
+    }
+    this.backfilling = true;
+    this.navigating = true;
+    setDataLoading(this.chartId, "history");
+    let replaceSeen = false;
+    let resolveReplace: (() => void) | null = null;
+    const replacePromise = new Promise<void>(resolve => { resolveReplace = resolve; });
+    const stopListen = feed.listen(event => {
+      if (event.kind === "bars" && event.replace) {
+        replaceSeen = true;
+        resolveReplace?.();
+      }
+    });
+    try {
+      const body = {
+        chartId: this.chartId,
+        to: Math.round(wantStart),
+        ...(wantEnd !== null ? { end: Math.round(wantEnd) } : {}),
+      };
+      const result = await post(this.ctx, "/charts/backfill", body, { timeoutMs: 25_000 });
+      if (this.disposed || this.backfillToken !== token || feed !== chartEntry(this.chartId)?.feed || seriesId !== this.document?.series.seriesId) {
+        return { backfilling: false, clampedReason: null };
+      }
+      clampedReason = result.clampedReason ?? null;
+      if (result.loaded > 0 && !replaceSeen && !this.disposed) {
+        await Promise.race([
+          replacePromise,
+          new Promise<void>(resolve => setTimeout(resolve, 10_000)),
+        ]);
+      }
+      if (this.disposed || this.backfillToken !== token || feed !== chartEntry(this.chartId)?.feed || seriesId !== this.document?.series.seriesId) {
+        return { backfilling: false, clampedReason };
+      }
+      // Flush replaced bars and apply viewport while holding the navigation lock so intermediate
+      // onVisibleRange callbacks from setBars/showTimes cannot trigger spurious edge backfills.
+      if (this.flushQueued) {
+        cancelAnimationFrame(this.flushQueued);
+        this.flushFeed();
+      }
+      applyViewport();
+    } finally {
+      stopListen();
+      if (this.backfillToken === token) {
+        this.navigating = false;
+        this.backfilling = false;
+        const current = chartEntry(this.chartId);
+        if (current?.feed === feed && (seriesId === undefined || current.chart?.document.series.seriesId === seriesId)) {
+          clearDataLoading(this.chartId, "history");
+        }
+      }
+    }
+    return { backfilling: false, clampedReason };
   }
 
   /** Jump this chart to the latest bar and cancel any pending historical center target.
@@ -947,6 +1057,12 @@ export class ChartBinding {
       this.onLabelHover?.(null);
     }
     if (seriesChanged) {
+      ++this.backfillToken;
+      if (this.navigating || this.backfilling) {
+        this.navigating = false;
+        this.backfilling = false;
+        clearDataLoading(this.chartId, "history");
+      }
       setHistoryNotice(this.chartId, null);
       this.view?.clearLeftEdgeReveal?.();
       this.calendar.resetForSeries();
@@ -1035,7 +1151,7 @@ export class ChartBinding {
       get barsBrick() { return self.barsBrick; }, set barsBrick(v) { self.barsBrick = v; },
       get partialSeriesId() { return self.partialSeriesId; }, set partialSeriesId(v) { self.partialSeriesId = v ?? ""; },
       get replayLastBar() { return self.replayLastBar; }, set replayLastBar(v) { self.replayLastBar = v ?? null; },
-      get backfilling() { return self.backfilling; }, set backfilling(v) { self.backfilling = v; },
+      get backfilling() { return self.backfilling; }, set backfilling(v) { if (!self.navigating) self.backfilling = v; },
       get keepCenterAt() { return self.keepCenterAt; },
       setKeepCenter: (time: number | null) => { self.keepCenterAt = time; },
       clearKeepCenter: () => { self.keepCenterAt = null; },

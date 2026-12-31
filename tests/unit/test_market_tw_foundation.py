@@ -767,10 +767,21 @@ def test_twse_parsers_catalog_mis_quotes_and_probe(tmp_path):
     run(scenario())
 
 
-def test_per_source_tls_isolation_and_reset_global(monkeypatch):
-    # SSL_CERT_FILE overrides truststore -> falls back to True
+def test_per_source_tls_isolation_and_reset_global(monkeypatch, tmp_path: Path):
+    import ssl as ssl_mod
+
+    # SSL_CERT_FILE overrides truststore -> standard ssl.SSLContext (not truststore)
+    captured: list[str | None] = []
+    sentinel_ctx = ssl_mod.create_default_context()
+
+    def _fake_default_context(*, cafile=None, **_kwargs):
+        captured.append(cafile)
+        return sentinel_ctx
+
     monkeypatch.setenv("SSL_CERT_FILE", "/custom/ca.pem")
-    assert twse_ssl_context() is True
+    monkeypatch.setattr(ssl_mod, "create_default_context", _fake_default_context)
+    assert twse_ssl_context() is sentinel_ctx
+    assert captured == ["/custom/ca.pem"]
     monkeypatch.delenv("SSL_CERT_FILE", raising=False)
     if sys.platform in ("win32", "darwin"):
         import truststore

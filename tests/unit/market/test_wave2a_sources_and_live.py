@@ -440,13 +440,6 @@ def test_dukascopy_fx_expansion_and_five_stitching_fixes(tmp_path: Path, fixed_c
                     "low": np.asarray([1.09]), "close": np.asarray([1.105]), "volume": np.asarray([10.0]),
                 }
 
-            src._day_1m = fake_day_1m
-            target = Target(rec, [])
-            h_cross = await src.history("dukascopy", target, "bars", "1m", "last", yest_start, today_start + 6 * HOUR)
-            assert h_cross.unavailable and h_cross.unavailable[0][0] == today_start
-            assert h_cross.fetched_start == today_start
-
-            # Jan 1 daily bar preservation across multi-year backward paging (2025-01-01 opens 2024-12-31 22:00 UTC).
             jan1_2025 = _pack_bi5_day(0, 110000, 110500, 109500, 111000)
 
             async def fake_fetch_bi5(url: str) -> bytes | None:
@@ -454,7 +447,14 @@ def test_dukascopy_fx_expansion_and_five_stitching_fixes(tmp_path: Path, fixed_c
                     return jan1_2025
                 return None
 
+            src._day_1m = fake_day_1m
             src._fetch_bi5 = fake_fetch_bi5
+            target = Target(rec, [])
+            h_cross = await src.history("dukascopy", target, "bars", "1m", "last", yest_start, today_start + 6 * HOUR)
+            assert h_cross.unavailable and h_cross.unavailable[0][0] == today_start
+            assert h_cross.fetched_start == today_start
+
+            # Jan 1 daily bar preservation across multi-year backward paging (2025-01-01 opens 2024-12-31 22:00 UTC).
             series_1d = ohlcv_series(MarketInstrument.from_wire(rec), "1d")
             plan_1d = market.data.plan(rec, series_1d, None)
             s_multi = int(datetime(2024, 6, 1, tzinfo=UTC).timestamp()) * NS

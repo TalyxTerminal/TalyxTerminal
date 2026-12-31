@@ -5,8 +5,10 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import contextvars
+import os
 import re
 import socket
+import ssl as ssl_module
 import sys
 import threading
 import time
@@ -29,6 +31,30 @@ from .network_changes import (  # noqa: F401  (route_observation re-exported for
     route_observation,
     system_route_epoch,
 )
+
+
+def create_system_ssl_context(
+    *,
+    cafile: str | None = None,
+    use_truststore_on_windows: bool = False,
+) -> ssl_module.SSLContext:
+    """Create a TLS client SSLContext honoring system root certificates without regressing Windows latency.
+
+    - Explicit ``cafile`` or ``SSL_CERT_FILE`` always uses Python's standard OpenSSL context.
+    - On macOS (``darwin``), ``truststore`` is used by default so python-build-standalone trusts the system keychain
+      roots (corporate/enterprise proxies and updated roots).
+    - On Windows (``win32``), Python's standard ``ssl.create_default_context()`` stays the default to avoid
+      100-300 ms/host WinCrypt revocation stalls on the event loop; callers needing Windows AIA chain completion
+      (such as TWSE) opt in via ``use_truststore_on_windows=True``.
+    """
+    env_cafile = os.environ.get("SSL_CERT_FILE")
+    if cafile or env_cafile:
+        return ssl_module.create_default_context(cafile=cafile or env_cafile)
+    if sys.platform == "darwin" or (sys.platform == "win32" and use_truststore_on_windows):
+        import truststore
+
+        return truststore.SSLContext(ssl_module.PROTOCOL_TLS_CLIENT)
+    return ssl_module.create_default_context()
 
 
 class NetworkConfigurationError(ValueError):
@@ -427,6 +453,10 @@ def _os_system_route(url: str) -> ProxyRoute:
     if mac_settings:
         from . import proxy_macos
 
+        exceptions = mac_settings.get("ExceptionsList") or ()
+        exclude_simple = bool(mac_settings.get("ExcludeSimpleHostnames"))
+        if proxy_macos.macos_bypass(target, exceptions, exclude_simple):
+            return ProxyRoute()
         pac_enabled = bool(mac_settings.get("ProxyAutoConfigEnable"))
         pac_url = str(mac_settings.get("ProxyAutoConfigURLString") or "") if pac_enabled else ""
         pac_script = str(mac_settings.get("ProxyAutoConfigJavaScript") or "") if pac_enabled else ""
@@ -553,9 +583,69 @@ async def network_route_events(
 
 
 # A live WS can keep receiving from the previous node after Windows changes route.
-# Keep weak references only; aiohttp still owns and releases each connection.
-_transports = WeakKeyDictionary()
+# Keep weak references where supported; aiohttp still owns and releases each connection.
+_transports: WeakKeyDictionary[asyncio.AbstractEventLoop, _TrackedTransports] = WeakKeyDictionary()
 _route_generations: WeakKeyDictionary = WeakKeyDictionary()
+
+
+def _transport_is_closing(transport: Any) -> bool:
+    checker = getattr(transport, "is_closing", None)
+    return bool(checker()) if callable(checker) else False
+
+
+class _TrackedTransports:
+    """Track live aiohttp transports per loop without pinning closed connections.
+
+    Standard asyncio transports support weak references directly, whereas uvloop's Cython
+    transports (e.g. ``_SSLProtocolTransport``) do not; for those, track the weakref-able
+    Python ``protocol`` (``ResponseHandler``) that holds ``protocol.transport``, falling
+    back to a closing-pruned set only if neither object supports weak references.
+    """
+
+    def __init__(self) -> None:
+        self._transports: WeakSet[Any] = WeakSet()
+        self._protocols: WeakSet[Any] = WeakSet()
+        self._strong: set[Any] = set()
+
+    def add(self, connection: Any) -> None:
+        transport = getattr(connection, "transport", None)
+        if transport is None:
+            return
+        try:
+            self._transports.add(transport)
+            return
+        except TypeError:
+            pass
+        protocol = getattr(connection, "protocol", None)
+        if protocol is None and hasattr(transport, "get_protocol"):
+            protocol = transport.get_protocol()
+        if protocol is not None:
+            try:
+                self._protocols.add(protocol)
+                return
+            except TypeError:
+                pass
+        if self._strong:
+            self._strong = {item for item in self._strong if not _transport_is_closing(item)}
+        self._strong.add(transport)
+
+    def close_all(self) -> None:
+        seen: set[int] = set()
+        for transport in list(self._transports):
+            seen.add(id(transport))
+            transport.close()
+        self._transports.clear()
+        for protocol in list(self._protocols):
+            transport = getattr(protocol, "transport", None)
+            if transport is not None and id(transport) not in seen:
+                seen.add(id(transport))
+                transport.close()
+        self._protocols.clear()
+        for transport in list(self._strong):
+            if id(transport) not in seen:
+                seen.add(id(transport))
+                transport.close()
+        self._strong.clear()
 _RESOLVING_PROXY: contextvars.ContextVar[bool] = contextvars.ContextVar("_talyx_resolving_proxy", default=False)
 _BENCHMARK_NET = ip_network("198.18.0.0/15")
 _NAT64_NET = ip_network("64:ff9b::/96")
@@ -656,8 +746,9 @@ def retire_network_connections() -> None:
     except RuntimeError:
         return
     _route_generations[loop] = _route_generations.get(loop, 0) + 1
-    for transport in _transports.pop(loop, ()):
-        transport.close()
+    tracker = _transports.pop(loop, None)
+    if tracker is not None:
+        tracker.close_all()
 
 
 class SystemConnector(aiohttp.TCPConnector):
@@ -678,6 +769,8 @@ class SystemConnector(aiohttp.TCPConnector):
         self._proxy_resolver = aiohttp.ThreadedResolver()
         if public_only and "resolver" not in kwargs:
             kwargs["resolver"] = _PublicOnlyResolver()
+        if kwargs.get("ssl", True) in (True, None) and sys.platform == "darwin":
+            kwargs["ssl"] = create_system_ssl_context()
         super().__init__(*args, **kwargs)
 
     async def close(self, *, abort_ssl: bool = False) -> None:
@@ -737,7 +830,7 @@ class SystemConnector(aiohttp.TCPConnector):
                 connection.transport.close()
             raise NetworkRouteChanged("System network route changed during connect")
         if connection.transport is not None:
-            _transports.setdefault(loop, WeakSet()).add(connection.transport)
+            _transports.setdefault(loop, _TrackedTransports()).add(connection)
         if req.proxy and req.proxy.scheme == "socks5":
             # SOCKS tunnels carry an origin-form HTTP request, unlike HTTP forward proxies.
             req.proxy = None
@@ -820,10 +913,11 @@ def system_client_session(
     **kwargs,
 ) -> aiohttp.ClientSession:
     resolver = _PublicOnlyResolver() if public_only else aiohttp.ThreadedResolver()
+    effective_ssl = create_system_ssl_context() if ssl in (True, None) and sys.platform == "darwin" else ssl
     return aiohttp.ClientSession(
         connector=SystemConnector(
             resolver=resolver,
-            ssl=ssl,
+            ssl=effective_ssl,
             use_dns_cache=False,
             public_only=public_only,
             proxy_remote_dns=proxy_remote_dns,

@@ -10,6 +10,7 @@ import uuid
 from pathlib import Path
 from typing import Any
 
+from talyx_sdk.errors import ContractError
 from talyx_sdk.i18n import t
 from talyx_sdk.network import (
     NetworkConfigurationError,
@@ -20,6 +21,7 @@ from talyx_sdk.network import (
     retire_network_connections,
     validate_proxy_policy,
 )
+from talyx_sdk.platform_files import resolve_within_root
 
 from vocabulary.instruments import MarketInstrument
 
@@ -105,6 +107,9 @@ class Market:
         self._source_proxy_passwords: dict[str, str] = {}
         self._auto_update_override: bool | None = None
         self._startup_launch: dict[str, Any] = {"failure": None, "acked": set(), "notified": False}
+        self._ref_close_cache: dict[str, tuple[int, int, int, int, tuple[float, int] | None]] = {}
+        self._cold_fetch_attempts: dict[str, float] = {}
+        self._cold_fetch_inflight: dict[str, asyncio.Task[None]] = {}
         for source in sources if sources is not None else _official(self):
             self.registry.add(source)
         for source_id in self.registry.entries:
@@ -113,16 +118,30 @@ class Market:
     # ── lifecycle ───────────────────────────────────────────────────────────
 
     async def folder(self, text: str | None, workspace_id: str | None) -> Path:
-        path = Path(text or ".")
+        raw = str(text or ".").strip() or "."
+        try:
+            path = Path(raw).expanduser()
+        except RuntimeError as exc:
+            raise MarketError("invalid_input", t("Invalid path {text}", text=text)) from exc
         if path.is_absolute():
-            return path.resolve()
+            try:
+                return path.resolve()
+            except PermissionError as exc:
+                raise MarketError("permission_denied", t("Permission denied accessing {path}", path=path)) from exc
+            except (OSError, RuntimeError) as exc:
+                raise MarketError("invalid_input", t("Cannot access path {path}: {err}", path=path, err=str(exc))) from exc
         if path.anchor or not workspace_id:
             raise MarketError("invalid_input", t("Give an absolute path or a path relative to a bound workspace"))
-        base = Path(await self.ctx.platform.workspace_folder(workspace_id)).resolve()
-        target = (base / path).resolve()
-        if not target.is_relative_to(base):
-            raise MarketError("invalid_input", t("Relative path {text} leaves the workspace folder", text=text))
-        return target
+        try:
+            base = Path(await self.ctx.platform.workspace_folder(workspace_id)).expanduser().resolve()
+        except PermissionError as exc:
+            raise MarketError("permission_denied", t("Permission denied accessing workspace folder")) from exc
+        except (OSError, RuntimeError) as exc:
+            raise MarketError("invalid_input", t("Cannot access workspace folder: {err}", err=str(exc))) from exc
+        try:
+            return resolve_within_root(base, path)
+        except PermissionError as exc:
+            raise MarketError("invalid_input", t("Relative path {text} leaves the workspace folder", text=text)) from exc
 
     async def start(self, *, load_catalogs: bool = True) -> None:
         from .sources._archive_io import cleanup_source_tmp_dirs
@@ -133,13 +152,37 @@ class Market:
         official_ids: list[str] = []
         ext_ids: list[str] = []
         secret_tasks: list = []
+        secret_problems: dict[str, dict] = {}
 
         async def _load_source_secret(sid: str, entry) -> None:
-            await entry.source.load_secrets(sid)
+            try:
+                await entry.source.load_secrets(sid)
+            except ContractError as exc:
+                if exc.code != "secret_store_failed":
+                    raise
+                logger.warning("Credential store unavailable while loading secrets for %s: %s", sid, exc.message)
+                entry.source.configured_secrets = set()
+                entry.source.key_configured = False
+                entry.source.secret_digest = None
+                problem = MarketError(
+                    "source_unavailable",
+                    exc.message,
+                    source_id=sid,
+                    details={"reason": "secret_store_failed"},
+                ).problem()
+                entry.problem = problem
+                secret_problems[sid] = problem
+                return
             self.registry.restore_rejected(sid)
 
         async def _load_proxy_password(sid: str) -> None:
-            pwd = await self.secret_get(f"source:{sid}:proxyPassword")
+            try:
+                pwd = await self.secret_get(f"source:{sid}:proxyPassword")
+            except ContractError as exc:
+                if exc.code != "secret_store_failed":
+                    raise
+                logger.warning("Credential store unavailable while loading proxy password for %s: %s", sid, exc.message)
+                return
             if pwd:
                 self._source_proxy_passwords[sid] = pwd
 
@@ -164,6 +207,10 @@ class Market:
             *(self.registry.refresh(sid) for sid in official_ids),
             *(self._init_extension_source(sid, load_catalogs=False) for sid in ext_ids),
         )
+        for sid, problem in secret_problems.items():
+            entry = self.registry.entries.get(sid)
+            if entry is not None and entry.problem is None:
+                entry.problem = problem
         if load_catalogs:
             await in_worker(self.identity.seed_builtin_benchmarks)
             self._load_catalogs = True
@@ -546,6 +593,7 @@ class Market:
         self.data.clear_api_refusals(source_id=source_id)
         self.sessions.retry_region_refusals(source_id)
         self.quotes.retry_region_refusals(source_id)
+        self.instruments.retry_failed_catalogs(force=True)
         return self.source_network_view(source_id)
 
     async def route_changed(self) -> None:
@@ -563,16 +611,37 @@ class Market:
                 del self.admin.last_tests[source_id]
         self.sessions.retry_region_refusals()
         self.quotes.retry_region_refusals()
+        self.instruments.retry_failed_catalogs(force=True)
 
     async def _after_loading(self) -> None:
         loads = [task for task in self.instruments._loads.values() if not task.done()]
         await asyncio.gather(*loads, return_exceptions=True)
         await self.load_code_history()
 
+    async def release_idle_memory(self, *, idle_seconds: float = 3600.0) -> dict[str, Any]:
+        """Reclaim idle CCXT clients, idle DuckDB/screener caches, and unused PyArrow memory pool buffers."""
+        screener_stats = await in_worker(self.screener.release_idle_resources, idle_seconds=idle_seconds)
+        evicted_clients = 0
+        seen_sources: set[int] = set()
+        for entry in list(self.registry.entries.values()):
+            src = entry.source
+            if id(src) in seen_sources:
+                continue
+            seen_sources.add(id(src))
+            evict_fn = getattr(src, "evict_idle_clients", None)
+            if callable(evict_fn):
+                try:
+                    evicted_clients += int(await evict_fn(idle_seconds=idle_seconds))
+                except (MarketError, OSError, RuntimeError) as exc:
+                    logger.debug("Idle client eviction failed for %s: %s", src.id, exc)
+        await in_worker(self.store.release_unused_memory)
+        return {"evictedCryptoClients": evicted_clients, **screener_stats}
+
     async def _housekeeping(self) -> None:
         while True:
             await self.handoff.sweep()
             await in_worker(self.intel.store.purge_expired)
+            await self.release_idle_memory(idle_seconds=3600.0)
             await asyncio.sleep(3600)
 
     async def load_code_history(self, *, force: bool = False) -> int:
@@ -618,6 +687,11 @@ class Market:
         await self.watchlists.close()
         await self.sessions.close()
         await self.quotes.close()
+        for task in list(self._cold_fetch_inflight.values()):
+            task.cancel()
+        if self._cold_fetch_inflight:
+            await asyncio.gather(*self._cold_fetch_inflight.values(), return_exceptions=True)
+            self._cold_fetch_inflight.clear()
         for task in list(self._tasks):
             task.cancel()
         await asyncio.gather(*self._tasks, return_exceptions=True)
@@ -676,6 +750,19 @@ class Market:
             ):
                 self.registry.set_rejected(source_id, "unauthorized", exc.problem())
             return
+        except ContractError as exc:
+            logger.warning("Failed to configure extension source %s (%s): %s", source_id, exc.code, exc.message)
+            current = _current()
+            if current is None:
+                return
+            current.coverage = None
+            current.problem = MarketError(
+                "source_unavailable",
+                exc.message or "Extension source failed during configure",
+                source_id=source_id,
+                details={"reason": exc.code},
+            ).problem()
+            return
         except (TimeoutError, OSError, RuntimeError) as exc:
             logger.warning("Failed to configure extension source %s: %s", source_id, exc)
             current = _current()
@@ -697,6 +784,19 @@ class Market:
         self.registry.restore_rejected(source_id)
         try:
             await self.registry.refresh(source_id)
+        except ContractError as exc:
+            logger.warning("Failed to configure extension source %s (%s): %s", source_id, exc.code, exc.message)
+            current = _current()
+            if current is None:
+                return
+            current.coverage = None
+            current.problem = MarketError(
+                "source_unavailable",
+                exc.message or "Extension source failed during configure",
+                source_id=source_id,
+                details={"reason": exc.code},
+            ).problem()
+            return
         except (TimeoutError, OSError, RuntimeError) as exc:
             logger.warning("Failed to refresh extension source %s: %s", source_id, exc)
             current = _current()
@@ -953,7 +1053,46 @@ class Market:
         if not argv:
             raise MarketError("not_found", plan.get("message") or t("Program executable for {source} was not found", source=source_id),
                               source_id=source_id)
-        proc = await in_worker(spawn_detached, argv, cwd=plan.get("cwd"))
+        if argv[0] == "/usr/bin/open":
+            import subprocess
+
+            def _run_open() -> int:
+                completed = subprocess.run(
+                    argv,
+                    cwd=plan.get("cwd"),
+                    stdin=subprocess.DEVNULL,
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.PIPE,
+                    text=True,
+                    timeout=10.0,
+                    check=False,
+                )
+                if completed.returncode != 0:
+                    detail = (completed.stderr or "").strip() or f"exit code {completed.returncode}"
+                    raise MarketError(
+                        "source_unavailable",
+                        t("Could not start {source}: {detail}", source=entry.descriptor["name"], detail=detail),
+                        source_id=source_id,
+                    )
+                return 0
+
+            try:
+                pid = await in_worker(_run_open)
+            except subprocess.TimeoutExpired as exc:
+                raise MarketError(
+                    "source_unavailable",
+                    t("Timed out starting {source}", source=entry.descriptor["name"]),
+                    source_id=source_id,
+                ) from exc
+            except OSError as exc:
+                raise MarketError(
+                    "source_unavailable",
+                    t("Could not start {source}: {detail}", source=entry.descriptor["name"], detail=str(exc)),
+                    source_id=source_id,
+                ) from exc
+        else:
+            proc = await in_worker(spawn_detached, argv, cwd=plan.get("cwd"))
+            pid = proc.pid
         if probe_fn is not None:
             async def _poll_after_launch() -> None:
                 for _ in range(20):
@@ -968,7 +1107,7 @@ class Market:
             "source": source_id,
             "launched": True,
             "alreadyRunning": False,
-            "pid": proc.pid,
+            "pid": pid or None,
             "message": plan.get("message") or t("Started {source}", source=entry.descriptor["name"]),
         }
 

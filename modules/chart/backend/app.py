@@ -78,6 +78,7 @@ class ChartApp:
         self.warming: asyncio.Task | None = None
         self.migration_task: asyncio.Task | None = None
         self.sent_health: dict | None = None
+        self._closed = False
         self.engine.health_listeners.append(lambda _health: self.health_changed())
         self.store.failure_listeners.append(self.health_changed)
         self.prune_unreferenced_layers()
@@ -282,6 +283,11 @@ class ChartApp:
         return {"bars": columns, "zone": await self.market.timezone(instrument["calendarId"]),
                 "priceFormat": bars.price_format(await self.market.price_increment(instrument),
                                                 [str(value) for value in columns["close"][-500:]])}
+
+    async def cold_start(self, workspace, body):
+        """Resolve an interactive blank panel's startup instrument via Market contracts."""
+        instrument = await self.charts.default_instrument(workspace, include_recent=True)
+        return {"instrument": instrument}
 
     async def create_chart(self, workspace, body):
         return await self.charts.create(workspace, body.instrumentId, body.timeframe, body.importId, body.copyOf,
@@ -725,7 +731,7 @@ class ChartApp:
     def handlers(self) -> dict:
         return {"/layers/history": self.layer_history, "/layers/stored": self.stored_layer,
                 "/layers/file": self.file_layer, "/layers/markers": self.slice_layer_markers,
-                "/charts/open": self.open_chart, "/charts/adopt": self.adopt, "/charts/create": self.create_chart, "/charts/commit": self.commit,
+                "/charts/open": self.open_chart, "/charts/adopt": self.adopt, "/charts/cold-start": self.cold_start, "/charts/create": self.create_chart, "/charts/commit": self.commit,
                 "/charts/undo": self.undo, "/charts/redo": self.redo, "/charts/save": self.save,
                 "/charts/backfill": self.backfill, "/charts/jump-latest": self.jump_latest,
                 "/charts/avwap-prefix": self.avwap_prefix, "/charts/view": self.set_view,
@@ -801,6 +807,9 @@ class ChartApp:
         logging.getLogger("talyx.chart").error("%s subscription failed", task.get_name(), exc_info=error)
 
     async def close(self) -> None:
+        if self._closed:
+            return
+        self._closed = True
         if self._indicator_sync_timer is not None:
             self._indicator_sync_timer.cancel()
             self._indicator_sync_timer = None
@@ -808,12 +817,16 @@ class ChartApp:
             if not pending["future"].done():
                 pending["future"].cancel()
         self._ui_acks.clear()
-        for _, task in self.platform_watches:
-            task.cancel()
-        for changes, task in self.platform_watches:
-            await asyncio.gather(task, return_exceptions=True)  # the callback reports unexpected failures
-            await changes.close()
+        current = asyncio.current_task()
+        watches = list(self.platform_watches)
         self.platform_watches.clear()
+        for _, task in watches:
+            if task is not current:
+                task.cancel()
+        for changes, task in watches:
+            if task is not current:
+                await asyncio.gather(task, return_exceptions=True)  # the callback reports unexpected failures
+            await changes.close()
         for task in self.opening.values():
             task.cancel()
         if self.warming is not None:

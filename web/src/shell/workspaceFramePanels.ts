@@ -9,12 +9,22 @@ import { freshPanel } from "./workspacePersistence";
 import { reloading } from "./workspaceFrameState";
 import {
   workspaceWindowChannel,
+  workspaceWindowCommand,
   type FrameRequest,
   type PanelNavigation,
+  type WorkspaceOpenPanel,
   type WorkspaceOpenTarget,
   type WorkspaceToastNotice,
 } from "./workspaceWindows";
 import type { ShellModuleChoice } from "./shellChrome";
+
+/** Ask the top window hosting the singleton `SettingsDialog` to close Settings when a panel activates inside a frame. */
+export function notifyCloseSettings(): void {
+  if (typeof window === "undefined") return;
+  if (typeof window.parent?.postMessage === "function" && typeof window.addEventListener === "function") {
+    void workspaceWindowCommand({ kind: "close-settings" }).catch(() => undefined);
+  }
+}
 
 type Commit = (next: (current: WorkspaceState) => WorkspaceState) => void;
 
@@ -45,10 +55,13 @@ export function useFramePanels(
   }, []);
 
   const addPanel = useCallback((panel: ShellPanel) => commit(current => change(current, { panels: [...current.panels, panel], activePanelId: panel.id })), [commit]);
-  const addModule = useCallback((module: ShellModuleChoice) => {
-    try { addPanel(freshPanel(module.kind.slice("module:".length))); }
+  const addModuleByKind = useCallback((kind: string) => {
+    try { addPanel(freshPanel(kind.replace(/^module:/, ""))); }
     catch (reason) { say(t("Module not added: {reason}", { reason: reason instanceof Error ? reason.message : String(reason) }), true); }
   }, [addPanel, say]);
+  const addModule = useCallback((module: ShellModuleChoice) => {
+    addModuleByKind(module.kind);
+  }, [addModuleByKind]);
   const removePanel = useCallback((id: string, options?: { force?: boolean }) => {
     const decision = kernel.panels.get(id)?.instance.prepareLeave?.("close");
     if (decision?.decision === "block") {
@@ -109,7 +122,7 @@ export function useFramePanels(
             timer = setTimeout(() => reject(failure("unavailable", t("Panel did not mount"))), 10000);
             check();
           });
-          if (typeof window !== "undefined") window.dispatchEvent(new CustomEvent("talyx:settings-close"));
+          notifyCloseSettings();
           return resolved;
         } catch (reason) {
           pendingPlacements.current.delete(id);
@@ -120,14 +133,16 @@ export function useFramePanels(
       activate: panelRef => {
         mounted(panelRef);
         activatePanel(panelRef.panelId);
-        if (typeof window !== "undefined") window.dispatchEvent(new CustomEvent("talyx:settings-close"));
+        notifyCloseSettings();
       },
       close: async (panelRef, options) => {
         mounted(panelRef);
         const denied = removePanel(panelRef.panelId, options);
         if (denied) throw denied;
       },
-      settings: section => window.dispatchEvent(new CustomEvent("talyx:settings", { detail: section })),
+      settings: section => {
+        void workspaceWindowCommand({ kind: "open-settings", section: section ?? null }).catch(() => undefined);
+      },
       community: target => { openCommunityFn?.(target ?? null); },
       panelLayout: panelId => dockControllerRef?.current?.panelLayout(panelId) ?? null,
       arrange: input => {
@@ -146,7 +161,7 @@ export function useFramePanels(
     return () => { kernel.shell = undefined; };
   }, [ready, activatePanel, addPanel, commit, kernel, ref, removePanel, dockControllerRef, saveWorkspaceFn, renameWorkspaceFn, openCommunityFn]);
 
-  return { addModule, removePanel, requestPanelClose, activatePanel, consumePanelPlacement, panelConfirm, setPanelConfirm };
+  return { addModule, addModuleByKind, removePanel, requestPanelClose, activatePanel, consumePanelPlacement, panelConfirm, setPanelConfirm };
 }
 
 /** Extract a reusable `openTarget` when notification state holds only a non-empty `objectId` for a `module.panel` target. */
@@ -173,11 +188,12 @@ export async function navigateNotificationPanel(
   const ref = openTarget
     ? await kernel.openTarget(openTarget)
     : await kernel.openPanel("platform", { type: target.panel, state: target.state });
-  if (typeof window !== "undefined") window.dispatchEvent(new CustomEvent("talyx:settings-close"));
+  notifyCloseSettings();
   kernel.shell!.activate(ref);
 }
 
-/** Handle one frame request from the home window (`status`, `save`, `save-derived`, `flush`, `openTarget`, `showToast`, or notification navigation). */
+/** Handle one frame request from the home window (`status`, `save`, `save-derived`, `save-user`, `rename`,
+    `toggle-auto-save`, `addModuleKind`, `flush`, `openTarget`, `showToast`, or notification navigation). */
 export async function answerFrameRequest(
   request: FrameRequest,
   deps: {
@@ -185,9 +201,16 @@ export async function answerFrameRequest(
     current: () => WorkspaceState | null;
     prepareLeave: () => readonly { decision: "allow" | "confirm" | "block"; message?: string }[];
     navigate: (target: PanelNavigation) => Promise<void>;
-    openTarget?: (target: WorkspaceOpenTarget) => Promise<void>;
+    openTarget?: (target: WorkspaceOpenTarget) => Promise<unknown>;
+    openPanel?: (input: WorkspaceOpenPanel) => Promise<unknown>;
+    activatePanel?: (ref: PanelRef) => void;
+    closePanel?: (ref: PanelRef, options?: { force?: boolean }) => Promise<void>;
     showToast?: (notice: WorkspaceToastNotice) => void;
     save: (nameOverride?: string, options?: { silent?: boolean }) => Promise<unknown>;
+    saveUser?: (nameOverride?: string) => Promise<unknown>;
+    rename?: (name: string) => Promise<unknown>;
+    toggleAutoSave?: () => Promise<unknown>;
+    addModuleKind?: (kind: string) => void;
     flush?: () => Promise<void>;
   },
 ): Promise<boolean> {
@@ -195,17 +218,46 @@ export async function answerFrameRequest(
     await deps.flush?.();
     return false;
   }
+  if (request.addModuleKind) {
+    deps.addModuleKind?.(request.addModuleKind);
+    return false;
+  }
   if (request.notificationNavigation) {
     await deps.navigate(request.notificationNavigation);
     return false;
   }
-  if (request.openTarget || request.showToast) {
+  if (request.activatePanel) {
+    deps.activatePanel?.(request.activatePanel);
+    return false;
+  }
+  if (request.closePanel) {
+    await deps.closePanel?.(request.closePanel.ref, { force: request.closePanel.force });
+    return false;
+  }
+  if (request.openTarget || request.openPanel || request.showToast) {
     if (request.openTarget) {
       await deps.openTarget?.(request.openTarget);
+    }
+    if (request.openPanel) {
+      await deps.openPanel?.(request.openPanel);
     }
     if (request.showToast) {
       deps.showToast?.(request.showToast);
     }
+    return false;
+  }
+  if (request.workspaceAction === "save-user") {
+    if (deps.saveUser) await deps.saveUser(request.name);
+    else await deps.save(request.name);
+    return false;
+  }
+  if (request.workspaceAction === "rename") {
+    if (!deps.rename) throw new Error(t("Workspace cannot be renamed right now"));
+    await deps.rename(request.name ?? "");
+    return false;
+  }
+  if (request.workspaceAction === "toggle-auto-save") {
+    await deps.toggleAutoSave?.();
     return false;
   }
   if (request.workspaceAction === "save") {
@@ -226,9 +278,9 @@ export async function answerFrameRequest(
   return unsaved(deps.current()!) || decisions.some(decision => decision.decision === "confirm");
 }
 
-/** What the home window asks of this frame: whether it has unsaved changes, to save before closing, to go to a
-    notification's panel, to open a module target or display a toast notice, or to keep its unsaved changes in the tab
-    before the page reloads for a restarted Host. */
+/** What the home window asks of this frame: whether it has unsaved changes, to save/rename/toggle auto-save, to add a
+    module from the top bar, to go to a notification's panel, to open a module target or display a toast notice, or to
+    keep its unsaved changes in the tab before the page reloads for a restarted Host. */
 export function useFrameRequests(
   workspaceId: string,
   ref: MutableRefObject<WorkspaceState | null>,
@@ -237,23 +289,49 @@ export function useFrameRequests(
   save: (nameOverride?: string, options?: { silent?: boolean }) => Promise<unknown>,
   flush?: () => Promise<void>,
   onShowToast?: (notice: WorkspaceToastNotice) => void,
+  extra?: {
+    saveUser?: (nameOverride?: string) => Promise<unknown>;
+    rename?: (name: string) => Promise<unknown>;
+    toggleAutoSave?: () => Promise<unknown>;
+    addModuleKind?: (kind: string) => void;
+  },
 ) {
+  const extraRef = useRef(extra);
+  extraRef.current = extra;
   useEffect(() => {
     if (!ready) return;
     const kernel = platformRuntime().kernel;
-    const openTarget = async (target: WorkspaceOpenTarget) => {
-      const panelRef = await kernel.openTarget(target);
-      if (typeof window !== "undefined") window.dispatchEvent(new CustomEvent("talyx:settings-close"));
-      kernel.shell?.activate(panelRef);
-    };
-    const answer = (request: FrameRequest): Promise<boolean> => answerFrameRequest(request, {
+    const answer = (request: FrameRequest, onOpenedPanel: (panelRef: PanelRef) => void): Promise<boolean> => answerFrameRequest(request, {
       workspaceId,
       current: () => ref.current,
       prepareLeave: () => kernel.prepareLeave("close"),
       navigate: target => navigateNotificationPanel(kernel, target, workspaceId),
-      openTarget,
+      openTarget: async target => {
+        const panelRef = await kernel.openTarget(target);
+        onOpenedPanel(panelRef);
+        notifyCloseSettings();
+        kernel.shell?.activate(panelRef);
+      },
+      openPanel: async input => {
+        const panelRef = await kernel.openPanel("platform", input);
+        onOpenedPanel(panelRef);
+        notifyCloseSettings();
+        kernel.shell?.activate(panelRef);
+      },
+      activatePanel: panelRef => {
+        if (!kernel.shell) throw failure("ui_required", t("No workspace is shown in this window"));
+        kernel.shell.activate(panelRef);
+      },
+      closePanel: async (panelRef, options) => {
+        if (!kernel.shell) throw failure("ui_required", t("No workspace is shown in this window"));
+        await kernel.shell.close(panelRef, options);
+      },
       showToast: onShowToast,
       save,
+      saveUser: name => extraRef.current?.saveUser ? extraRef.current.saveUser(name) : save(name),
+      rename: name => extraRef.current?.rename ? extraRef.current.rename(name) : Promise.reject(new Error(t("Workspace cannot be renamed right now"))),
+      toggleAutoSave: () => extraRef.current?.toggleAutoSave ? extraRef.current.toggleAutoSave() : Promise.resolve(),
+      addModuleKind: kind => extraRef.current?.addModuleKind?.(kind),
       flush,
     });
     const receive = (event: MessageEvent) => {
@@ -267,9 +345,15 @@ export function useFrameRequests(
         }
         return;
       }
-      if (!(request.workspaceAction || request.notificationNavigation || request.openTarget || request.showToast || request.flush)) return;
-      void answer(request).then(value => window.parent.postMessage({ channel: workspaceWindowChannel, requestId, unsaved: value }, location.origin),
-        reason => window.parent.postMessage({ channel: workspaceWindowChannel, requestId, error: reason instanceof Error ? reason.message : String(reason) }, location.origin));
+      if (!(request.workspaceAction || request.addModuleKind || request.notificationNavigation || request.openTarget || request.openPanel || request.activatePanel || request.closePanel || request.showToast || request.flush)) return;
+      let openedPanelRef: PanelRef | undefined;
+      void answer(request, panelRef => { openedPanelRef = panelRef; }).then(
+        value => window.parent.postMessage(
+          { channel: workspaceWindowChannel, requestId, unsaved: value, ...(openedPanelRef ? { panelRef: openedPanelRef } : {}) },
+          location.origin,
+        ),
+        reason => window.parent.postMessage({ channel: workspaceWindowChannel, requestId, error: reason instanceof Error ? reason.message : String(reason) }, location.origin),
+      );
     };
     const allowReload = () => { reloading.forHost = true; };
     window.addEventListener("talyx:reload-stashed", allowReload);

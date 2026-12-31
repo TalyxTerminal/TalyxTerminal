@@ -14,6 +14,11 @@ from talyx_sdk.i18n import t
 from .. import calendars
 from ..common import DAY_NS, NS, MarketError, iso_of_ns, now_ns
 from ..library import time_text
+from ..reference_close import (
+    current_session_open_ns,
+    ensure_precious_previous_close,
+    previous_close_cached,
+)
 from ..routing import in_worker
 from ..sources.precious import (
     canonical_precious_code,
@@ -131,13 +136,18 @@ class GlobalBoardService:
                 raise MarketError("source_unavailable", t("Invalid Swissquote bid/ask"))
             dp = precious_price_decimals(code)
             mid = round((bid + ask) / 2.0, dp)
+            ts_ms = data[0].get("ts")
+            try:
+                as_of_ns = int(ts_ms) * 1_000_000 if ts_ms else now_ns()
+            except (TypeError, ValueError):
+                as_of_ns = now_ns()
             prev_rec = b._precious_quotes.get(code) or {}
             spark = list(prev_rec.get("spark") or [])
             if spark and spark[-1] != mid:
                 spark = [*spark[-59:], mid]
             b._precious_quotes[code] = {
                 **prev_rec, "last": mid, "bid": bid, "ask": ask,
-                "spread": round(ask - bid, dp), "spark": spark,
+                "spread": round(ask - bid, dp), "spark": spark, "asOf": as_of_ns,
             }
 
         await b._run_refresh(key, 10.0, _fetch, wait=True, force=force, timeout=4.0)
@@ -158,12 +168,13 @@ class GlobalBoardService:
         async def _load_ctx() -> dict[str, Any] | None:
             duk = duk_entry.source
             now_t = now_ns()
-            prev_close = await self._precious_prev_from_daily(duk, code, now_t)
-            spark, prev_close = await self._precious_spark_from_1m(duk, code, now_t, prev_close)
-            if prev_close is None:
-                prev_close = await self._precious_prev_from_yahoo(code)
+            prev_close, session_open = await self._precious_prev_from_daily(duk, code, now_t)
+            spark = await self._precious_spark_from_1m(duk, code, now_t)
             if prev_close is not None or spark:
-                return {"prev": prev_close, "spark": spark}
+                out: dict[str, Any] = {"prev": prev_close, "spark": spark}
+                if session_open is not None:
+                    out["sessionOpen"] = session_open
+                return out
             return None
 
         res = await b._cache.fetch_entry(
@@ -171,24 +182,26 @@ class GlobalBoardService:
         )
         return res or {"prev": None, "spark": [], "_at": time.monotonic()}
 
-    async def _precious_prev_from_daily(self, duk: Any, code: str, now_t: int) -> float | None:
+    async def _precious_prev_from_daily(self, duk: Any, code: str, now_t: int) -> tuple[float | None, int | None]:
+        del duk
+        b = self.board
+        iid = b.market.identity.find_code("FX", code)
+        rec = b.market.identity.record(iid) if iid else None
+        if rec is None:
+            return None, None
+        pq = b._precious_quotes.get(code) or {}
+        raw_as_of = pq.get("asOf")
         try:
-            daily = await self.board._fetch_precious_daily_paginated(
-                duk, code, now_t - 14 * DAY_NS, now_t, timeout=12.0, max_synth_days=14, max_pages=2
-            )
-            if not daily:
-                return None
-            today_iso = _daily_date_text(calendars.FX_24_5, now_t)
-            prior = [row for row in daily if row["t"] < today_iso]
-            if prior:
-                return prior[-1]["c"]
-            return daily[-2]["c"] if len(daily) >= 2 else daily[-1]["c"]
-        except (MarketError, OSError, TimeoutError, ValueError, RuntimeError):
-            return None
+            ref_as_of = int(raw_as_of) if raw_as_of is not None else now_t
+        except (TypeError, ValueError):
+            ref_as_of = now_t
+        ref = await ensure_precious_previous_close(b.market, rec, ref_as_of, timeout=10.0)
+        if ref is None:
+            return None, None
+        cal_id = str(rec.get("calendarId") or calendars.FX_24_5)
+        return ref[0], current_session_open_ns(cal_id, ref_as_of)
 
-    async def _precious_spark_from_1m(
-        self, duk: Any, code: str, now_t: int, prev_close: float | None
-    ) -> tuple[list[float], float | None]:
+    async def _precious_spark_from_1m(self, duk: Any, code: str, now_t: int) -> list[float]:
         spark: list[float] = []
         scale = precious_point_scale(code)
         dp = precious_price_decimals(code)
@@ -206,29 +219,9 @@ class GlobalBoardService:
                     spark = [round(closes[i], dp) for i in range(0, len(closes), step)]
                     if spark[-1] != round(closes[-1], dp):
                         spark.append(round(closes[-1], dp))
-                    if prev_close is None and closes[0] > 0:
-                        prev_close = round(closes[0], dp)
         except (MarketError, OSError, TimeoutError, ValueError, RuntimeError):
             pass
-        return spark, prev_close
-
-    async def _precious_prev_from_yahoo(self, code: str) -> float | None:
-        b = self.board
-        yf_alias = "GC=F" if code == "XAUUSD" else "SI=F" if code == "XAGUSD" else None
-        if not (yf_alias and b._source_enabled("yfinance") and b._can_refresh(b.yahoo_spark_url)):
-            return None
-        try:
-            sp_map = await b._fetch_yahoo_spark([yf_alias], wait=True, timeout=3.0)
-            sp_entry = sp_map.get(yf_alias)
-            if sp_entry and sp_entry.get("pct") is not None:
-                pq = b._precious_quotes.get(code)
-                if pq and pq.get("last") is not None and (1.0 + sp_entry["pct"] / 100.0) > 0:
-                    return round(float(pq["last"]) / (1.0 + float(sp_entry["pct"]) / 100.0), 4)
-                if sp_entry.get("prev"):
-                    return float(sp_entry["prev"])
-        except (MarketError, OSError, TimeoutError, ValueError, RuntimeError):
-            pass
-        return None
+        return spark
 
     async def global_view(self, workspace_id: str | None, value: dict[str, Any] | None = None) -> dict[str, Any]:
         b = self.board
@@ -284,9 +277,12 @@ class GlobalBoardService:
         tasks: list[Any] = []
         if targets["y_syms"]:
             tasks.append(b._fetch_yahoo_spark(targets["y_syms"], force=force, wait=True, timeout=5.0))
+        async def _fetch_precious_pair(code: str) -> None:
+            await self.board._fetch_precious_bbo(code, force=force)
+            await self.board._fetch_precious_context(code, force=force)
+
         for pcode in targets["precious"]:
-            tasks.append(self.board._fetch_precious_bbo(pcode, force=force))
-            tasks.append(self.board._fetch_precious_context(pcode, force=force))
+            tasks.append(_fetch_precious_pair(pcode))
         for cven in targets["crypto_venues"]:
             tasks.append(b.refresh_crypto_snapshot_if_stale(cven, "spot", wait=True, force=force, timeout=5.0))
         if targets["crypto_pairs"]:
@@ -369,7 +365,7 @@ class GlobalBoardService:
         raw_fx = sym.split(":", 1)[1] if sym.upper().startswith("FX:") else (sym if mkt_hint == "FX" else "")
         p_code = canonical_precious_code(raw_fx) if raw_fx else None
         if p_code:
-            self._overlay_global_precious(base, p_code)
+            self._overlay_global_precious(base, p_code, rec)
         elif sym in crypto_by_sym or sym in b._crypto_sparks:
             self._overlay_global_crypto(base, sym, crypto_by_sym)
         else:
@@ -397,11 +393,31 @@ class GlobalBoardService:
                 return ident.record(iid)
         return None
 
-    def _overlay_global_precious(self, base: dict[str, Any], pcode: str) -> None:
-        pq = self.board._precious_quotes.get(pcode) or {}
-        pctx = self.board._precious_context.get(pcode) or {}
-        if pctx.get("prev") is not None and not base.get("prev"):
-            base["prev"] = pctx["prev"]
+    def _overlay_global_precious(
+        self, base: dict[str, Any], pcode: str, rec: dict[str, Any] | None = None
+    ) -> None:
+        b = self.board
+        pq = b._precious_quotes.get(pcode) or {}
+        pctx = b._precious_context.get(pcode) or {}
+        raw_as_of = pq.get("asOf")
+        try:
+            as_of_ns = int(raw_as_of) if raw_as_of is not None else now_ns()
+        except (TypeError, ValueError):
+            as_of_ns = now_ns()
+        ref = previous_close_cached(b.market, rec, as_of_ns) if rec is not None else None
+        pctx_prev = pctx.get("prev")
+        if pctx_prev is not None and pctx.get("sessionOpen") is not None:
+            cal_id = str((rec or {}).get("calendarId") or calendars.FX_24_5)
+            if int(pctx["sessionOpen"]) != current_session_open_ns(cal_id, as_of_ns):
+                pctx_prev = None
+        if ref is not None:
+            base["prev"] = ref[0]
+        elif pctx_prev is not None:
+            base["prev"] = pctx_prev
+        elif pq.get("last") is not None:
+            # Never reuse stale closes[-2] from local daily bars against a live BBO quote.
+            base["prev"] = None
+            base["pct"] = None
         if pq.get("last") is not None:
             base["last"] = pq["last"]
             if pq.get("spread") is not None:

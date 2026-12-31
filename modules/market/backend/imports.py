@@ -24,6 +24,7 @@ from zoneinfo import ZoneInfo
 
 import numpy as np
 from talyx_sdk.i18n import t
+from talyx_sdk.platform_files import is_os_metadata_name
 
 from vocabulary.identity import normalize_timeframe, timeframe_nanoseconds
 from vocabulary.instruments import MarketInstrument, default_session_scope
@@ -76,23 +77,41 @@ def _infer_bars_timeframe(ctx: dict[str, Any], times_groups: list[np.ndarray], d
 
 def folder_files(folder: Path) -> list[str]:
     """Return supported files inside ``folder``, or ``[str(folder)]`` when ``folder`` is a single file."""
-    if folder.is_file():
-        return [str(folder)]
-    if not folder.is_dir():
-        raise MarketError("not_found", t("No file or folder {folder}", folder=folder))
-    return sorted(
-        str(path)
-        for path in folder.iterdir()
-        if path.is_file() and path.suffix.lower() in SUPPORTED_EXTENSIONS
-    )
+    try:
+        if folder.is_file():
+            return [str(folder)]
+        if not folder.is_dir():
+            raise MarketError("not_found", t("No file or folder {folder}", folder=folder))
+        entries = list(folder.iterdir())
+    except PermissionError as exc:
+        raise MarketError("permission_denied", t("Permission denied reading {folder}", folder=folder)) from exc
+    except OSError as exc:
+        raise MarketError("invalid_file", t("Cannot read {folder}: {err}", folder=folder, err=exc.strerror or str(exc))) from exc
+    found: list[str] = []
+    for path in entries:
+        if is_os_metadata_name(path.name):
+            continue
+        if path.suffix.lower() not in SUPPORTED_EXTENSIONS:
+            continue
+        try:
+            if path.is_file():
+                found.append(str(path))
+        except OSError:
+            continue
+    return sorted(found)
 
 
 async def read_import_file(path: str) -> bytes:
     def read():
         target = Path(path)
-        if target.stat().st_size > MAX_FILE:
-            raise MarketError("invalid_file", t("{path} is larger than 512 MB", path=path))
-        return target.read_bytes()
+        try:
+            if target.stat().st_size > MAX_FILE:
+                raise MarketError("invalid_file", t("{path} is larger than 512 MB", path=path))
+            return target.read_bytes()
+        except PermissionError as exc:
+            raise MarketError("permission_denied", t("Permission denied reading {path}", path=path)) from exc
+        except OSError as exc:
+            raise MarketError("invalid_file", t("Cannot read {path}: {err}", path=path, err=exc.strerror or str(exc))) from exc
 
     return await in_worker(read)
 
@@ -772,45 +791,64 @@ class WriteData:
                 if len(result["rejectedRows"]) < MAX_REJECTED:
                     result["rejectedRows"].append({"line": item["line"], "reason": f"{probe.name}: {item['reason']}"[:200]})
 
-        for chunk in iter_file_chunks(
-            probe, file_code, time_parser, content=content, chunk_rows=CHUNK_ROWS,
-            max_rejected=max(1, MAX_REJECTED - len(result["rejectedRows"])),
-        ):
-            if chunk.rejected_total:
-                add_rejected(chunk.rejected, chunk.rejected_total)
-            if not chunk.by_code:
-                continue
-            if kind == "bars" and timeframe is None:
-                timeframe = normalize_timeframe(common_gap_timeframe([c["time"] for c in chunk.by_code.values()], chunk.date_only))
-
-            for raw_code, cols in chunk.by_code.items():
-                code, code_err = _normalize_code_for_market(raw_code, market_name)
-                if code_err is not None or code is None:
-                    return {"problem": code_err or t("Invalid instrument code"), "recorded_rejected": False, "series_summaries": []}
-                holders = holder_cache.setdefault(code, self.market.identity.code_holders(market_name, code))
-                groups, h_rej, h_rej_total = _match_holders(
-                    cols["time"], cols["_line"], market_name, code, holders, max(1, MAX_REJECTED - len(result["rejectedRows"]))
-                )
-                if h_rej_total:
-                    add_rejected(h_rej, h_rej_total)
-                if not groups:
+        try:
+            for chunk in iter_file_chunks(
+                probe, file_code, time_parser, content=content, chunk_rows=CHUNK_ROWS,
+                max_rejected=max(1, MAX_REJECTED - len(result["rejectedRows"])),
+            ):
+                if chunk.rejected_total:
+                    add_rejected(chunk.rejected, chunk.rejected_total)
+                if not chunk.by_code:
                     continue
-                opens, closes = _bar_opens_closes(calendar, timeframe, cols["time"]) if kind == "bars" and timeframe else (None, None)
-                for matched_inst_id, idx in groups.items():
-                    inst_id = self._ensure_instrument(
-                        matched_inst_id, market_name, code, int(cols["time"][idx].min()), import_id, probe.name,
-                        created_listings, matched_recorded, unmatched_recorded, result,
+                if kind == "bars" and timeframe is None:
+                    timeframe = normalize_timeframe(common_gap_timeframe([c["time"] for c in chunk.by_code.values()], chunk.date_only))
+
+                for raw_code, cols in chunk.by_code.items():
+                    code, code_err = _normalize_code_for_market(raw_code, market_name)
+                    if code_err is not None or code is None:
+                        return {"problem": code_err or t("Invalid instrument code"), "recorded_rejected": False, "series_summaries": []}
+                    holders = holder_cache.setdefault(code, self.market.identity.code_holders(market_name, code))
+                    groups, h_rej, h_rej_total = _match_holders(
+                        cols["time"], cols["_line"], market_name, code, holders, max(1, MAX_REJECTED - len(result["rejectedRows"]))
                     )
-                    if kind == "bars":
-                        assert timeframe is not None and opens is not None and closes is not None
-                        written = self._stage_bars_group(
-                            inst_id, timeframe, import_id, cols, opens, closes, cols["_line"], idx,
-                            transactions, bar_states, result, add_rejected,
+                    if h_rej_total:
+                        add_rejected(h_rej, h_rej_total)
+                    if not groups:
+                        continue
+                    opens, closes = _bar_opens_closes(calendar, timeframe, cols["time"]) if kind == "bars" and timeframe else (None, None)
+                    for matched_inst_id, idx in groups.items():
+                        inst_id = self._ensure_instrument(
+                            matched_inst_id, market_name, code, int(cols["time"][idx].min()), import_id, probe.name,
+                            created_listings, matched_recorded, unmatched_recorded, result,
                         )
-                    else:
-                        written = self._stage_ticks_group(inst_id, kind, import_id, cols, idx, transactions, tick_states)
-                    if written > 0:
-                        file_series_rows[(code, inst_id)] = file_series_rows.get((code, inst_id), 0) + written
+                        if kind == "bars":
+                            assert timeframe is not None and opens is not None and closes is not None
+                            written = self._stage_bars_group(
+                                inst_id, timeframe, import_id, cols, opens, closes, cols["_line"], idx,
+                                transactions, bar_states, result, add_rejected,
+                            )
+                        else:
+                            written = self._stage_ticks_group(inst_id, kind, import_id, cols, idx, transactions, tick_states)
+                        if written > 0:
+                            file_series_rows[(code, inst_id)] = file_series_rows.get((code, inst_id), 0) + written
+        except PermissionError as exc:
+            return {
+                "problem": t("Permission denied reading {path}", path=probe.name) + (f" ({exc.strerror})" if exc.strerror else ""),
+                "recorded_rejected": False,
+                "series_summaries": [],
+            }
+        except UnicodeDecodeError:
+            return {
+                "problem": t("File is not readable UTF-8 text"),
+                "recorded_rejected": False,
+                "series_summaries": [],
+            }
+        except OSError as exc:
+            return {
+                "problem": t("Cannot be read ({err})", err=exc.strerror or str(exc)),
+                "recorded_rejected": False,
+                "series_summaries": [],
+            }
 
         if not file_series_rows:
             return {"problem": first_error_reason or t("No readable rows"), "recorded_rejected": file_rejected_count > 0, "series_summaries": []}

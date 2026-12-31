@@ -192,6 +192,28 @@ class Configured(Model):
     configured: bool
 
 
+class SecretStoreProblem(Model):
+    code: str
+    message: str
+    recoverable: bool = True
+
+
+class SecretStoreStatus(Model):
+    healthy: bool
+    problem: SecretStoreProblem | None = None
+    canReset: bool = False
+
+
+class SecretStoreRecoverInput(Model):
+    action: Literal["retry", "reset"]
+
+
+class SecretStoreRecoverResult(Model):
+    healthy: bool
+    problem: SecretStoreProblem | None = None
+    reloadedModules: list[str] = Field(default_factory=list)
+
+
 @module.action("storage.directories", effects=["read"], callers=["module"])
 async def storage_directories(input: Empty, call) -> Directories:
     """The calling module's data directory and user folder."""
@@ -215,6 +237,29 @@ async def secrets_set(input: SecretWrite, call) -> Empty:
 async def secrets_configured(input: SecretKey, call) -> Configured:
     """Whether one of the calling module's secrets is set."""
     return {"configured": await s.HOST.secret_configured(call.caller, input.key)}
+
+
+@module.action("secrets.status", effects=["read"], examples=[{}])
+async def secrets_status(input: Empty, call) -> SecretStoreStatus:
+    """Whether the system credential store is currently readable, and any recovery problem."""
+    return await s.HOST.secrets_status()
+
+
+@module.action(
+    "secrets.recover",
+    effects={
+        "path": "action",
+        "branches": {
+            "retry": {"effects": ["read"]},
+            "reset": {"effects": ["delete"]},
+        },
+    },
+    callers=["user"],
+    examples=[{"action": "retry"}, {"action": "reset"}],
+)
+async def secrets_recover(input: SecretStoreRecoverInput, call) -> SecretStoreRecoverResult:
+    """Retry unlocking the system credential store or reset an unreadable local secret vault, then reload affected modules."""
+    return await s.HOST.recover_secrets(input.action)
 
 
 @module.action("network.pac_problem", effects=["read"], examples=[{}])

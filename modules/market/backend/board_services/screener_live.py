@@ -147,20 +147,22 @@ class ScreenerLiveService:
         if pool_name == "margin":
             if not b.market.screener._margin_snapshots or force:
                 await b.refresh_cn_margin_if_stale(wait=True, force=force, timeout=10.0)
-            if not b._cn_all_snapshot:
+            if not b._cn_all_snapshot and not b._cn_all_sample_snapshot:
                 await b.refresh_cn_all_if_stale(wait=True, timeout=8.0)
-            return list(b._cn_all_snapshot or b._cn_csi300_snapshot), "CN", ["cn_margin", "cn_all"]
+            return list(b._cn_all_snapshot or b._cn_all_sample_snapshot or b._cn_csi300_snapshot), "CN", ["cn_margin", "cn_all"]
         if mkt in ("CN", "A-SHARES"):
+            has_cn_rows = bool(b._cn_all_snapshot or b._cn_all_sample_snapshot)
             await asyncio.gather(
-                b.refresh_cn_all_if_stale(wait=(not b._cn_all_snapshot or force), force=force, timeout=10.0),
+                b.refresh_cn_all_if_stale(wait=(not has_cn_rows or force), force=force, timeout=10.0),
                 b.refresh_cn_pools_if_stale(wait=False, force=force),
                 b.refresh_cn_margin_if_stale(wait=False, force=force),
                 return_exceptions=True,
             )
-            return list(b._cn_all_snapshot or b._cn_csi300_snapshot), "CN", ["cn_all", "cn_csi300"]
+            return list(b._cn_all_snapshot or b._cn_all_sample_snapshot or b._cn_csi300_snapshot), "CN", ["cn_all", "cn_csi300"]
         if mkt == "HK":
-            await b.refresh_hk_snapshot_if_stale(wait=(not b._hk_snapshot["rows"] or force), force=force, timeout=10.0)
-            return list(b._hk_snapshot.get("rows") or []), "HK", ["hk_snapshot"]
+            has_hk_rows = bool(b._hk_all_snapshot.get("rows") or b._hk_snapshot.get("rows"))
+            await b.refresh_hk_snapshot_if_stale(wait=(not has_hk_rows or force), force=force, timeout=10.0)
+            return list(b._hk_all_snapshot.get("rows") or b._hk_snapshot.get("rows") or []), "HK", ["hk_snapshot"]
         if mkt == "TW":
             # Screener always uses coherent full-market snapshot (live_full or eod_full/eod_partial), NEVER core-120 subset.
             await b.refresh_tw_screener_snapshot_if_stale(

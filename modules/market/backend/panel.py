@@ -7,12 +7,16 @@ Every ``async def _*`` method on ``Panel`` corresponds 1:1 with ``modules/market
 from __future__ import annotations
 
 import asyncio
+import logging
 import shutil
 import threading
 from typing import Any
 
+from talyx_sdk import ContractError
 from talyx_sdk import i18n as sdk_i18n
 from talyx_sdk.i18n import t
+
+logger = logging.getLogger(__name__)
 
 from . import library
 from .common import MarketError
@@ -120,29 +124,68 @@ class Panel:
         admin, out = self.market.admin, []
         for source_id in sorted(self.market.registry.entries):
             entry = self.market.registry.entry(source_id)
-            details = admin.details(source_id, include_status_detail=False)
-            raw_plan = details["coverage"].get("plan")
-            plan_text = t(raw_plan) if isinstance(raw_plan, str) and raw_plan else raw_plan
-            first_kind = (entry.descriptor.get("kinds") or ["liquidations"])[0]
-            source_note = entry.source.note(source_id, first_kind)
-            row = {
-                **admin.row(source_id),
-                "credentials": entry.descriptor["credentials"],
-                "localGateway": bool(entry.descriptor.get("localGateway")),
-                "usageBilled": self.market.registry.is_usage_billed(entry),
-                "held": counts.get(source_id, 0),
-                "plan": plan_text,
-                "note": source_note,
-                "coverage": _dedup_display_coverage(details["coverage"]["rows"]),
-                "settings": details["settings"],
-                "network": None if entry.descriptor.get("localGateway") else self.market.source_network_view(source_id),
-                "lastTest": details["lastTest"],
-            }
-            detail_key = getattr(entry.source, "status_detail_key", None)
-            if detail_key:
-                detail = await in_worker(entry.source.status_detail, source_id)
-                if detail is not None:
-                    row[detail_key] = detail
+            try:
+                details = admin.details(source_id, include_status_detail=False)
+                raw_plan = details["coverage"].get("plan")
+                plan_text = t(raw_plan) if isinstance(raw_plan, str) and raw_plan else raw_plan
+                first_kind = (entry.descriptor.get("kinds") or ["liquidations"])[0]
+                source_note = entry.source.note(source_id, first_kind)
+                row = {
+                    **admin.row(source_id),
+                    "credentials": entry.descriptor["credentials"],
+                    "localGateway": bool(entry.descriptor.get("localGateway")),
+                    "usageBilled": self.market.registry.is_usage_billed(entry),
+                    "held": counts.get(source_id, 0),
+                    "plan": plan_text,
+                    "note": source_note,
+                    "coverage": _dedup_display_coverage(details["coverage"]["rows"]),
+                    "settings": details["settings"],
+                    "network": None if entry.descriptor.get("localGateway") else self.market.source_network_view(source_id),
+                    "lastTest": details["lastTest"],
+                }
+                detail_key = getattr(entry.source, "status_detail_key", None)
+                if detail_key:
+                    try:
+                        detail = await in_worker(entry.source.status_detail, source_id)
+                        if detail is not None:
+                            row[detail_key] = detail
+                    except (MarketError, ContractError, OSError, RuntimeError, TimeoutError, ValueError) as exc:
+                        logger.warning("Failed to inspect status detail for source %s: %s", source_id, exc)
+                        if row.get("problem") is None:
+                            row["problem"] = MarketError(
+                                "source_unavailable",
+                                t("Could not inspect {source} status: {err}", source=entry.descriptor.get("name") or source_id, err=str(exc)),
+                                source_id=source_id,
+                            ).problem()
+            except (MarketError, ContractError, OSError, RuntimeError, TimeoutError, ValueError) as exc:
+                logger.warning("Failed to build panel source row for %s: %s", source_id, exc)
+                row = {
+                    "source": self.market.source_ref(source_id),
+                    "state": "failing",
+                    "problem": MarketError(
+                        "source_unavailable",
+                        t("Could not load {source}: {err}", source=entry.descriptor.get("name") or source_id, err=str(exc)),
+                        source_id=source_id,
+                    ).problem(),
+                    "keyConfigured": None,
+                    "paid": bool(entry.descriptor.get("paid")),
+                    "enabled": self.market.registry.enabled(source_id),
+                    "role": self.market.registry.role(source_id),
+                    "defaultRole": self.market.registry.default_role(entry),
+                    "usageBilled": self.market.registry.is_usage_billed(entry),
+                    "hasCompetingOverlap": False,
+                    "category": admin.source_category(source_id),
+                    "openTarget": f"source:{source_id}",
+                    "credentials": entry.descriptor.get("credentials", "none"),
+                    "localGateway": bool(entry.descriptor.get("localGateway")),
+                    "held": counts.get(source_id, 0),
+                    "plan": None,
+                    "note": None,
+                    "coverage": [],
+                    "settings": {"schema": entry.descriptor.get("settings") or [], "values": {}, "configuredSecrets": []},
+                    "network": None,
+                    "lastTest": admin.last_tests.get(source_id),
+                }
             out.append(row)
 
         def _sort_key(item: dict) -> tuple[int, int, str]:
@@ -309,11 +352,28 @@ class Panel:
 
     async def _disk(self, value: dict, ctx) -> dict:
         folder = await self.market.folder(value.get("folder"), ctx) if value.get("folder") else self.market.root
-        target = folder
-        while not target.exists() and target.parent != target:
-            target = target.parent
-        usage = await in_worker(shutil.disk_usage, target)
-        return {"drive": target.anchor or str(target), "free": usage.free, "folder": str(folder)}
+
+        def _measure() -> tuple[str, int]:
+            target = folder
+            while target.parent != target:
+                try:
+                    if target.exists():
+                        break
+                except PermissionError as exc:
+                    raise MarketError("permission_denied", t("Permission denied accessing {path}", path=target)) from exc
+                except OSError as exc:
+                    raise MarketError("invalid_input", t("Cannot access {path}: {err}", path=target, err=exc.strerror or str(exc))) from exc
+                target = target.parent
+            try:
+                usage = shutil.disk_usage(target)
+            except PermissionError as exc:
+                raise MarketError("permission_denied", t("Permission denied reading disk space for {path}", path=target)) from exc
+            except OSError as exc:
+                raise MarketError("invalid_input", t("Cannot read disk space for {path}: {err}", path=target, err=exc.strerror or str(exc))) from exc
+            return target.anchor or str(target), usage.free
+
+        drive, free = await in_worker(_measure)
+        return {"drive": drive, "free": free, "folder": str(folder)}
 
     async def _folder(self, value: dict, ctx) -> dict:
         return {"folder": str(await self.market.folder(value.get("folder"), ctx))}

@@ -1,7 +1,7 @@
 import { intlLocale } from "@talyx/sdk";
 import { t } from "../i18n";
-import { useEffect, useState, type ReactNode } from "react";
-import { TxAlert, TxButton, TxIcon, TxIconButton, TxInput, TxKeyNumbers, TxTag, TxTextarea } from "@talyx/sdk";
+import { useEffect, useLayoutEffect, useRef, useState, type ReactNode } from "react";
+import { TxAlert, TxButton, TxIcon, TxIconButton, TxInput, TxKeyNumbers, TxTag, TxTextarea, isImeComposing } from "@talyx/sdk";
 import { Markdown } from "../cards/markdown";
 import { WakeIcon, wakeText } from "../bot/wake";
 import { changeKindLabel } from "./live";
@@ -10,7 +10,10 @@ import type { Change, Item, ObjectRef, Step, StepIcon, SubAgent, TodoItem } from
 /** A step's icon says what kind of thing it did, never which module it touched. */
 const STEP_ICONS: Record<StepIcon, Parameters<typeof TxIcon>[0]["name"]> = { read: "file-search", change: "edit", delete: "trash", run: "terminal", send: "send" };
 
-/* One chat's stream, in the chat panel: your messages on the right,
+/** Number of latest steps shown inline while a long turn is running; earlier steps collapse behind a toggle. */
+const LIVE_STEPS = 3;
+
+/* One chat's stream, copied from the Codex app: your messages on the right,
    the answer as plain text with copy and fork under it, the work as quiet
    lines (what it says between steps as text) folded to "Worked for …" with a rule under it, cards
    for what you act on (the question to allow, the plan, a result, the
@@ -29,7 +32,7 @@ export interface ItemActions {
   /** Plan mode's question: carry the plan out, or not. */
   plan?(id: string, accepted: boolean, reason?: string): void;
   retry?(id: string): void;
-  /** Rewind: the message being edited in place, and how to start, send (text) or cancel (null) the edit. */
+  /** Rewind, after Claude Code: the message being edited in place, and how to start, send (text) or cancel (null) the edit. */
   editing?: string | null;
   editFrom?(id: string): void;
   resend?(id: string, text: string | null): void;
@@ -51,7 +54,7 @@ export function duration(seconds: number): string {
 export type Owner = "chat" | "bot";
 
 export function Items({ items, actions, owner = "chat" }: { items: Item[]; actions: ItemActions; owner?: Owner }) {
-  const lastAnswer = [...items].reverse().find(item => item.kind === "answer")?.id;
+  const lastAnswer = [...items].reverse().find(item => item.kind === "answer" && !item.streaming)?.id;
   return <>{items.map(item =>
     <div key={item.id} className="chat-item" data-kind={item.kind} data-last={item.id === lastAnswer || undefined}>{render(item, actions, owner)}</div>)}</>;
 }
@@ -101,7 +104,7 @@ function render(item: Item, actions: ItemActions, owner: Owner): ReactNode {
       </div>
       <div className="chat-card-body"><TxKeyNumbers items={item.numbers} columns={item.numbers.length} /></div>
     </div>;
-    case "answer": return <div className="chat-answer-block">
+    case "answer": return <div className="chat-answer-block" data-streaming={item.streaming || undefined}>
       <div className="chat-answer">
         <Markdown text={item.text} renderers={{
           reference: (id, key) => item.refs[id] ? <AnswerReference key={key} reference={item.refs[id]} open={actions.open} /> : null,
@@ -109,10 +112,10 @@ function render(item: Item, actions: ItemActions, owner: Owner): ReactNode {
         }} />
         {!!item.sources?.length && <ol className="chat-sources">{item.sources.map(source => <li key={source.n}><a className="chat-link" href={source.url} target="_blank" rel="noreferrer">{source.title}</a> <span className="chat-meta">{[source.site,source.published].filter(Boolean).join(" · ")}</span></li>)}</ol>}
       </div>
-      <div className="chat-actions">
+      {!item.streaming && <div className="chat-actions">
         <TxIconButton size="sm" icon="copy" label={t("Copy")} onClick={() => actions.copy(item.text)} />
         <TxIconButton size="sm" icon="fork" label={t("Fork from here")} onClick={() => actions.fork(item.id)} />
-      </div>
+      </div>}
     </div>;
     case "changes": return <Changes id={item.id} changes={item.changes} undone={item.undone} actions={actions} />;
     case "memory": return <div className="chat-line" data-undone={item.undone || undefined}>
@@ -150,7 +153,7 @@ function render(item: Item, actions: ItemActions, owner: Owner): ReactNode {
   }
 }
 
-/** The turn's to-do list in the stream: one line with the count that opens to the list in place
+/** The turn's to-do list in the stream, like Codex's: one line with the count that opens to the list in place
     (open while one is under way). */
 function Todo({ items }: { items: TodoItem[] }) {
   const [open, setOpen] = useState(items.some(entry => entry.state === "active"));
@@ -164,12 +167,13 @@ function Todo({ items }: { items: TodoItem[] }) {
   </div>;
 }
 
-/** A sent message back in an edit box in its place, with its original text, with Cancel and Send. */
+/** A sent message back in an edit box in its place, like Codex's and ChatGPT's, with Cancel and Send. */
 function EditBox({ text, onDone }: { text: string; onDone(text: string | null): void }) {
   const [value, setValue] = useState(text);
   return <div className="chat-edit">
     <TxTextarea className="chat-edit-input" rows={3} autoFocus value={value} onChange={event => setValue(event.target.value)}
       onKeyDown={event => {
+        if (isImeComposing(event)) return;
         if (event.key === "Escape") { event.stopPropagation(); onDone(null); }
         if (event.key === "Enter" && !event.shiftKey && value.trim()) { event.preventDefault(); onDone(value.trim()); }
       }} />
@@ -186,7 +190,7 @@ function Instead({ onNo }: { onNo(reason: string): void }) {
   return <div className="chat-ask-other">
     <TxIcon name="edit" />
     <TxInput className="chat-ask-input" value={instead} onChange={event => setInstead(event.target.value)} placeholder={t("No, and tell it what to do differently")}
-      onKeyDown={event => { if (event.key === "Enter" && instead.trim()) onNo(instead.trim()); }} />
+      onKeyDown={event => { if (!isImeComposing(event) && event.key === "Enter" && instead.trim()) onNo(instead.trim()); }} />
   </div>;
 }
 
@@ -196,7 +200,7 @@ export function askOptions(canAlwaysAllow: boolean, owner: Owner): { key: "allow
     { key: "deny", label: t("No") }];
 }
 
-/** the chat panel's question card: numbered answers (Yes, Yes and don't ask again, No), a line to say what to do instead, × to dismiss. Number keys pick (ChatPanel). */
+/** Codex's question card: numbered answers (Yes, Yes and don't ask again, No), a line to say what to do instead, × to dismiss. Number keys pick (ChatPanel). */
 function Ask({ item, actions, owner }: { item: Extract<Item, { kind: "approval" }>; actions: ItemActions; owner: Owner }) {
   const options = askOptions(item.canAlwaysAllow, owner);
   return <div className="chat-card chat-ask">
@@ -213,7 +217,7 @@ function Ask({ item, actions, owner }: { item: Extract<Item, { kind: "approval" 
   </div>;
 }
 
-/** the chat panel's "Implement this plan?" card under the plan. */
+/** Codex's "Implement this plan?" card under the plan. */
 function PlanAsk({ id, actions }: { id: string; actions: ItemActions }) {
   return <div className="chat-card chat-ask">
     <div className="chat-ask-head"><span className="chat-card-title">{t("Implement this plan?")}</span><span className="chat-spacer" />
@@ -226,7 +230,7 @@ function PlanAsk({ id, actions }: { id: string; actions: ItemActions }) {
   </div>;
 }
 
-/** the chat panel's "Edited N files" card: the turn's changes with their size, undo and review; the first few rows, then "Show N more". */
+/** Codex's "Edited N files" card: the turn's changes with their size, undo and review; the first few rows, then "Show N more". */
 function Changes({ id, changes, undone, actions }: { id: string; changes: Change[]; undone: boolean; actions: ItemActions }) {
   const [all, setAll] = useState(false);
   const shown = all ? changes : changes.slice(0, 3);
@@ -250,38 +254,125 @@ export function ChangeRow({ change, actions }: { change: Change; actions: ItemAc
   </a>;
 }
 
-/** While it runs, a turn's work shows only its latest steps (more are a click away). */
-const LIVE_STEPS = 3;
+const mdRenderers = {
+  reference: (_: string, key: string) => <span key={key} />,
+  link: (label: string, url: string, key: string) => <a key={key} className="chat-link" href={url} target="_blank" rel="noreferrer">{label}</a>,
+};
 
-/** The turn's work under one line that stays in place: "Working" with the time while it runs, over its latest steps;
-    once done, "Worked for …" (no chevron) with a rule under it, the steps folded. */
+function thinkingDoneLabel(seconds?: number): string {
+  return seconds !== undefined && seconds >= 1
+    ? t("Thought for {duration}", { duration: duration(seconds) })
+    : t("Thought");
+}
+
+/** Auto-sticking compact live reasoning preview shown while thinking streams. */
+function ThinkingPreview({ text }: { text: string }) {
+  const box = useRef<HTMLDivElement>(null);
+  const pinned = useRef(true);
+  useLayoutEffect(() => {
+    if (pinned.current && box.current) box.current.scrollTop = box.current.scrollHeight;
+  }, [text]);
+  return <div ref={box} className="chat-thinking-preview chat-answer"
+    onScroll={event => {
+      const el = event.currentTarget;
+      pinned.current = el.scrollHeight - el.scrollTop - el.clientHeight <= 24;
+    }}>
+    <Markdown text={text} renderers={mdRenderers} />
+  </div>;
+}
+
+/** One thinking step inside a work segment: live shimmer + compact preview while running, quiet toggle + Markdown prose once done. */
+function ThinkingStep({ step }: { step: Step }) {
+  const isRunning = step.state === "running";
+  const [manualOpen, setManualOpen] = useState<boolean | null>(null);
+  const expanded = manualOpen ?? isRunning;
+  const elapsed = useElapsed(step.seconds ?? 0, isRunning);
+  const text = step.detail ?? step.label;
+  return <div className="chat-thinking" data-state={step.state}>
+    <TxButton variant="quiet" size="sm" className="chat-thinking-toggle" aria-expanded={expanded}
+      onClick={() => setManualOpen(!expanded)}>
+      {isRunning
+        ? <><span className="chat-shimmer">{t("Thinking…")}</span>{elapsed > 0 && <span className="chat-meta">{duration(elapsed)}</span>}</>
+        : <span className="chat-worked-label">{thinkingDoneLabel(step.seconds)}</span>}
+      <TxIcon name={expanded ? "chevron-down" : "chevron"} className="chat-thinking-chevron" />
+    </TxButton>
+    {expanded && (isRunning
+      ? <ThinkingPreview text={text} />
+      : <div className="chat-thinking-body chat-answer"><Markdown text={text} renderers={mdRenderers} /></div>)}
+  </div>;
+}
+
+/** One work segment in the timeline: open chronologically while active (collapsing earlier steps past LIVE_STEPS),
+    folded quietly once done unless the user toggled it manually. A single thinking step stays in a stable single-level
+    disclosure without jumping into a nested Working wrapper when reasoning finishes before the next token or tool call. */
 function Work({ seconds, running, interrupted, steps }: { seconds: number; running: boolean; interrupted?: boolean; steps: Step[] }) {
-  const [open, setOpen] = useState(false);
-  const elapsed = useElapsed(seconds, running);
+  const [singleOpen, setSingleOpen] = useState<boolean | null>(null);
+  const [workOpen, setWorkOpen] = useState<boolean | null>(null);
+  const [showAll, setShowAll] = useState(false);
+  const expanded = workOpen ?? running;
+  const thinkingOnly = steps.length > 0 && steps.every(step => step.kind === "thinking");
+  const thinkingActive = thinkingOnly && steps.some(step => step.state === "running");
+  const thinkingSeconds = thinkingOnly
+    ? steps.reduce((sum, step) => sum + (step.seconds ?? 0), 0)
+    : seconds;
+  const displaySeconds = thinkingOnly && steps.every(step => step.seconds !== undefined) ? thinkingSeconds : seconds;
+  const singleThinking = thinkingOnly && steps.length === 1;
+  const tickLive = running && (!singleThinking || thinkingActive);
+  const elapsed = useElapsed(displaySeconds, tickLive);
   const failed = steps.filter(step => step.state === "failed").length;
-  const earlier = running && !open ? Math.max(0, steps.length - LIVE_STEPS) : 0;
+
+  if (singleThinking) {
+    const only = steps[0];
+    const isThinking = running && only.state === "running";
+    const singleExpanded = singleOpen ?? isThinking;
+    const text = only.detail ?? only.label;
+    return <div className="chat-worked" data-interrupted={interrupted || undefined}>
+      <TxButton variant="quiet" size="sm" className="chat-worked-toggle" aria-expanded={singleExpanded}
+        onClick={() => setSingleOpen(!singleExpanded)}>
+        {isThinking
+          ? <><span className="chat-shimmer">{t("Thinking…")}</span>{elapsed > 0 && <span className="chat-meta">{duration(elapsed)}</span>}</>
+          : <span className="chat-worked-label">{interrupted
+              ? t("Stopped by you after {duration}", { duration: duration(displaySeconds) })
+              : thinkingDoneLabel(only.seconds)}</span>}
+        <TxIcon name={singleExpanded ? "chevron-down" : "chevron"} className="chat-thinking-chevron" />
+      </TxButton>
+      {singleExpanded && (isThinking
+        ? <ThinkingPreview text={text} />
+        : <div className="chat-thinking-body chat-answer"><Markdown text={text} renderers={mdRenderers} /></div>)}
+    </div>;
+  }
+
+  const earlier = running && !showAll ? Math.max(0, steps.length - LIVE_STEPS) : 0;
+
   return <div className="chat-worked" data-interrupted={interrupted || undefined}>
-    <TxButton variant="quiet" size="sm" className="chat-worked-toggle" aria-expanded={open} onClick={() => setOpen(!open)}>
+    <TxButton variant="quiet" size="sm" className="chat-worked-toggle" aria-expanded={expanded}
+      onClick={() => setWorkOpen(!expanded)}>
       {running
-        ? <><span className="chat-shimmer">{t("Working")}</span><span className="chat-meta">{duration(elapsed)}</span></>
-        : <span className="chat-worked-label">{interrupted ? t("Stopped by you after {duration}", { duration: duration(seconds) }) : t("Worked for {duration}", { duration: duration(seconds) })}</span>}
+        ? <><span className="chat-shimmer">{thinkingActive ? t("Thinking…") : t("Working")}</span><span className="chat-meta">{duration(elapsed)}</span></>
+        : <span className="chat-worked-label">{interrupted
+            ? t("Stopped by you after {duration}", { duration: duration(displaySeconds) })
+            : thinkingOnly ? thinkingDoneLabel(displaySeconds) : t("Worked for {duration}", { duration: duration(displaySeconds) })}</span>}
       {failed > 0 && <span className="chat-failed-count"> · {failed} {t("failed")}</span>}
     </TxButton>
-    {(running || open) && <div className="chat-work">
-      {earlier > 0 && <span className="chat-work-earlier">{earlier === 1 ? t("1 earlier step") : t("{count} earlier steps", { count: earlier })}</span>}
-      <Steps steps={earlier ? steps.slice(-LIVE_STEPS) : steps} />
+    {expanded && <div className="chat-work">
+      {earlier > 0 && <TxButton variant="quiet" size="sm" className="chat-work-earlier" onClick={() => setShowAll(true)}>
+        {earlier === 1 ? t("1 earlier step") : t("{count} earlier steps", { count: earlier })}
+      </TxButton>}
+      <Steps steps={earlier > 0 ? steps.slice(-LIVE_STEPS) : steps} />
     </div>}
   </div>;
 }
 
-/** Steps as shown in the chat: what it says between steps as text, each step as a line that opens to its detail. */
+/** Steps in chronological order: thinking disclosures, intermediate prose notes, and expandable tool calls. */
 export function Steps({ steps }: { steps: Step[] }) {
-  return <div className="chat-steps">{steps.map(part => part.note ? <div key={part.id} className="chat-note chat-answer"><Markdown text={part.label} renderers={{
-        reference: (_, key) => <span key={key} />, link: (label, url, key) => <a key={key} className="chat-link" href={url} target="_blank" rel="noreferrer">{label}</a> }} /></div>
+  return <div className="chat-steps">{steps.map(part => part.kind === "thinking"
+    ? <ThinkingStep key={part.id} step={part} />
+    : part.note
+    ? <div key={part.id} className="chat-note chat-answer"><Markdown text={part.label} renderers={mdRenderers} /></div>
     : <StepRow key={part.id} step={part} />)}</div>;
 }
 
-/** The last line while the turn runs "Working": how long it has been at it. */
+/** The last line while the turn runs, like Codex's "Working": how long it has been at it. */
 export function Working({ since }: { since: number }) {
   const elapsed = useElapsed(since);
   return <div className="chat-working"><span className="chat-shimmer">{t("Working")}</span><span className="chat-meta">{duration(elapsed)}</span></div>;
@@ -289,7 +380,10 @@ export function Working({ since }: { since: number }) {
 
 function StepRow({ step }: { step: Step }) {
   const [open, setOpen] = useState(false);
-  const body = <>{step.icon && <TxIcon name={STEP_ICONS[step.icon]} className="chat-step-icon" />}<span className="chat-step-label">{step.label}</span></>;
+  const icon = step.state === "running"
+    ? <TxIcon name="loader" className="chat-step-icon chat-spin" />
+    : step.icon && <TxIcon name={STEP_ICONS[step.icon]} className="chat-step-icon" />;
+  const body = <>{icon}<span className="chat-step-label">{step.label}</span></>;
   return <div className="chat-step" data-state={step.state}>
     {step.detail
       ? <TxButton variant="row" size="sm" className="chat-step-row" aria-expanded={open} onClick={() => setOpen(!open)}>{body}</TxButton>
@@ -300,6 +394,9 @@ function StepRow({ step }: { step: Step }) {
 
 function useElapsed(start: number, live = true): number {
   const [value, setValue] = useState(start);
+  useEffect(() => {
+    setValue(current => (live ? Math.max(current, start) : start));
+  }, [start, live]);
   useEffect(() => {
     if (!live) return;
     const timer = setInterval(() => setValue(current => current + 1), 1000);

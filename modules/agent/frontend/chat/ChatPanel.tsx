@@ -1,7 +1,7 @@
 import { t } from "../i18n";
 import { Fragment, useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import {
-  TxButton, TxContextMenu, TxDialog, TxIcon, TxIconButton, TxInput, TxMenu, TxSearch, useTxToast, type ModuleContext, type TxMenuItem,
+  TxButton, TxContextMenu, TxDialog, TxIcon, TxIconButton, TxInput, TxMenu, TxSearch, isImeComposing, useTxToast, type ModuleContext, type TxMenuItem,
 } from "@talyx/sdk";
 import { Composer } from "./Composer";
 import { Items, Steps, Working, askOptions, type ItemActions, type PaneSection } from "./Items";
@@ -54,7 +54,7 @@ function RenameInput({ value, className, onDone }: { value: string; className: s
   useEffect(() => { const timer = setTimeout(() => { input.current?.focus(); input.current?.select(); ready.current = true; }, 60); return () => clearTimeout(timer); }, []);
   return <TxInput ref={input} className={className} defaultValue={value} aria-label={t("Name")}
     onBlur={event => { if (ready.current) onDone(event.target.value); }}
-    onKeyDown={event => { if (event.key === "Enter") onDone(event.currentTarget.value); if (event.key === "Escape") { event.stopPropagation(); onDone(null); } }} />;
+    onKeyDown={event => { if (isImeComposing(event)) return; if (event.key === "Enter") onDone(event.currentTarget.value); if (event.key === "Escape") { event.stopPropagation(); onDone(null); } }} />;
 }
 
 export function ChatPanel({ ctx, mode, initial, onSelect }: { ctx: ModuleContext; mode?: ReactNode; initial?: string; onSelect?(id: string | null): void }) {
@@ -228,6 +228,7 @@ export function ChatPanel({ ctx, mode, initial, onSelect }: { ctx: ModuleContext
   // Keys, after Claude Code's: Esc stops, the number keys answer the question card, Ctrl+N starts a chat.
   useEffect(() => {
     const keys = (event: KeyboardEvent) => {
+      if (isImeComposing(event)) return;
       const typing = event.target instanceof HTMLElement && /^(INPUT|TEXTAREA|SELECT)$/.test(event.target.tagName);
       if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === "n") { event.preventDefault(); choose(null); return; }
       if (event.key === "Escape" && pane.open && !editing) { showPane(false); return; }
@@ -243,12 +244,14 @@ export function ChatPanel({ ctx, mode, initial, onSelect }: { ctx: ModuleContext
   const visible = useMemo(() => list.filter(item => (listView === "archived") === Boolean(item.archived)
     && (!search || item.title.toLowerCase().includes(search.toLowerCase()) || matches.includes(item.id))), [list, search, listView,matches]);
   const archivedCount = list.filter(item => item.archived).length;
-  const running = current !== null && (current.activity === "running" || (current.activity === "approval" && current.items.some(item => item.kind === "work" && item.running)));
+  const running = current !== null && (current.activity === "running" || (current.activity === "approval" && current.items.some(item => (item.kind === "work" && item.running) || (item.kind === "answer" && item.streaming))));
   const title = current ? current.title : scheduledOpen ? t("Scheduled") : t("New chat");
   const agent = agentView && current ? current.items.flatMap(item => item.kind === "agents" ? item.agents : []).find(item => item.id === agentView) ?? null : null;
 
   const send = (text:string, includeView=true, paths:string[]=[], uploads:File[]=[]) => { const work = (async()=>{
     if(text === "/new"){choose(null);return;}
+    setAway(false);
+    requestAnimationFrame(() => stream.current?.scrollTo({ top: stream.current.scrollHeight }));
     const id=selected ?? (await client.create(draft.model)).id;
     if(!selected) {await client.update(id,chatChoicesUpdate(draft));choose(id);}
     if(text==="/plan"){await client.update(id,{planMode:true});return;}
@@ -351,7 +354,7 @@ export function ChatPanel({ ctx, mode, initial, onSelect }: { ctx: ModuleContext
                 </div>
                 <div className="chat-agent-heading"><span className="chat-card-title">{agent.title}</span><span className="chat-meta">{t("Subagent ·")} {agent.model} · {agent.thinking} · {agent.cost}</span></div>
                 <div className="chat-user"><div className="chat-bubble">{agent.title}</div></div>
-                {childCards.length ? <div className="chat-work"><Steps steps={childSteps(childCards)} /></div> : agent.state==="queued" && <div className="chat-line">{t("Waiting to start")}</div>}
+                {childCards.length ? <div className="chat-work"><Steps steps={childSteps(childCards, agent.state === "running")} /></div> : agent.state==="queued" && <div className="chat-line">{t("Waiting to start")}</div>}
                 {agent.state === "running" && child && <Working since={Math.max(0,Math.round(Date.now()/1000-child.createdAt))} />}
                 {agent.state === "done" && <div className="chat-line">{agent.now}</div>}
                 {agent.state === "failed" && <div className="chat-line chat-line-failed">{agent.now}</div>}
@@ -363,8 +366,8 @@ export function ChatPanel({ ctx, mode, initial, onSelect }: { ctx: ModuleContext
               <div className="chat-column" key={current.id}>
                 {snapshot?.nextBefore != null && <TxButton variant="quiet" size="sm" onClick={loadEarlier}>{t("Earlier messages")}</TxButton>}
                 <Items items={current.items} actions={actions} />
-                {/* Until the turn's first step arrives, its work has no line of its own yet */}
-                {current.activity === "running" && !current.items.some(item => item.kind === "work" && item.running) && <Working since={0} />}
+                {/* Until the turn's first step or streaming reply arrives, its work has no line of its own yet */}
+                {current.activity === "running" && !current.items.some(item => (item.kind === "work" && item.running) || (item.kind === "answer" && item.streaming)) && <Working since={0} />}
               </div>
             </div>
             : scheduledOpen

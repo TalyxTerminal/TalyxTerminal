@@ -87,10 +87,15 @@ def test_fresh_install_seeds_default_watchlist_in_market_without_chart(tmp_path)
         market = _StubMarket(data_dir, {"okx:BTC/USDT": btc, btc["instrumentId"]: btc})
         try:
             assert not market.watchlists.migration_pending()
-            await market.watchlists.ensure_seeded("ws1")
+            page = await market.watchlists.read_action({"view": "list"}, "ws1")
+            assert len(page["watchlists"]) == 1
             lists = market.watchlists.all("ws1")
             assert len(lists) == 1
             assert lists[0]["sections"][0]["members"][0]["instrument"]["instrumentId"] == btc["instrumentId"]
+            # Once seeded, deleting every watchlist must NOT resurrect defaults on subsequent reads.
+            market.watchlists.delete(lists[0]["id"])
+            empty_page = await market.watchlists.read_action({"view": "list"}, "ws1")
+            assert empty_page["watchlists"] == []
         finally:
             await market.watchlists.close()
             market.workspace_store.close()
@@ -459,5 +464,51 @@ def test_watchlists_no_chart_db_probe_timeout_and_migrate_done_clears_pending(tm
             assert "ws-queued-only" in seeded_calls
         finally:
             await market.close()
+
+    asyncio.run(scenario())
+
+
+def test_offline_user_create_and_delete_marks_seeded_and_prevents_resurrection(tmp_path: Path):
+    async def scenario():
+        btc = _make_inst("BTC/USDT")
+        # Start offline (no resolvable default symbols)
+        market = _StubMarket(tmp_path / "offline_wl", {})
+        try:
+            await market.watchlists.ensure_seeded("ws1")
+            assert market.watchlists.all() == []
+            assert not market.watchlists.store.is_seeded()
+
+            # User explicitly creates a custom watchlist while offline -> marks seeded
+            created = market.watchlists.create("My Custom", [{"id": "s1", "name": "", "members": []}])
+            assert market.watchlists.store.is_seeded()
+
+            # User deletes that custom watchlist -> stays seeded
+            market.watchlists.delete(created["id"])
+            assert market.watchlists.all() == []
+            assert market.watchlists.store.is_seeded()
+
+            # Back online: defaults become resolvable, but factory re-seeding MUST NOT happen
+            market.public.known["okx:BTC/USDT"] = btc
+            page = await market.watchlists.read_action({"view": "list"}, "ws1")
+            assert page["watchlists"] == []
+            assert market.watchlists.all() == []
+
+            # Deleting a pre-existing watchlist on an unseeded store also marks seeded
+            market2 = _StubMarket(tmp_path / "offline_wl_delete_only", {"okx:BTC/USDT": btc})
+            try:
+                market2.workspace_store.put_watchlist(
+                    {"id": "wl-pre", "name": "Imported", "revision": 1, "sections": []}
+                )
+                assert not market2.workspace_store.is_seeded()
+                market2.watchlists.delete("wl-pre")
+                assert market2.workspace_store.is_seeded()
+                page2 = await market2.watchlists.read_action({"view": "list"}, "ws1")
+                assert page2["watchlists"] == []
+            finally:
+                await market2.watchlists.close()
+                market2.workspace_store.close()
+        finally:
+            await market.watchlists.close()
+            market.workspace_store.close()
 
     asyncio.run(scenario())

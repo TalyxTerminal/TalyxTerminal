@@ -190,9 +190,10 @@ def _load_merged_financials(
     )
     fpath_sql = _sql_quote(str(fin_path))
     with screener._duck_lock:
-        screener._duck.register("_fe_scope", _scope_arrow_table(equity_ids, as_of_by_pos))
+        duck = screener._get_duck()
+        duck.register("_fe_scope", _scope_arrow_table(equity_ids, as_of_by_pos))
         try:
-            src_rows = screener._duck.execute(
+            src_rows = duck.execute(
                 f"""
                 SELECT DISTINCT s.pos, f.sourceId, f.filingDateMode, f.reportingCadence
                 FROM read_parquet({fpath_sql}) f
@@ -203,7 +204,7 @@ def _load_merged_financials(
         except duckdb.Error as exc:
             raise MarketError("source_unavailable", t("Screener financials query failed: {err}", err=str(exc))) from exc
         finally:
-            screener._duck.unregister("_fe_scope")
+            duck.unregister("_fe_scope")
 
     if not src_rows:
         return stored_by_idx, currency_by_idx, winner_source_by_idx, cadence_by_idx, adr_guards
@@ -277,16 +278,17 @@ def _load_merged_financials(
         WHERE rn = 1
     """
     with screener._duck_lock:
+        duck = screener._get_duck()
         met_tbl = pa.table({"metric": pa.array(sorted(needed_stored), type=pa.string())})
-        screener._duck.register("_fe_winners", winner_tbl)
-        screener._duck.register("_fe_metrics", met_tbl)
+        duck.register("_fe_winners", winner_tbl)
+        duck.register("_fe_metrics", met_tbl)
         try:
-            rows = screener._duck.execute(query).fetchall()
+            rows = duck.execute(query).fetchall()
         except duckdb.Error as exc:
             raise MarketError("source_unavailable", t("Screener financials query failed: {err}", err=str(exc))) from exc
         finally:
-            screener._duck.unregister("_fe_winners")
-            screener._duck.unregister("_fe_metrics")
+            duck.unregister("_fe_winners")
+            duck.unregister("_fe_metrics")
 
     for pos, cadence, metric, period_end, val, ccy, known_at in rows:
         if val is None:
@@ -330,13 +332,14 @@ def _load_merged_shares(
         WHERE sh.knownAt <= s.asOfNs
     """
     with screener._duck_lock:
-        screener._duck.register("_fe_sh_scope", _scope_arrow_table(equity_ids, as_of_by_pos))
+        duck = screener._get_duck()
+        duck.register("_fe_sh_scope", _scope_arrow_table(equity_ids, as_of_by_pos))
         try:
-            rows = screener._duck.execute(query).fetchall()
+            rows = duck.execute(query).fetchall()
         except duckdb.Error as exc:
             raise MarketError("source_unavailable", t("Screener shares query failed: {err}", err=str(exc))) from exc
         finally:
-            screener._duck.unregister("_fe_sh_scope")
+            duck.unregister("_fe_sh_scope")
 
     if not rows:
         return out, mode_by_idx
@@ -425,13 +428,14 @@ def _load_merged_splits_and_dividends(
             WHERE f.exDate <= s.asOfNs
         """
     with screener._duck_lock:
-        screener._duck.register("_fe_act_scope", _scope_arrow_table(equity_ids, as_of_by_pos))
+        duck = screener._get_duck()
+        duck.register("_fe_act_scope", _scope_arrow_table(equity_ids, as_of_by_pos))
         try:
-            rows = screener._duck.execute(query).fetchall()
+            rows = duck.execute(query).fetchall()
         except duckdb.Error as exc:
             raise MarketError("source_unavailable", t("Screener corporate actions query failed: {err}", err=str(exc))) from exc
         finally:
-            screener._duck.unregister("_fe_act_scope")
+            duck.unregister("_fe_act_scope")
 
     for pos, kind, ex_ns, ratio, amount, currency, known_ns in rows:
         idx = equity_idx_map[int(pos)]

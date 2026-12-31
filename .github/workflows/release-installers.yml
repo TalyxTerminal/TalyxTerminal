@@ -152,7 +152,7 @@ jobs:
           npm run build
           npm test
 
-      - name: Run non-Windows backend test suite
+      - name: Sync Python environment and build Quant Rust engine
         run: |
           mkdir -p output/tmp output/uv-cache
           export TEMP="$PWD/output/tmp"
@@ -160,6 +160,14 @@ jobs:
           export UV_CACHE_DIR="$PWD/output/uv-cache"
           py="$(uv python find --system --managed-python --no-project 3.13)"
           uv sync --locked --python "$py"
+          .venv/bin/python -B scripts/build_quant_engine.py --build
+
+      - name: Run non-Windows backend test suite
+        run: |
+          mkdir -p output/tmp output/uv-cache
+          export TEMP="$PWD/output/tmp"
+          export TMP="$PWD/output/tmp"
+          export UV_CACHE_DIR="$PWD/output/uv-cache"
           .venv/bin/python -B -m pytest --basetemp=output/pt-macos -m "not timing and not slow" tests/unit tests/governance
           rm -rf output/pt-macos
 
@@ -167,6 +175,25 @@ jobs:
         run: |
           py="$(uv python find --system --managed-python --no-project 3.13)"
           "$py" -B installer/build_macos.py
+
+      - name: Verify macOS arm64 DMG end-to-end
+        run: |
+          mkdir -p output/macos-verify
+          VER="$(.venv/bin/python -c 'import tomllib, pathlib; print(tomllib.loads(pathlib.Path("pyproject.toml").read_text("utf-8"))["project"]["version"])')"
+          .venv/bin/python -B scripts/release/verify_macos_dmg.py \
+            --dmg output/installer/TALYX-macOS-arm64.dmg \
+            --target-repo "$PWD" \
+            --expected-version "$VER" \
+            --artifacts-dir output/macos-verify
+
+      - name: Upload macOS verification artifacts
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: macos-verify-artifacts
+          path: output/macos-verify
+          if-no-files-found: ignore
+          retention-days: 5
 
       - name: Upload macOS installer artifact
         uses: actions/upload-artifact@v4

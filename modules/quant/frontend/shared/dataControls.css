@@ -41,7 +41,7 @@
 .qd-selection { max-height: 96px; overflow-y: auto; }
 .qd-search-host { height: min(385px, 46vh); min-height: 165px; }
 .qd-pool-search { height: min(245px, 32vh); min-height: 150px; }
-.qd-invalid { display: grid; gap: var(--tx-space-half); min-width: 0; }
+.qd-field, .qd-invalid { display: grid; gap: var(--tx-space-half); min-width: 0; }
 .qd-context:empty { display: none; }
 .qd-context {
   padding-inline: var(--tx-space-2);

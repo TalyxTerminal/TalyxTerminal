@@ -19,7 +19,10 @@
 
 .sm-control { display: flex; flex: none; align-items: center; gap: var(--tx-space-2); }
 /* One width for the selects down a column, so their edges line up; long choices may grow it */
-.sm-select { width: auto; min-width: var(--tx-menu-width); max-width: calc(var(--tx-menu-width) + var(--tx-space-8)); }
+.sm-select.tx-select { width: auto; min-width: var(--tx-menu-width); max-width: calc(var(--tx-menu-width) + var(--tx-space-8)); }
+.sm-dialog-body { display: flex; flex-direction: column; gap: var(--tx-space-2); }
+.sm-path-row { display: flex; align-items: center; gap: var(--tx-space-2); min-width: 0; }
+.sm-path-row > .tx-input { flex: 1; min-width: 0; }
 .sm-instructions { width: 100%; box-sizing: border-box; }
 .sm-dialog-text { margin: 0; color: var(--tx-text-2); font-size: var(--tx-size-sm); line-height: var(--tx-leading); }
 .sm-wide { width: calc(var(--tx-row) * 11); }

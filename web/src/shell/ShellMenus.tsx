@@ -1,7 +1,7 @@
 import { intlLocale, translator } from "@talyx/sdk";
 import { t } from "./i18n";
 import { type ReactNode, useEffect, useMemo, useState } from "react";
-import { formatShortcut, TxButton, TxContextMenu, TxDialog, TxField, TxIcon, TxIconButton, TxInput, TxPopover, TxSearch, TxSkeleton, type TxMenuItem } from "@talyx/sdk";
+import { formatShortcut, isImeComposing, TxButton, TxContextMenu, TxDialog, TxField, TxIcon, TxIconButton, TxInput, TxPopover, TxSearch, TxSkeleton, type TxMenuItem } from "@talyx/sdk";
 import { platformRuntime } from "../kernel/runtime";
 import type { ShellModuleChoice } from "./shellChrome";
 import { ModuleIcon } from "./ModuleIcon";
@@ -318,7 +318,7 @@ export function WorkspaceLauncher({ saved, phase, error, onRetry, onNew, onOpen,
     <TxPopover open={open} onOpenChange={setOpen} label={t("Workspaces")} className="talyx-launcher"
       trigger={<button type="button" className="talyx-ws-add" aria-label={t("New or saved workspace")} title={t("New or saved workspace")}><TxIcon name="plus" /></button>}>
       <TxSearch value={query} onValueChange={setQuery} placeholder={t("Search saved workspaces")} aria-label={t("Search saved workspaces")} autoFocus
-        onKeyDown={event => { if (event.key === "Enter" && shown[0]) act(() => onOpen(shown[0])); }} />
+        onKeyDown={event => { if (!isImeComposing(event) && event.key === "Enter" && shown[0]) act(() => onOpen(shown[0])); }} />
       <div className="talyx-launcher-list" role="list" aria-label={t("Saved workspaces")}>
         {!query.trim() && <TxButton variant="row" className="talyx-launcher-new" onClick={() => act(onNew)}>
           <TxIcon name="plus" /><span>{t("New workspace")}</span>
@@ -394,7 +394,7 @@ export function ShellNameDialog({ open, mode, value, busy, error, onValue, onCan
     <TxField label={t("Name")} error={error ?? undefined}>
       <TxInput aria-label={t("Workspace name")} autoFocus autoComplete="off" spellCheck={false} disabled={busy} value={value}
         onChange={event => onValue(event.target.value)} onFocus={event => event.currentTarget.select()}
-        onKeyDown={event => { if (event.key === "Enter" && value.trim()) { event.preventDefault(); onCommit(); } }} />
+        onKeyDown={event => { if (!isImeComposing(event) && event.key === "Enter" && value.trim()) { event.preventDefault(); onCommit(); } }} />
     </TxField>
   </TxDialog>;
 }

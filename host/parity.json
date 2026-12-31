@@ -19,6 +19,7 @@
   "platform.network.proxy_configure": {"userOnly":"Global network proxy configuration may contain proxy authentication passwords, writes to the local credential manager, and changes global outbound routing; only the user may modify it manually."},
   "platform.network.test_proxy": {"userOnly":"Network proxy connectivity tests may send probe requests with temporary proxy addresses and credentials; only the user may trigger them from Settings."},
   "platform.notifications.configure": {"userOnly":"The user supplies and saves credentials for notification delivery."},
+  "platform.secrets.recover": {"userOnly":"When the OS keychain cannot be read or written, only the user may confirm retrying or resetting the local secret store from Settings; AI clients cannot clear credentials."},
   "platform.signals.configure": {"userOnly":"External signal channel configuration generates, rotates, or stores inbound webhook secrets and outbound credentials; only the user may manage channels in Settings."},
   "platform.signals.simulate": {"userOnly":"Sending a simulated external signal writes a real channel record and triggers subscribed charts and active bots; only the user may invoke it from Settings."},
   "platform.workspace.register_shell": {"userOnly":"Registers a workspace window shell's local panel control channel so the platform can forward panel operations to the mounted frontend window."},

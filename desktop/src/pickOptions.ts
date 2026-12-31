@@ -14,6 +14,7 @@ export interface NormalizedPickOptions {
   defaultName?: string;
   defaultExtension?: string;
   initialDir?: string;
+  allowPackages: boolean;
 }
 
 function expandHome(input: string): string {
@@ -105,6 +106,14 @@ export function normalizePickOptions(raw: unknown): NormalizedPickOptions {
     }
   }
 
+  let allowPackages = false;
+  if (obj.allowPackages !== undefined && obj.allowPackages !== null) {
+    if (typeof obj.allowPackages !== "boolean") {
+      throw new Error("allowPackages must be a boolean");
+    }
+    allowPackages = obj.allowPackages;
+  }
+
   return {
     mode: mode as PickMode,
     title,
@@ -112,6 +121,7 @@ export function normalizePickOptions(raw: unknown): NormalizedPickOptions {
     defaultName,
     defaultExtension,
     initialDir,
+    allowPackages,
   };
 }
 
@@ -122,4 +132,43 @@ export function buildDefaultPath(options: NormalizedPickOptions): string | undef
   if (options.defaultName) return options.defaultName;
   if (options.initialDir) return options.initialDir;
   return undefined;
+}
+
+/** Build native SaveDialogOptions with macOS sheet `message` while letting the OS remember the last save folder
+ *  when `initialDir` is omitted (passing only bare `defaultName` if given). */
+export function buildSaveDialogOptions(
+  options: NormalizedPickOptions,
+  platform: NodeJS.Platform = process.platform,
+): Electron.SaveDialogOptions {
+  const defaultPath = buildDefaultPath(options);
+  return {
+    ...(options.title ? { title: options.title } : {}),
+    ...(platform === "darwin" && options.title ? { message: options.title } : {}),
+    ...(defaultPath ? { defaultPath } : {}),
+    ...(options.filters.length > 0 ? { filters: options.filters } : {}),
+  };
+}
+
+/** Build native OpenDialogOptions with macOS `createDirectory`, opt-in `treatPackageAsDirectory`, and sheet `message`. */
+export function buildOpenDialogOptions(
+  options: NormalizedPickOptions,
+  platform: NodeJS.Platform = process.platform,
+): Electron.OpenDialogOptions {
+  const defaultPath = buildDefaultPath(options);
+  const properties: NonNullable<Electron.OpenDialogOptions["properties"]> = [
+    options.mode === "folder" ? "openDirectory" : "openFile",
+  ];
+  if (options.mode === "folder" && platform === "darwin") {
+    properties.push("createDirectory");
+  }
+  if (options.allowPackages && platform === "darwin") {
+    properties.push("treatPackageAsDirectory");
+  }
+  return {
+    properties,
+    ...(options.title ? { title: options.title } : {}),
+    ...(platform === "darwin" && options.title ? { message: options.title } : {}),
+    ...(defaultPath ? { defaultPath } : {}),
+    ...(options.mode === "file" && options.filters.length > 0 ? { filters: options.filters } : {}),
+  };
 }

@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import asyncio
-import ssl
 from contextlib import AsyncExitStack, asynccontextmanager
 from ipaddress import ip_address, ip_network
 from urllib.parse import urlsplit
@@ -22,6 +21,7 @@ from talyx_sdk.i18n import t
 from talyx_sdk.network import (
     NetworkRouteChanged,
     await_network_route,
+    create_system_ssl_context,
     proxy_fingerprint,
     system_route,
     system_route_epoch,
@@ -161,7 +161,9 @@ class ProviderRuntime:
                               context=usage_context,
                               provider_id=connection.providerId if connection.kind == "official" else None)
         common = {"model": resolved["model"], "callbacks": [route, usage], "max_retries": 0, **native}
-        tls = await asyncio.to_thread(ssl.create_default_context) if connection.protocol in {"openai", "anthropic", "google"} else None
+        tls = await asyncio.to_thread(create_system_ssl_context) if (
+            connection.protocol in {"openai", "anthropic", "google"} or connection.baseUrl.startswith("https://")
+        ) else None
         async with AsyncExitStack() as stack:
             stack.callback(usage.abandon)
             if connection.protocol == "openai":
@@ -208,8 +210,11 @@ class ProviderRuntime:
                 stack.callback(client.close)
                 stack.push_async_callback(client.aio.aclose)
             else:
+                ollama_kwargs = {"proxy": transport_proxy, "trust_env": False, "timeout": 60}
+                if tls is not None:
+                    ollama_kwargs["verify"] = tls
                 model = ChatOllama(**common, base_url=connection.baseUrl, num_ctx=resolved["contextWindow"],
-                    num_predict=output_reserve, client_kwargs={"proxy": transport_proxy, "trust_env": False, "timeout": 60})
+                    num_predict=output_reserve, client_kwargs=ollama_kwargs)
                 stack.callback(model._client._client.close)
                 stack.push_async_callback(model._async_client._client.aclose)
             model.profile = {**(model.profile or {}), "max_input_tokens": resolved["contextWindow"],

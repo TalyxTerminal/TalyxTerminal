@@ -158,125 +158,347 @@ function describe(card: AgentCard, retryable = false): Item[] {
   }
 }
 
-type Work = Extract<Item, {kind: "work"}>;
-type TimedStep = { at: number; order: string; step: Step };
+type ClosingCard = Extract<AgentCard, { type: "answer" | "plan" }>;
 
-function workSteps(card: Extract<AgentCard, {type: "thinking" | "process_group"}>, answer?: Extract<AgentCard, {type:"answer"}>): TimedStep[] {
+type TimedStep = {
+  at: number;
+  finishedAt: number | null;
+  updatedAt: number;
+  phase: number;
+  order: string;
+  seq: number;
+  step: Step;
+  rawModel?: {
+    stepId: string;
+    text: string;
+    hasToolCalls: boolean;
+    state: string;
+  };
+};
+
+type TimelineEvent =
+  | ({ kind: "step" } & TimedStep)
+  | { kind: "surface"; at: number; phase: number; order: string; seq: number; items: Item[]; isClosing?: boolean };
+
+function finiteTime(value: unknown, fallback: number): number {
+  return typeof value === "number" && Number.isFinite(value) ? value : fallback;
+}
+
+function workSteps(
+  card: Extract<AgentCard, { type: "thinking" | "process_group" }>,
+  closing?: ClosingCard,
+  turnIsActive = false,
+  baseSeq = 0,
+): TimedStep[] {
   if (card.type === "thinking") {
-    // Thinking folds to one line; a click opens the whole of it.
-    return [{at: card.startedAt, order: card.orderKey, step: {id: card.id, label: card.text, detail: card.text}}];
+    if (!card.text.trim()) return [];
+    const startedAt = finiteTime(card.startedAt, finiteTime(card.createdAt, 0));
+    const finishedAt = typeof card.finishedAt === "number" && Number.isFinite(card.finishedAt) ? card.finishedAt : null;
+    const updatedAt = finiteTime(card.updatedAt, finishedAt ?? startedAt);
+    const running = finishedAt === null && turnIsActive;
+    const seconds = finishedAt !== null ? Math.max(0, Math.round(finishedAt - startedAt)) : undefined;
+    return [{
+      at: startedAt,
+      finishedAt,
+      updatedAt,
+      phase: 0,
+      order: typeof card.orderKey === "string" ? card.orderKey : "",
+      seq: baseSeq,
+      step: {
+        id: card.id,
+        kind: "thinking",
+        label: card.text,
+        detail: card.text,
+        seconds,
+        state: running ? "running" : undefined,
+      },
+    }];
   }
-  return card.steps.flatMap((step): TimedStep[] => {
+  const isModelCard = card.id.startsWith("model_");
+  return card.steps.flatMap((step, index): TimedStep[] => {
     if ((step.action === "experience_record_ledger" || step.action === "experience_record_lesson") && step.state !== "failed") return [];
     const details = step.details !== null && typeof step.details === "object" && !Array.isArray(step.details) ? step.details : {};
     const text = typeof details.text === "string" ? details.text : "";
-    if (card.id.startsWith("model_") && step.state === "completed" && (!text || (answer?.modelStepId ? step.id === answer.modelStepId : text.trim() === answer?.text.trim()))) return [];
+    if (isModelCard) {
+      if (!text.trim()) return [];
+      if (closing) {
+        const matched = closing.modelStepId
+          ? step.id === closing.modelStepId
+          : step.state === "completed" && text.trim() === closing.text.trim();
+        if (matched) return [];
+      }
+    }
     const effects = Array.isArray(details.effects) ? details.effects : [];
     const icon = effects.includes("delete") ? "delete" : effects.includes("external") ? "send" : effects.includes("code") ? "run" : effects.includes("write") ? "change" : "read";
     const isNote = !step.action && text.length > 0;
-    return [{at: step.startedAt, order: step.orderKey, step: {
-      id: step.id, label: step.state === "failed" ? t("This step failed") : isNote ? text : step.title, note: isNote && step.state !== "failed", icon,
-      state: step.state === "running" || step.state === "failed" ? step.state : undefined,
-      detail: isNote ? undefined : JSON.stringify(step.error ?? step.details, null, 2),
-    }}];
+    const failed = step.state === "failed";
+    const startedAt = finiteTime(step.startedAt, finiteTime(step.createdAt, finiteTime(card.createdAt, 0)));
+    const finishedAt = typeof step.finishedAt === "number" && Number.isFinite(step.finishedAt) ? step.finishedAt : null;
+    const updatedAt = finiteTime(step.updatedAt, finishedAt ?? startedAt);
+    return [{
+      at: startedAt,
+      finishedAt,
+      updatedAt,
+      phase: isModelCard ? 1 : 2,
+      order: typeof step.orderKey === "string" ? step.orderKey : "",
+      seq: baseSeq + index,
+      rawModel: isModelCard ? {
+        stepId: step.id,
+        text,
+        hasToolCalls: details.hasToolCalls === true,
+        state: step.state,
+      } : undefined,
+      step: {
+        id: step.id,
+        kind: isNote && !failed ? "note" : "tool",
+        label: failed ? t("This step failed") : isNote ? text : step.title,
+        note: isNote && !failed,
+        icon: isNote && !failed ? undefined : icon,
+        state: step.state === "running" ? "running" : failed ? "failed" : undefined,
+        detail: isNote && !failed ? undefined : JSON.stringify(step.error ?? step.details, null, 2),
+      },
+    }];
   });
 }
 
-export function childSteps(cards: AgentCard[]): Step[] {
-  return cards.flatMap(card => card.type === "thinking" || card.type === "process_group" ? workSteps(card) : [])
-    .sort((a,b)=>a.at-b.at || a.order.localeCompare(b.order)).map(s=>s.step);
+function compareTimed(a: { at: number; phase: number; order: string; seq: number }, b: { at: number; phase: number; order: string; seq: number }): number {
+  return (a.at - b.at) || (a.phase - b.phase) || a.order.localeCompare(b.order) || (a.seq - b.seq);
 }
 
-/** Model calls, reasoning and tool steps share the disclosure of the turn that owns them. A message added to a running
-    turn sits where it came in: the work before it, the message, then the work after it steering. A message
-    the turn never got to (it was stopped first) says so. */
+export function childSteps(cards: AgentCard[], active = false): Step[] {
+  let seq = 0;
+  return cards
+    .flatMap(card => {
+      if (card.type !== "thinking" && card.type !== "process_group") return [];
+      const steps = workSteps(card, undefined, active, seq);
+      seq += Math.max(1, steps.length);
+      return steps;
+    })
+    .sort(compareTimed)
+    .map(entry => entry.step);
+}
+
+/** Project each turn as a true chronological timeline: thinking precedes prose and tools, consecutive work between
+    surface cards (approvals, results, to-dos, steering messages, final reply) groups into in-order work disclosures,
+    running model prose stays chronologically in work until complete, and completed non-tool replies promote under
+    the same `answer_<turnId>` key as the committed answer. */
 export function chatItems(snapshot: Pick<ConversationSnapshot, "cards" | "turns">): Item[] {
-  const entries: (Item | {turn: string})[] = [];
   const turns = new Map(snapshot.turns.map(turn => [turn.id, turn]));
-  const busy = snapshot.turns.some(turn=>["queued","running","stopping","waiting_approval","waiting_business"].includes(turn.state));
-  const answers = new Map(snapshot.cards.flatMap(card => card.type==="answer" && card.role==="assistant"
-    ? [[card.turnId || snapshot.turns[0]?.id,card] as const] : []));
-  const answerTurn = new Map([...answers].flatMap(([turnId, card]) => turnId ? [[card.id, turnId] as const] : []));
-  // Quiet experience "tail" notes belong right under the turn's final reply bubble.
-  const tails = new Map<string, Extract<Item, { kind: "experience-note" }>[]>();
-  // Messages added to a turn after it began, by turn: where they split its work.
-  const added = new Map<string, {id: string; at: number}[]>();
-  const groups = new Map<string, {steps: TimedStep[]; first: number; last: number}>();
-  // A turn that woke by itself (the chat's schedule) is marked above its first card.
-  const marked = new Set<string>();
+  const busy = snapshot.turns.some(turn => ["queued", "running", "stopping", "waiting_approval", "waiting_business"].includes(turn.state));
+  const ownerOf = (card: AgentCard) => card.turnId || (snapshot.turns.length === 1 ? snapshot.turns[0].id : "");
+
+  const cardsByTurn = new Map<string, AgentCard[]>();
+  const hasNonTodo = new Set<string>();
   for (const card of snapshot.cards) {
-    const woken = turns.get(card.turnId ?? "");
-    if (woken && woken.wake.kind !== "user" && !marked.has(woken.id)) {
-      marked.add(woken.id);
-      entries.push({kind:"wake", id:"wake_" + woken.id, at:woken.createdAt, wake:woken.wake});
-    }
-    if (card.type === "experience_note") {
-      const owner = card.turnId || snapshot.turns[0]?.id || "";
-      const existing = (tails.get(owner) ?? []).filter(item => item.file !== card.file);
-      existing.push({kind:"experience-note", id:card.id, botId:card.botId, file:card.file, label:card.label, lessonId:card.lessonId});
-      tails.set(owner, existing);
-      continue;
-    }
-    if (card.type !== "process_group" && card.type !== "thinking") {
-      const turn = turns.get(card.turnId ?? "");
-      const state = turn?.state;
-      const described = describe(card,!busy && card.id === "error_"+card.turnId && (state === "failed" || state === "budget_exceeded"));
-      if (card.type === "answer" && card.role === "user" && turn && card.id !== "user_" + turn.id) {
-        added.set(turn.id, [...added.get(turn.id) ?? [], {id: card.id, at: card.createdAt}]);
-        if (state === "cancelled" && turn.inbox.some(message => message.messageId === card.id))
-          for (const item of described) if (item.kind === "user") item.undelivered = true;
-      }
-      entries.push(...described);
-      continue;
-    }
-    // A Bot thread block contains exactly one run, including messages saved before turnId was exposed.
-    const owner = card.turnId || (snapshot.turns.length === 1 ? snapshot.turns[0].id : undefined);
+    const owner = ownerOf(card);
     if (!owner) continue;
-    let group = groups.get(owner);
-    if (!group) {
-      group = {steps:[], first:card.createdAt, last:card.updatedAt};
-      groups.set(owner, group);
-      entries.push({turn: owner});
+    let bucket = cardsByTurn.get(owner);
+    if (!bucket) {
+      bucket = [];
+      cardsByTurn.set(owner, bucket);
     }
-    group.steps.push(...workSteps(card, answers.get(owner)));
-    group.first = Math.min(group.first, card.createdAt);
-    group.last = Math.max(group.last, card.updatedAt);
+    bucket.push(card);
+    if (card.type !== "todos") hasNonTodo.add(owner);
   }
-  const segments = new Map<string, Work[]>();
-  for (const [id, group] of groups) {
-    const turn = turns.get(id);
-    const steps = group.steps.sort((a,b) => a.at - b.at || a.order.localeCompare(b.order));
-    const cuts = (added.get(id) ?? []).map(message => message.at);
-    const parts: TimedStep[][] = cuts.map(() => []).concat([[]]);
-    for (const entry of steps) parts[cuts.filter(at => at <= entry.at).length].push(entry);
-    const end = turn?.finishedAt ?? group.last;
-    const lastPart = parts.map(part => part.length > 0).lastIndexOf(true);
-    segments.set(id, parts.map((part, index) => {
-      const start = index === 0 ? turn?.startedAt ?? group.first : cuts[index - 1];
-      const until = index === lastPart ? end : index < cuts.length ? cuts[index] : end;
-      return {kind:"work", id:"work_" + id + (index ? "_" + index : ""), seconds:Math.max(0, Math.round(until - start)),
-        running: index === lastPart && !!turn && turn.finishedAt === null && turn.state !== "waiting_approval" && turn.state !== "waiting_business",
-        interrupted: index === lastPart && turn?.state === "cancelled", steps: part.map(entry => entry.step)};
-    }));
+
+  const orderedEntries: ({ kind: "turn"; turnId: string } | { kind: "orphan"; card: AgentCard })[] = [];
+  const seenTurns = new Set<string>();
+  for (const card of snapshot.cards) {
+    const owner = ownerOf(card);
+    if (!owner) {
+      orderedEntries.push({ kind: "orphan", card });
+      continue;
+    }
+    if (seenTurns.has(owner)) continue;
+    if (card.type === "todos" && hasNonTodo.has(owner)) continue;
+    seenTurns.add(owner);
+    orderedEntries.push({ kind: "turn", turnId: owner });
   }
-  const after = new Map([...added].flatMap(([turn, messages]) => messages.map((message, index) => [message.id, segments.get(turn)?.[index + 1]] as const)));
+
   const items: Item[] = [];
-  for (const entry of entries) {
-    if ("turn" in entry) { const first = segments.get(entry.turn)?.[0]; if (first) items.push(first); continue; }
-    items.push(entry);
-    if (entry.kind === "answer") {
-      const owner = answerTurn.get(entry.id);
-      const attached = owner ? tails.get(owner) : undefined;
-      if (owner && attached) {
-        items.push(...attached);
-        tails.delete(owner);
+  for (const entry of orderedEntries) {
+    if (entry.kind === "orphan") {
+      items.push(...describe(entry.card, false));
+      continue;
+    }
+    const turnId = entry.turnId;
+    const turn = turns.get(turnId);
+    const turnCards = cardsByTurn.get(turnId) ?? [];
+    const turnIsActive = !!turn && turn.finishedAt === null && turn.state !== "waiting_approval" && turn.state !== "waiting_business";
+
+    if (turn && turn.wake.kind !== "user") {
+      items.push({ kind: "wake", id: "wake_" + turn.id, at: turn.createdAt, wake: turn.wake });
+    }
+
+    let assistantAnswer: Extract<AgentCard, { type: "answer" }> | undefined;
+    let planCard: Extract<AgentCard, { type: "plan" }> | undefined;
+    const initialUsers: AgentCard[] = [];
+    const changesCards: AgentCard[] = [];
+    let experienceTails: Extract<Item, { kind: "experience-note" }>[] = [];
+
+    for (const card of turnCards) {
+      if (card.type === "answer" && card.role === "user" && turn && card.id === "user_" + turn.id) {
+        initialUsers.push(card);
+      } else if (card.type === "answer" && card.role === "assistant") {
+        assistantAnswer = card;
+      } else if (card.type === "plan") {
+        planCard = card;
+      } else if (card.type === "experience_note") {
+        experienceTails = experienceTails.filter(item => item.file !== card.file);
+        experienceTails.push({ kind: "experience-note", id: card.id, botId: card.botId, file: card.file, label: card.label, lessonId: card.lessonId });
+      } else if (card.type === "changes") {
+        changesCards.push(card);
       }
     }
-    const next = after.get(entry.id);
-    if (next) items.push(next);
+
+    const closingCard: ClosingCard | undefined = assistantAnswer ?? planCard;
+    for (const card of initialUsers) items.push(...describe(card, false));
+
+    const events: TimelineEvent[] = [];
+    let seq = 0;
+    for (const card of turnCards) {
+      if (card.type === "experience_note" || card.type === "changes") continue;
+      if (card.type === "answer" && card.role === "user" && turn && card.id === "user_" + turn.id) continue;
+      if (card.type === "thinking" || card.type === "process_group") {
+        const extracted = workSteps(card, closingCard, turnIsActive, seq);
+        seq += Math.max(1, extracted.length);
+        for (const step of extracted) events.push({ kind: "step", ...step });
+        continue;
+      }
+      const state = turn?.state;
+      const retryable = !busy && card.id === "error_" + card.turnId && (state === "failed" || state === "budget_exceeded");
+      const described = describe(card, retryable);
+      if (!described.length) continue;
+      if (card.type === "answer" && card.role === "user" && turn && card.id !== "user_" + turn.id) {
+        if (state === "cancelled" && turn.inbox.some(message => message.messageId === card.id)) {
+          for (const item of described) if (item.kind === "user") item.undelivered = true;
+        }
+      }
+      const isClosing = (card.type === "answer" && card.role === "assistant") || card.type === "plan";
+      let at = finiteTime(card.createdAt, isClosing ? Number.MAX_SAFE_INTEGER : finiteTime(turn?.createdAt, 0));
+      if (card.type === "todos" && turn && at < turn.createdAt) {
+        at = finiteTime(card.updatedAt, turn.createdAt);
+      }
+      events.push({
+        kind: "surface",
+        at,
+        phase: 3,
+        order: typeof card.orderKey === "string" ? card.orderKey : "",
+        seq: seq++,
+        items: described,
+        isClosing,
+      });
+    }
+
+    events.sort(compareTimed);
+
+    // Promote a trailing completed model response (without tool calls) to an in-place answer under `answer_<turnId>`.
+    // While `state === "running"`, keep streaming prose chronologically inside `work` as a live note so pre-tool
+    // intro text never flashes as a bottom answer bubble and then teleports upward when tool calls arrive.
+    const trailing = events.at(-1);
+    if (
+      !closingCard &&
+      turnIsActive &&
+      trailing?.kind === "step" &&
+      trailing.rawModel &&
+      trailing.rawModel.state === "completed" &&
+      !trailing.rawModel.hasToolCalls &&
+      trailing.rawModel.text.trim().length > 0
+    ) {
+      events.pop();
+      events.push({
+        kind: "surface",
+        at: trailing.at,
+        phase: 3,
+        order: trailing.order,
+        seq: trailing.seq,
+        isClosing: true,
+        items: [{
+          kind: "answer",
+          id: "answer_" + turnId,
+          text: trailing.rawModel.text,
+          refs: {},
+          streaming: true,
+        }],
+      });
+    }
+
+    type WorkSegment = {
+      kind: "work";
+      steps: TimedStep[];
+      prevSurfaceAt: number | null;
+      nextSurfaceAt: number | null;
+      followedByClosing: boolean;
+    };
+    type TurnBlock = WorkSegment | { kind: "surface"; items: Item[]; isClosing?: boolean };
+
+    const blocks: TurnBlock[] = [];
+    let lastSurfaceAt: number | null = null;
+    for (const event of events) {
+      if (event.kind === "step") {
+        const prev = blocks.at(-1);
+        if (prev && prev.kind === "work") {
+          prev.steps.push(event);
+        } else {
+          blocks.push({ kind: "work", steps: [event], prevSurfaceAt: lastSurfaceAt, nextSurfaceAt: null, followedByClosing: false });
+        }
+      } else {
+        const prev = blocks.at(-1);
+        if (prev && prev.kind === "work") {
+          prev.nextSurfaceAt = event.at < Number.MAX_SAFE_INTEGER ? event.at : null;
+          prev.followedByClosing = Boolean(event.isClosing);
+        }
+        if (event.at < Number.MAX_SAFE_INTEGER) lastSurfaceAt = event.at;
+        blocks.push({ kind: "surface", items: event.items, isClosing: event.isClosing });
+      }
+    }
+
+    const workBlocks = blocks.filter((block): block is WorkSegment => block.kind === "work" && block.steps.length > 0);
+    let workIndex = 0;
+    for (const block of blocks) {
+      if (block.kind === "work") {
+        if (!block.steps.length) continue;
+        const idx = workIndex++;
+        const isLastWork = idx === workBlocks.length - 1;
+        const hasLaterSurface = block.nextSurfaceAt !== null || block.followedByClosing;
+        const running = isLastWork && turnIsActive && !hasLaterSurface;
+        const interrupted = isLastWork && turn?.state === "cancelled";
+        const latestStepEnd = Math.max(...block.steps.map(step => step.finishedAt ?? step.updatedAt));
+        let start: number;
+        let end: number;
+        if (workBlocks.length === 1) {
+          start = turn?.startedAt ?? block.steps[0].at;
+          end = block.followedByClosing && turn?.finishedAt === null
+            ? (block.nextSurfaceAt ?? latestStepEnd)
+            : (turn?.finishedAt ?? latestStepEnd);
+        } else {
+          start = idx === 0 ? (turn?.startedAt ?? block.steps[0].at) : (block.prevSurfaceAt ?? block.steps[0].at);
+          end = block.nextSurfaceAt ?? (isLastWork ? turn?.finishedAt : null) ?? latestStepEnd;
+        }
+        items.push({
+          kind: "work",
+          id: "work_" + turnId + (idx ? "_" + idx : ""),
+          seconds: Math.max(0, Math.round(end - start)),
+          running,
+          interrupted,
+          steps: block.steps.map(step => step.step),
+        });
+      } else {
+        for (const item of block.items) {
+          items.push(item);
+          if (item.kind === "answer" && !item.streaming && experienceTails.length) {
+            items.push(...experienceTails);
+            experienceTails = [];
+          }
+        }
+      }
+    }
+
+    if (experienceTails.length) items.push(...experienceTails);
+    for (const card of changesCards) items.push(...describe(card, false));
   }
-  for (const remaining of tails.values()) items.push(...remaining);
-  return items.filter(item=>item.kind!=="work" || item.steps.length>0);
+
+  return items;
 }
 
 function taskStatus(card: Extract<AgentCard,{type:"task"|"result"}>) {

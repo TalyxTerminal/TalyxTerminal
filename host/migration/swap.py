@@ -8,6 +8,7 @@ import json
 import logging
 import os
 import shutil
+import sys
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
@@ -27,6 +28,7 @@ from talyx_sdk.migration import (
     paths_overlap,
     validate_migration_path,
 )
+from talyx_sdk.platform_files import is_os_metadata_name
 
 from ..module_packages import rename_with_retry, rmtree_with_retry
 from .archive import is_secret_vault_filename, matches_workspace_light_path, parse_format_version
@@ -83,6 +85,43 @@ def _existing_ancestor(target_dir: Path) -> Path:
     while not probe.exists() and probe.parent != probe:
         probe = probe.parent
     return probe
+
+
+def _is_case_insensitive_fs(path: Path) -> bool:
+    """Detect whether the volume hosting ``path`` is case-insensitive (NTFS/default APFS vs case-sensitive APFS/POSIX)."""
+    if os.name == "nt":
+        return True
+    probe = _existing_ancestor(path)
+    if hasattr(os, "pathconf"):
+        for conf_name in ("PC_CASE_SENSITIVE", "_PC_CASE_SENSITIVE"):
+            try:
+                value = os.pathconf(probe, conf_name)
+                if value in (0, 1):
+                    return value == 0
+            except (OSError, ValueError):
+                continue
+    for candidate in (probe, *probe.parents):
+        alt_name = candidate.name.swapcase()
+        if alt_name and alt_name != candidate.name:
+            alt = candidate.with_name(alt_name)
+            try:
+                return alt.exists() and os.path.samefile(candidate, alt)
+            except OSError:
+                break
+    return sys.platform == "darwin"
+
+
+def _same_directory(first: Path, second: Path) -> bool:
+    try:
+        if first.exists() and second.exists():
+            return os.path.samefile(first, second)
+    except OSError:
+        pass
+    first_str = str(first.resolve(strict=False))
+    second_str = str(second.resolve(strict=False))
+    if _is_case_insensitive_fs(first):
+        return first_str.casefold() == second_str.casefold()
+    return first_str == second_str
 
 
 def check_disk_space(target_dir: Path, required_bytes: int) -> tuple[int, bool]:
@@ -147,7 +186,9 @@ def _move_into_place(src: Path, dst: Path) -> None:
             raise
     temp_sibling = dst.parent / f".mig-tmp-{uuid4().hex}"
     try:
-        if src.is_dir():
+        if src.is_symlink():
+            os.symlink(os.readlink(src), temp_sibling)
+        elif src.is_dir():
             temp_sibling.mkdir(parents=True, exist_ok=True)
             copy_safe_tree(src, temp_sibling)
         else:
@@ -163,19 +204,31 @@ def _move_into_place(src: Path, dst: Path) -> None:
 
 def _expand_sqlite_sidecars(items: list[SwapItem]) -> list[SwapItem]:
     expanded: list[SwapItem] = []
-    seen: set[Path] = set()
+    seen: set[str] = set()
+    fs_case_cache: dict[str, bool] = {}
+
+    def _dedup_key(item: SwapItem, target: Path) -> str:
+        parent_resolved = target.parent.resolve(strict=False)
+        resolved = parent_resolved / target.name
+        case_insensitive = fs_case_cache.get(item.volume)
+        if case_insensitive is None:
+            case_insensitive = _is_case_insensitive_fs(resolved)
+            fs_case_cache[item.volume] = case_insensitive
+        text = str(resolved)
+        return text.casefold() if case_insensitive else text
+
     for item in items:
-        resolved = item.target.resolve(strict=False)
-        if resolved in seen:
+        key = _dedup_key(item, item.target)
+        if key in seen:
             continue
-        seen.add(resolved)
+        seen.add(key)
         expanded.append(item)
         if item.target.suffix.lower() in SQLITE_SUFFIXES:
             for suffix in ("-wal", "-shm", "-journal"):
                 sidecar = Path(str(item.target) + suffix)
-                sidecar_resolved = sidecar.resolve(strict=False)
-                if sidecar_resolved not in seen:
-                    seen.add(sidecar_resolved)
+                sidecar_key = _dedup_key(item, sidecar)
+                if sidecar_key not in seen:
+                    seen.add(sidecar_key)
                     expanded.append(SwapItem(target=sidecar, staged=None, volume=item.volume))
     return expanded
 
@@ -277,29 +330,35 @@ def _build_swap_items(
         items.append(SwapItem(target=user_dir / "workspaces", staged=merged_ws, volume="user"))
     else:
         light_root = platform_stage / "workspaces-light"
+        ws_root = user_dir / "workspaces"
+        ws_case_insensitive = _is_case_insensitive_fs(ws_root)
         staged_light_rel: set[str] = set()
         if light_root.is_dir():
-            for dirpath, _dirnames, filenames in os.walk(light_root, topdown=True, followlinks=False):
+            for dirpath, dirnames, filenames in os.walk(light_root, topdown=True, followlinks=False):
                 current = Path(dirpath)
+                dirnames[:] = [name for name in sorted(dirnames) if not is_os_metadata_name(name)]
                 for filename in sorted(filenames):
+                    if is_os_metadata_name(filename):
+                        continue
                     src_file = current / filename
                     rel_path = src_file.relative_to(light_root)
-                    staged_light_rel.add(rel_path.as_posix().lower())
+                    rel_posix = rel_path.as_posix()
+                    staged_light_rel.add(rel_posix.casefold() if ws_case_insensitive else rel_posix)
                     items.append(
                         SwapItem(
-                            target=user_dir / "workspaces" / rel_path,
+                            target=ws_root / rel_path,
                             staged=src_file,
                             volume="user",
                         )
                     )
         # Remove stale light rule files inside colliding target workspace folders so deleted rules do not linger
         own_ws_names = set(((profile.get("sourcePaths") or {}).get("ownWorkspaceFolders") or {}).values())
-        ws_root = user_dir / "workspaces"
         if light_patterns and ws_root.is_dir():
             ws_root_resolved = ws_root.resolve()
             for folder_name in sorted(
                 name for name in own_ws_names
-                if isinstance(name, str) and name and "/" not in name and "\\" not in name and ":" not in name and name not in (".", "..")
+                if isinstance(name, str) and name and "/" not in name and "\\" not in name and "\x00" not in name
+                and name not in (".", "..") and (sys.platform != "win32" or ":" not in name)
             ):
                 existing_ws = ws_root / folder_name
                 if not existing_ws.is_dir() or is_symlink_or_junction(existing_ws):
@@ -310,15 +369,18 @@ def _build_swap_items(
                     current = Path(dirpath)
                     dirnames[:] = [
                         name for name in sorted(dirnames)
-                        if name not in SKIP_DIR_NAMES and not is_symlink_or_junction(current / name)
+                        if name not in SKIP_DIR_NAMES and not is_os_metadata_name(name) and not is_symlink_or_junction(current / name)
                     ]
                     for filename in sorted(filenames):
+                        if is_os_metadata_name(filename):
+                            continue
                         existing_file = current / filename
                         if is_symlink_or_junction(existing_file):
                             continue
                         rel_inside = existing_file.relative_to(existing_ws).as_posix()
                         rel_from_ws = existing_file.relative_to(ws_root).as_posix()
-                        if matches_workspace_light_path(rel_inside, light_patterns) and rel_from_ws.lower() not in staged_light_rel:
+                        rel_key = rel_from_ws.casefold() if ws_case_insensitive else rel_from_ws
+                        if matches_workspace_light_path(rel_inside, light_patterns) and rel_key not in staged_light_rel:
                             items.append(SwapItem(target=existing_file, staged=None, volume="user"))
 
     if "third_party_modules" in included_platform_extras:
@@ -417,7 +479,7 @@ def execute_atomic_swap(
         light_patterns=light_patterns,
     )
     token = uuid4().hex[:12]
-    same_root = data_dir.resolve() == user_dir.resolve()
+    same_root = _same_directory(data_dir, user_dir)
     data_rollback = data_dir / f".migration-rollback-{token}"
     user_rollback = data_rollback if same_root else (user_dir / f".migration-rollback-{token}")
     data_rollback.mkdir(parents=True, exist_ok=True)
@@ -448,8 +510,7 @@ def execute_atomic_swap(
         for item, entry in zip(swap_items, entries, strict=True):
             rb_path = Path(entry["rollback"])
             if item.target.exists() or item.target.is_symlink():
-                rb_path.parent.mkdir(parents=True, exist_ok=True)
-                rename_with_retry(item.target, rb_path)
+                _move_into_place(item.target, rb_path)
             if item.staged is not None and item.staged.exists():
                 _move_into_place(item.staged, item.target)
     except BaseException as exc:
@@ -514,8 +575,7 @@ def rollback_from_journal(journal_path: Path) -> str | None:
         try:
             if existed and (rb_path.exists() or rb_path.is_symlink()):
                 _remove_path(target)
-                target.parent.mkdir(parents=True, exist_ok=True)
-                rename_with_retry(rb_path, target)
+                _move_into_place(rb_path, target)
             elif not existed and (target.exists() or target.is_symlink()):
                 _remove_path(target)
         except OSError as exc:

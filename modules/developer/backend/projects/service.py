@@ -6,6 +6,7 @@ import hashlib
 import json
 import os
 import re
+import sys
 from datetime import UTC, datetime
 from pathlib import Path, PurePosixPath
 from threading import RLock
@@ -18,7 +19,7 @@ from pydantic import BaseModel
 from talyx_sdk import ContractError
 from talyx_sdk.atomic import read_bytes_shared, replace_atomic, write_json_atomic
 from talyx_sdk.i18n import mark, t
-from talyx_sdk.recycle import recycle_directory
+from talyx_sdk.recycle import recycle_directory, recycle_path
 
 from .history import FileHistory
 
@@ -75,6 +76,9 @@ class ProjectService:
         for variable in ("SystemRoot", "ProgramFiles", "ProgramFiles(x86)", "ProgramData"):
             if os.environ.get(variable):
                 self.protected_paths.append(Path(os.environ[variable]).resolve())
+        if sys.platform == "darwin":
+            for candidate in (Path("/Applications"), Path.home() / "Library", Path("/Library"), Path("/System"), Path("/usr")):
+                self.protected_paths.append(candidate.resolve())
         if self.index.is_file():
             stored = json.loads(self.index.read_text(encoding="utf-8"))
             self.projects = stored["projects"]
@@ -158,13 +162,13 @@ class ProjectService:
         registered = Path(project["root"])
         root = registered.resolve()
         if os.path.normcase(str(root)) != os.path.normcase(str(registered)):
-            raise ContractError("source_replaced", t("The project directory changed. Reopen it before moving it to the Recycle Bin."))
+            raise ContractError("source_replaced", t("The project directory changed. Reopen it before moving it to the system trash."))
         if not root.is_dir():
             raise ContractError("source_unavailable", t("The project directory is unavailable. You can remove it from the list."))
         if identity(root) != project.get("rootIdentity"):
-            raise ContractError("source_replaced", t("The project directory was replaced. Reopen it before moving it to the Recycle Bin."))
+            raise ContractError("source_replaced", t("The project directory was replaced. Reopen it before moving it to the system trash."))
         if root == Path(root.anchor) or any(path.is_relative_to(root) for path in self.protected_roots):
-            raise ContractError("permission_denied", t("This application, home or drive directory cannot be moved to the Recycle Bin."))
+            raise ContractError("permission_denied", t("This application, home or drive directory cannot be moved to the system trash."))
         if any(root.is_relative_to(path) or path.is_relative_to(root) for path in self.protected_paths):
             raise ContractError("permission_denied", t("This directory contains protected application, installed module or system data."))
         return root
@@ -209,10 +213,10 @@ class ProjectService:
                     try:
                         self._persist()
                     except OSError:
-                        raise ContractError("storage_unavailable", t("The Recycle Bin operation failed and the project list could not be restored. Reopen the folder to recover its listing."), execution="failed", effects="possible") from exc
+                        raise ContractError("storage_unavailable", t("The trash operation failed and the project list could not be restored. Reopen the folder to recover its listing."), execution="failed", effects="possible") from exc
                     if isinstance(exc, ContractError):
                         raise
-                    raise ContractError("recycle_failed", t("The folder could not be moved to the Windows Recycle Bin. The project remains listed."), {"reason": str(exc)}, execution="failed", effects="possible") from exc
+                    raise ContractError("recycle_failed", t("The folder could not be moved to the system trash. The project remains listed."), {"reason": str(exc)}, execution="failed", effects="possible") from exc
             return {"projectId": project_id, "mode": mode, "removed": True}
 
     def get(self, project_id: str):
@@ -308,8 +312,14 @@ class ProjectService:
         path = self.path(project_id, relative)
         if not path.is_dir():
             raise ContractError("source_unavailable", t("This directory is unavailable."))
+        try:
+            items = list(path.iterdir())
+        except PermissionError as exc:
+            raise ContractError("permission_denied", t("Permission denied while reading this directory.")) from exc
+        except OSError as exc:
+            raise ContractError("source_unavailable", t("This directory is unavailable.")) from exc
         entries = []
-        for child in path.iterdir():
+        for child in items:
             name = (PurePosixPath(relative) / child.name).as_posix()
             try:
                 entries.append(self.stat(project_id, name))
@@ -376,14 +386,14 @@ class ProjectService:
             return {"status": "saved", "version": hashlib.sha256(data).hexdigest(), **({"historyWarning": self.history_warnings[project_id]} if project_id in self.history_warnings else {})}
 
     def recycle_file(self, path: Path) -> None:
-        """Move a single user-modified file to the Windows Recycle Bin instead of unlinking it."""
-        target = path.resolve()
-        if not target.is_file():
+        """Move a single user-modified file to the system trash instead of unlinking it."""
+        target = Path(path)
+        if not target.is_symlink() and not target.is_file():
             return
         if self.recycler is not None:
             self.recycler(target)
         else:
-            recycle_directory(target)
+            recycle_path(target, allow_file=True)
 
     async def remove_checked(self, project_id, mode, expected_root, root_identity):
         if self.before_remove is not None:

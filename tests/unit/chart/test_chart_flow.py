@@ -364,7 +364,9 @@ def test_routes_validate_bodies_and_responses(tmp_path):
     api = FastAPI(lifespan=lifespan)
 
     with TestClient(api, headers={"x-talyx-workspace": "w1"}) as client:
-        created = client.post("/charts/create", json={}).json()
+        cold = client.post("/charts/create", json={})
+        assert cold.status_code == 400 and cold.json()["error"]["code"] == "invalid_input"
+        created = client.post("/charts/create", json={"instrumentId": BTC["instrumentId"]}).json()
         assert created["revision"] == 1 and created["document"]["instrument"]["instrumentId"] == BTC["instrumentId"]
         assert created["document"]["series"]["timeframe"] == "1d"
         chart_id = created["chartId"]
@@ -929,7 +931,7 @@ def test_user_indicator_with_many_inputs_and_na_defaults_describes_and_commits(t
         scalar_params = {item["id"]: item["default"] for item in entry["inputs"] if item["default"] is not None}
         assert len(scalar_params) == 71
 
-        created = client.post("/charts/create", json={}).json()
+        created = client.post("/charts/create", json={"instrumentId": BTC["instrumentId"]}).json()
         added = client.post("/charts/commit", json={
             "chartId": created["chartId"],
             "baseRevision": created["revision"],

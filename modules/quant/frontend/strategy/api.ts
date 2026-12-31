@@ -127,7 +127,8 @@ export interface RunSettingsView {
   currencies?: string[];
   isMultiMarket?: boolean;
   isMultiCurrency?: boolean;
-  capabilities?: Record<string, unknown>;
+  hasFundamentalsEligible?: boolean | null;
+  capabilities?: Record<string, unknown> | Record<string, unknown>[];
   strategyCapabilities?: StrategyCapabilities | null;
   reportProjection?: ReportProjection;
   notes?: string[];

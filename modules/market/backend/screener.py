@@ -12,6 +12,7 @@ from __future__ import annotations
 import os
 import threading
 import time
+from collections import OrderedDict
 from datetime import date
 from typing import Any
 
@@ -105,17 +106,47 @@ class Screener:
         self._pool_snapshots: dict[str, list[dict[str, Any]]] = {}
         self._margin_snapshots: dict[str, dict[str, Any]] = {}
         self._scope_cache: dict[tuple[Any, ...], tuple[list[dict[str, Any]], list[str], list[str], list[str], list[str], list[str], list[str]]] = {}
-        self._bar_cache: dict[tuple[Any, ...], _BarPack] = {}
+        self._bar_cache: OrderedDict[tuple[Any, ...], _BarPack] = OrderedDict()
         self._fin_cache: dict[tuple[Any, ...], dict[str, np.ndarray]] = {}
         self._duck_lock = threading.Lock()
-        self._duck = duckdb.connect(":memory:")
-        self._duck.execute(f"PRAGMA threads={max(1, min(os.cpu_count() or 4, 8))}")
-        self._duck.execute("SET memory_limit='1GB'")
+        self._duck: duckdb.DuckDBPyConnection | None = None
+        self._duck_last_used: float = 0.0
+        self._last_run_at: float = 0.0
+
+    def _get_duck(self) -> duckdb.DuckDBPyConnection:
+        """Lazily initialize the in-memory DuckDB connection on first screener query (caller holds ``_duck_lock``)."""
+        if self._duck is None:
+            conn = duckdb.connect(":memory:")
+            conn.execute(f"PRAGMA threads={max(1, min(os.cpu_count() or 4, 8))}")
+            conn.execute("SET memory_limit='1GB'")
+            self._duck = conn
+        self._duck_last_used = time.monotonic()
+        return self._duck
+
+    def release_idle_resources(self, *, idle_seconds: float = 3600.0) -> dict[str, int]:
+        """Close idle DuckDB connection and clear stale columnar caches after ``idle_seconds`` of inactivity."""
+        now_t = time.monotonic()
+        closed_duck = 0
+        cleared_bars = 0
+        with self._duck_lock:
+            if self._duck is not None and (now_t - self._duck_last_used) >= idle_seconds:
+                self._duck.close()
+                self._duck = None
+                closed_duck = 1
+        with self._cache_lock:
+            if (now_t - self._last_run_at) >= idle_seconds:
+                cleared_bars = len(self._bar_cache)
+                self._bar_cache.clear()
+                self._fin_cache.clear()
+                self._scope_cache.clear()
+        return {"duckClosed": closed_duck, "barCachesCleared": cleared_bars}
 
     async def close(self) -> None:
         await self.worker.close()
         with self._duck_lock:
-            self._duck.close()
+            if self._duck is not None:
+                self._duck.close()
+                self._duck = None
 
     def set_pool_snapshot(self, pool_name: str, rows: list[dict[str, Any]]) -> None:
         """Store latest parsed Eastmoney pool snapshot (limit_up / broken / limit_down / yesterday_limit_up)."""
@@ -332,7 +363,7 @@ class Screener:
             await self._check_missing_history(
                 records, compiled.lookback_days, timeframe, as_of_ns, fill=fill_mode, workspace_id=workspace_id,
             )
-            if compiled.needs_history and fill_mode in ("auto", "check")
+            if compiled.needs_history and fill_mode in ("none", "auto", "check")
             else None
         )
         ctx = await in_worker(
@@ -392,14 +423,65 @@ class Screener:
     def _resolve_as_of_ns(as_of_str: str | None, scope: dict[str, Any], records: list[dict[str, Any]]) -> int:
         return Screener._resolve_as_of(as_of_str, scope, records)[0]
 
+    def _touch_activity(self) -> None:
+        with self._cache_lock:
+            self._last_run_at = time.monotonic()
+
     async def run(self, request: dict[str, Any], workspace_id: str | None = None) -> dict[str, Any]:
         """Execute a conditions, formula, or Python script screen (backing ``market.screen``)."""
         t0 = time.perf_counter()
-        mode = str(request.get("mode") or "formula")
-        if mode not in ("conditions", "formula", "script"):
-            raise ContractError("invalid_input", t("mode must be conditions, formula, or script"))
-
+        self._touch_activity()
         loaded_spec = self._load_request_spec(request, workspace_id)
+        raw_mode = request.get("mode")
+        saved_mode = loaded_spec.get("mode") if loaded_spec else None
+
+        is_saved_screen = bool(request.get("screenId"))
+        if saved_mode is not None:
+            if saved_mode == "draft":
+                raise ContractError(
+                    "invalid_input",
+                    t("Saved screen is a draft and cannot be run until edited and saved"),
+                )
+            if raw_mode is not None:
+                given = str(raw_mode)
+                if given not in ("conditions", "formula", "script"):
+                    raise ContractError("invalid_input", t("mode must be conditions, formula, or script"))
+                preset_compatible = (
+                    not is_saved_screen
+                    and (
+                        (given == "formula" and bool(loaded_spec.get("formula")))
+                        or (given == "conditions" and bool(loaded_spec.get("conditions")))
+                    )
+                )
+                if given != saved_mode and not preset_compatible:
+                    raise ContractError(
+                        "invalid_input",
+                        t(
+                            "Saved screen uses mode={saved_mode}, not mode={given}",
+                            saved_mode=saved_mode,
+                            given=given,
+                        ),
+                    )
+                mode = given
+            elif saved_mode == "script":
+                # Security boundary: never execute a saved Python script when mode is omitted
+                # (omitted mode uses the default read-only effect branch without code approval).
+                raise ContractError(
+                    "invalid_input",
+                    t("Saved screen is a Python script; pass mode='script' explicitly to authorize code execution"),
+                )
+            elif saved_mode in ("conditions", "formula"):
+                mode = saved_mode
+            else:
+                raise ContractError(
+                    "invalid_input",
+                    t("Saved screen has unsupported mode {saved_mode}", saved_mode=saved_mode),
+                )
+        else:
+            mode = str(raw_mode or "formula")
+            if mode not in ("conditions", "formula", "script"):
+                raise ContractError("invalid_input", t("mode must be conditions, formula, or script"))
+
         scope = request.get("scope") or loaded_spec.get("scope") or {"kind": "market", "market": "CN"}
         timeframe = str(request.get("timeframe") or loaded_spec.get("timeframe") or "1d")
         as_of_str = request.get("asOf")
@@ -443,6 +525,7 @@ class Screener:
             ctx, matched_indices, out_cols, sort_by, sort_dir, fmt, start, limit, computed_extra, script_extra,
         )
         elapsed_ms = round((time.perf_counter() - t0) * 1000.0, 2)
+        self._touch_activity()
         raw_warnings: Any = getattr(ctx, "_warnings", None)
         screen_warnings: list[str] | None = [str(w) for w in raw_warnings] if raw_warnings else None
         if fmt == "file":

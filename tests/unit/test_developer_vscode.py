@@ -92,16 +92,57 @@ def test_macos_vscode_discovery_and_open_folder(tmp_path, monkeypatch):
     assert "Add to PATH" not in mac_exc.value.message
     assert "Applications" in mac_exc.value.message or "Shell Command" in mac_exc.value.message
 
-    # 5. On darwin, open_folder invokes spawn_detached with discovered bundle path and no Windows creationflags.
+    # 5. On darwin, open_folder invokes spawn_detached with discovered bundle path, cleaned env, and no Windows creationflags.
     monkeypatch.setattr(sys, "platform", "darwin")
     monkeypatch.setattr(vscode.Path, "home", classmethod(lambda cls: tmp_path))
     monkeypatch.setattr(vscode, "MACOS_SYSTEM_CODE", tmp_path / "missing-system-code")
+    monkeypatch.setenv("PYTHONPATH", "/talyx/private")
+    monkeypatch.setenv("UV_PROJECT_ENVIRONMENT", "/talyx/.venv")
+    monkeypatch.setenv("DYLD_FALLBACK_LIBRARY_PATH", "/talyx/lib")
     spawned: list[tuple[list[str], dict]] = []
     monkeypatch.setattr(vscode, "spawn_detached", lambda args, **kw: spawned.append((list(args), dict(kw))))
     project_dir = tmp_path / "proj"
     project_dir.mkdir()
     vscode.open_folder(project_dir)
-    assert spawned == [([str(user_code), str(project_dir)], {})]
+    assert len(spawned) == 1
+    args, kw = spawned[0]
+    assert args == [str(user_code), str(project_dir)]
+    assert "creationflags" not in kw
+    assert "env" in kw
+    assert "PYTHONPATH" not in kw["env"]
+    assert "UV_PROJECT_ENVIRONMENT" not in kw["env"]
+    assert "DYLD_FALLBACK_LIBRARY_PATH" not in kw["env"]
+
+
+def test_clean_vscode_env_strips_talyx_runtime_variables_and_venv_path():
+    raw_env = {
+        "PATH": "/talyx/.venv/bin:/usr/local/bin:/usr/bin:/opt/talyx/.venv/bin",
+        "PYTHONPATH": "/talyx",
+        "UV_PROJECT_ENVIRONMENT": "/talyx/.venv",
+        "VIRTUAL_ENV": "/opt/talyx/.venv",
+        "DYLD_FALLBACK_LIBRARY_PATH": "/talyx/lib",
+        "PYTHONHOME": "/talyx/python",
+        "PYTHONNOUSERSITE": "1",
+        "TALYX_LIBOMP_PATH": "/talyx/libomp.dylib",
+        "HOME": "/Users/tester",
+    }
+    cleaned = vscode.clean_vscode_env(
+        raw_env,
+        executable="/talyx/.venv/bin/python3",
+        platform="darwin",
+    )
+    for secret_key in (
+        "PYTHONPATH",
+        "UV_PROJECT_ENVIRONMENT",
+        "VIRTUAL_ENV",
+        "DYLD_FALLBACK_LIBRARY_PATH",
+        "PYTHONHOME",
+        "PYTHONNOUSERSITE",
+        "TALYX_LIBOMP_PATH",
+    ):
+        assert secret_key not in cleaned
+    assert cleaned["HOME"] == "/Users/tester"
+    assert cleaned["PATH"] == "/usr/local/bin:/usr/bin"
 
 
 def test_debug_route_reads_the_selected_modules_current_pid_on_each_click(tmp_path, monkeypatch):

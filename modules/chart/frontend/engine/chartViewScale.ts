@@ -68,8 +68,9 @@ export function clampWheelZoom(value: unknown): number {
   return Math.max(MIN_WHEEL_ZOOM, Math.min(MAX_WHEEL_ZOOM, numeric));
 }
 
-export function wheelZoomFactor(deltaY: number, deltaMode: number, sensitivity = DEFAULT_WHEEL_ZOOM): number {
-  return Math.exp(-deltaY * (deltaMode === 1 ? 0.05 : 0.0015) * clampWheelZoom(sensitivity));
+export function wheelZoomFactor(deltaY: number, deltaMode: number, sensitivity = DEFAULT_WHEEL_ZOOM, ctrlKey = false): number {
+  const unitScale = deltaMode === 1 ? 0.05 : ctrlKey ? 0.01 : 0.0015;
+  return Math.exp(-deltaY * unitScale * clampWheelZoom(sensitivity));
 }
 
 /** Lightweight Charts 5.3.0 internal logarithmic coordinate transform parameters. */
@@ -187,6 +188,8 @@ export interface WheelZoomInput {
   deltaX: number;
   deltaY: number;
   deltaMode: number;
+  /** True for trackpad pinch gestures (Chromium synthesizes Ctrl+wheel with small pixel deltaY). */
+  ctrlKey?: boolean;
   /** Chart setting `wheelZoomSensitivity` (0.1..3.0, default 1.0). */
   sensitivity?: number;
   /** Logical bar under the pointer; when provided with `anchorRatio`, zoom stays anchored under the pointer. */
@@ -225,11 +228,11 @@ export function clampNonNegativeScaleMargins(
 /** Compute the next logical range and target barSpacing for a wheel event, aligned with Lightweight Charts'
     `barSpacing = width / (to - from + 1)` and `fixLeftEdge` (`from >= 0`) so zooming is strictly monotonic. */
 export function computeWheelRange({
-  range, spacing, width, appliedBars, deltaX, deltaY, deltaMode, sensitivity = DEFAULT_WHEEL_ZOOM, anchor, anchorRatio,
+  range, spacing, width, appliedBars, deltaX, deltaY, deltaMode, ctrlKey = false, sensitivity = DEFAULT_WHEEL_ZOOM, anchor, anchorRatio,
 }: WheelZoomInput): WheelRangeState {
   const safeWidth = Math.max(1, width);
   const safeSpacing = Math.max(MIN_BAR_SPACING, spacing);
-  if (Math.abs(deltaX) > Math.abs(deltaY)) {
+  if (!ctrlKey && Math.abs(deltaX) > Math.abs(deltaY)) {
     const shift = deltaX / safeSpacing;
     const span = Math.max(0, range.to - range.from);
     const minFrom = Math.min(0, appliedBars - 1 + RIGHT_MARGIN - span);
@@ -239,7 +242,7 @@ export function computeWheelRange({
   }
   if (deltaY === 0) return { from: range.from, to: range.to, spacing: safeSpacing };
 
-  const factor = wheelZoomFactor(deltaY, deltaMode, sensitivity);
+  const factor = wheelZoomFactor(deltaY, deltaMode, sensitivity, ctrlKey);
   // Zooming out stops once every bar and the right margin fit (TradingView); then the left edge is the first bar.
   const fit = safeWidth / Math.max(1, appliedBars + RIGHT_MARGIN);
   const minSpacing = Math.max(MIN_BAR_SPACING, Math.min(safeSpacing, fit));

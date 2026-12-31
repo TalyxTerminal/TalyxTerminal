@@ -96,11 +96,13 @@ class _StagedImport:
 def _is_safe_folder_name(name: Any) -> bool:
     if not isinstance(name, str) or not name or name in (".", ".."):
         return False
-    if "/" in name or "\\" in name or ":" in name or "\x00" in name:
+    if "/" in name or "\\" in name or "\x00" in name:
         return False
-    if name.endswith((" ", ".")):
-        return False
-    return name.split(".", 1)[0].upper() not in WINDOWS_RESERVED_NAMES
+    if sys.platform == "win32":
+        if ":" in name or name.endswith((" ", ".")):
+            return False
+        return name.split(".", 1)[0].rstrip(" .").upper() not in WINDOWS_RESERVED_NAMES
+    return True
 
 
 def _validate_bundled_3m_spec(mod_name: str, meta: dict[str, Any]) -> dict[str, Any]:

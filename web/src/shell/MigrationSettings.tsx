@@ -6,7 +6,7 @@ import {
 import { platformRuntime } from "../kernel/runtime";
 import { t } from "./i18n";
 import { useDesktop } from "./shellChrome";
-import { workspaceFrameId, workspaceWindowCommand } from "./workspaceWindows";
+import { workspaceWindowCommand } from "./workspaceWindows";
 import {
   applyImportReadiness,
   buildSelectedExtrasMap,
@@ -611,24 +611,10 @@ export function MigrationGroup({
 
   const openLastReport = () => {
     window.dispatchEvent(new CustomEvent("talyx:settings-close"));
-    if (workspaceFrameId()) {
-      void workspaceWindowCommand({ kind: "home" })
-        .then(() => { window.parent.dispatchEvent(new CustomEvent("talyx:migration-report")); })
-        .catch(() => undefined);
-      return;
-    }
     window.dispatchEvent(new CustomEvent("talyx:migration-report"));
   };
 
   const openImportWizard = () => {
-    if (workspaceFrameId()) {
-      // Import may close open workspace iframes; host the wizard on the Home window so it survives frame teardown.
-      window.dispatchEvent(new CustomEvent("talyx:settings-close"));
-      void workspaceWindowCommand({ kind: "home" })
-        .then(() => { window.parent.dispatchEvent(new CustomEvent("talyx:migration-open-import")); })
-        .catch(() => undefined);
-      return;
-    }
     setImportOpen(true);
   };
 

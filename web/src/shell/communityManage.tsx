@@ -2,7 +2,7 @@ import { copyTextToClipboard } from "./clipboard";
 import { t } from "./i18n";
 import { useCallback, useEffect, useState } from "react";
 import {
-  TxAlert, TxButton, TxCheckbox, TxDetails, TxDialog, TxField, TxIcon, TxInput, TxSegmented, useTxToast,
+  isImeComposing, TxAlert, TxButton, TxCheckbox, TxDetails, TxDialog, TxField, TxIcon, TxInput, TxSegmented, useTxToast,
   type Platform,
 } from "@talyx/sdk";
 import { platformRuntime } from "../kernel/runtime";
@@ -300,9 +300,9 @@ export function InstallDialog({ open, onOpenChange, onInstalled, initialSource, 
       ]} />
       {tab === "local" ? <>
         <TxField label={t("Module folder or zip file")} error={error ?? undefined}>
-          <TxInput className="talyx-mono-input" spellCheck={false} autoFocus value={source} placeholder={t("D:\\modules\\my-module.zip")}
+          <TxInput className="talyx-mono-input" spellCheck={false} autoFocus value={source} placeholder={t("Path to module folder or .zip file")}
             onChange={event => setSource(event.target.value)}
-            onKeyDown={event => { if (event.key === "Enter" && source.trim() && !busy) void runInspect(source, warningAccepted ?? undefined); }} />
+            onKeyDown={event => { if (!isImeComposing(event) && event.key === "Enter" && source.trim() && !busy) void runInspect(source, warningAccepted ?? undefined); }} />
         </TxField>
         {canPick && <div className="cm-pick-row">
           <TxButton size="sm" disabled={busy} onClick={() => void pickLocal("file")}><TxIcon name="archive" />{t("Browse ZIP…")}</TxButton>
@@ -312,7 +312,7 @@ export function InstallDialog({ open, onOpenChange, onInstalled, initialSource, 
         hint={t("Resolves the latest published Release or strict semantic version tag (vX.Y.Z).")}>
         <TxInput className="talyx-mono-input" spellCheck={false} autoFocus value={source} placeholder="owner/repo" // i18n-ignore
           onChange={event => setSource(event.target.value)}
-          onKeyDown={event => { if (event.key === "Enter" && source.trim() && !busy) void runInspect(source, warningAccepted ?? undefined); }} />
+          onKeyDown={event => { if (!isImeComposing(event) && event.key === "Enter" && source.trim() && !busy) void runInspect(source, warningAccepted ?? undefined); }} />
       </TxField>}
     </div>}
 

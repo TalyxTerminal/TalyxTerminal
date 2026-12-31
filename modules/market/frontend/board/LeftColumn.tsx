@@ -212,7 +212,8 @@ function benchDisplay(x: BoardInstrument): { label: string; full: string } {
 
 export function LeftColumn({
   bench, chartH, current, onCurrent, chart, top, dist, children, detail,
-  benchTitle, breadthTotal, onSaveBenchmarks, loading = false,
+  benchTitle, breadthTotal, breadthScope, breadthSampleSize, breadthDegradedReason,
+  onSaveBenchmarks, loading = false,
 }: {
   bench: BoardInstrument[];
   chartH: number;
@@ -225,6 +226,9 @@ export function LeftColumn({
   detail?: ReactNode;
   benchTitle?: string;
   breadthTotal?: number;
+  breadthScope?: "full" | "sample";
+  breadthSampleSize?: number;
+  breadthDegradedReason?: string | null;
   onSaveBenchmarks?: (items: BoardInstrument[]) => Promise<void>;
   loading?: boolean;
 }) {
@@ -353,7 +357,15 @@ export function LeftColumn({
     <div className="mkb-breadth">
       <div className="mkb-breadth-head">
         <h3>{t("Market breadth")}</h3>
-        {breadthTotal != null && breadthTotal > 0 && <span className="mkb-num">{num(breadthTotal, 0)}</span>}
+        {breadthScope === "sample" ? (
+          (breadthSampleSize ?? breadthTotal ?? 0) > 0 && (
+            <span className="mkb-asof" title={breadthDegradedReason || undefined}>
+              {t("Sample {n}", { n: num(breadthSampleSize ?? breadthTotal ?? 0, 0) })}
+            </span>
+          )
+        ) : (
+          breadthTotal != null && breadthTotal > 0 && <span className="mkb-num">{num(breadthTotal, 0)}</span>
+        )}
       </div>
       {top && <div className="mkb-line">{top}</div>}
       {dist && <Spread buckets={dist.buckets} w={384} edges={dist.edges} ends={dist.ends} flat={dist.flat} />}

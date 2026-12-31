@@ -77,9 +77,13 @@ async function startTalyx(): Promise<void> {
     root.render(<CompatibilityFailure />);
     return;
   }
-  void followUpColor(platformRuntime().bridge, workspaceFrameId()).catch((error: unknown) => reportFrontendError("bootstrap", error));
-  void followTheme(platformRuntime().bridge, workspaceFrameId()).catch((error: unknown) => reportFrontendError("bootstrap", error));
-  void followLayoutScale(platformRuntime().bridge, workspaceFrameId()).catch((error: unknown) => reportFrontendError("bootstrap", error));
+  const frameId = workspaceFrameId();
+  void followUpColor(platformRuntime().bridge, frameId).catch((error: unknown) => reportFrontendError("bootstrap", error));
+  // Workspace frames follow their fixed workspace theme here; the top window dynamically follows the active workspace in WorkspaceWindows.
+  if (frameId) {
+    void followTheme(platformRuntime().bridge, frameId).catch((error: unknown) => reportFrontendError("bootstrap", error));
+  }
+  void followLayoutScale(platformRuntime().bridge, frameId).catch((error: unknown) => reportFrontendError("bootstrap", error));
   root.render(
     <StrictMode>
       <ApplicationErrorBoundary>

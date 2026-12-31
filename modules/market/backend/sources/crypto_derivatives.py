@@ -614,10 +614,18 @@ async def fetch_open_interest_history(
                     "limit": str(rows),
                 },
             )
-            raw = [
-                {"timestamp": int(ts), "openInterestAmount": float(oi), "openInterestValue": float(usd)}
-                for ts, oi, _ccy, usd in (answer.get("data") or [])
-            ]
+            raw = []
+            for ts, oi, ccy, usd in (answer.get("data") or []):
+                item: dict[str, Any] = {
+                    "timestamp": int(ts),
+                    "openInterestAmount": float(oi),
+                    "openInterestValue": float(usd),
+                }
+                if ccy not in (None, ""):
+                    ccy_val = float(ccy)
+                    if ccy_val > 0.0:
+                        item["openInterestBase"] = ccy_val
+                raw.append(item)
         else:
             raw = await source._call(
                 source_id,

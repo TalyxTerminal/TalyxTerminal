@@ -10,13 +10,18 @@ export {
 export { createViewUnavailable } from "./unavailable";
 export {
   TxAlert, TxButton, TxCheckbox, TxColorInput, TxDetails, TxDialog, TxDisclosure, TxEmpty, TxFailure, TxField, TxIconButton, TxInput,
-  TxKeyNumbers, txDelta, TxContextMenu, TxMenu, TxPanel, TxPopover, TxProgress, TxRoot, TxRow, TxSegmented, TxSelect, TxSheet, TxSkeleton,
+  TxKeyNumbers, txDelta, TxContextMenu, TxMenu, TxPanel, TxPopover, TxProgress, TxRoot, TxRow, TxSegmented, TxSheet, TxSkeleton,
   TxSlider, TxStateWord, TxStatus, TxSwitch, TxTable, TxTabs, TxTag, TxTd, TxTextarea, TxTh, TxToastProvider, TxTooltip, TxFieldLayout,
   TxTooltipProvider, useTxToast, TxSettingsGroup, TxSettingsNote, TxSettingsPage,
   type TxButtonProps, type TxCheckboxProps, type TxEmptyProps, type TxFieldProps, type TxIconButtonProps, type TxKeyNumber,
   type TxContextMenuProps, type TxInputProps, type TxColorInputProps, type TxMenuItem, type TxPopoverProps, type TxSearchProps, type TxSegmentedProps, type TxSheetProps, type TxSheetScope, type TxSliderProps, type TxSwitchProps,
   type TxTabsProps, type TxToastOptions, type TxOverlaySize, type TxDensity,
 } from "./components";
+export { TxSelect, type TxSelectChangeEvent, type TxSelectProps } from "./select";
+export {
+  isNestedOverlayOpen, shouldYieldEscapeToOverlayOrInput,
+  type OverlayKeyEvent, type OverlayQueryRoot,
+} from "./overlayGuard";
 export { TxPanelOverlayProvider, findPanelOverlayRoot } from "./overlay";
 export { TxSearch } from "./components";
 

@@ -437,9 +437,11 @@ def build_strategy_capabilities(
         "fields": list(SUPPORTED_MARKET_EXTRAS),
     }
     latency_control, spread_control = _build_control_capabilities(inst_list, inst_caps, run_cfg, terms_by_id=terms_by_id)
+    has_fundamentals_eligible = CAP.has_fundamentals_eligible(inst_caps)
     return {
         "schemaVersion": 1,
         "markets": markets or list(strategy_settings.MARKETS),
+        "hasFundamentalsEligible": has_fundamentals_eligible,
         "marketRules": market_rules,
         "admissionRules": CAP.strategy_admission_rules(),
         "codeCapabilities": code_caps,

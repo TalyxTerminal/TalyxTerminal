@@ -182,16 +182,22 @@ def project_parameters(directory, entry, code=None):
     """Read declarations in auxiliary files and an optional unsaved entry."""
     from pathlib import Path
 
+    from talyx_sdk.platform_files import is_os_metadata_name, resolve_within_root
+
     from .project_paths import EXCLUDED
 
     files = {}
     if directory:
-        root = Path(directory)
+        root = Path(directory).resolve()
         for path in root.rglob("*.py"):
             relative = path.relative_to(root)
-            if EXCLUDED.intersection(relative.parts) or path.resolve() != path:
+            if EXCLUDED.intersection(relative.parts) or any(is_os_metadata_name(part) for part in relative.parts):
                 continue
-            files[relative.as_posix()] = path.read_text(encoding="utf-8-sig")
+            try:
+                resolved = resolve_within_root(root, path)
+            except PermissionError:
+                continue
+            files[relative.as_posix()] = resolved.read_text(encoding="utf-8-sig")
     if code is not None:
         files[entry] = code
     parsed = read_project(files)

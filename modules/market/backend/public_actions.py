@@ -13,6 +13,7 @@ from .common import MarketError
 from .public_data import PublicData, columns, iso, local_day, make_series
 from .public_identity import fits, instant, offset
 from .research import KINDS
+from .research_parts.reader import effective_financials_scope
 from .routing import in_worker
 
 # Terms travel as a single RPC result (16 MiB frame including envelope).
@@ -557,8 +558,7 @@ class PublicActions(PublicData):
             meta_payload = {
                 "data": data_kind,
                 "pitMode": request.get("pitMode") if data_kind == "shares" else (request.get("pitMode") or "strict"),
-                "scope": request.get("scope")
-                or ("all" if any(str(m).startswith("raw:") for m in (request.get("metrics") or ())) else "standard"),
+                "scope": effective_financials_scope(request.get("scope"), request.get("metrics")),
                 "includeRevisions": bool(request.get("includeRevisions", False)),
                 "includePrior": bool(request.get("includePrior", False)),
                 "unmapped": page["unmapped"],
@@ -619,26 +619,45 @@ class PublicActions(PublicData):
     async def quotes(self, request):
         start = offset(request)
         symbols = request["symbols"][start : start + request.get("limit", 24)]
-        records = [
-            await self.record(s, environment=request.get("environment", "production"))
-            for s in symbols
-        ]
-        page = await self.market.quotes.current(
-            {
-                "instruments": records,
-                **{k: request[k] for k in ("basis", "environment") if k in request},
-            }
-        )
-        for item, record in zip(page["items"], records, strict=True):
-            item["symbol"] = self.spelling(record)
-            quote = item["quote"]
-            if quote is not None:
-                quote = item["quote"] = dict(quote)
-                quote["changePct"] = quote.pop("changePercent")
-                quote["fieldAsOf"] = {key: iso(t) for key, t in quote["fieldAsOf"].items()}
-        end = start + len(records)
+        env = request.get("environment", "production")
+        resolved: list[tuple[int, dict]] = []
+        out_items: list[dict | None] = [None] * len(symbols)
+        for idx, sym in enumerate(symbols):
+            try:
+                rec = await self.record(sym, environment=env)
+            except MarketError as err:
+                out_items[idx] = {
+                    "symbol": sym,
+                    "instrumentId": None,
+                    "quote": None,
+                    "problem": err.problem(),
+                }
+            else:
+                resolved.append((idx, rec))
+        if resolved:
+            records = [rec for _, rec in resolved]
+            page = await self.market.quotes.current(
+                {
+                    "instruments": records,
+                    **{k: request[k] for k in ("basis", "environment") if k in request},
+                }
+            )
+            received_at = page["receivedAt"]
+            for (idx, record), item in zip(resolved, page["items"], strict=True):
+                item["symbol"] = self.spelling(record)
+                quote = item["quote"]
+                if quote is not None:
+                    quote = item["quote"] = dict(quote)
+                    quote["changePct"] = quote.pop("changePercent")
+                    quote["fieldAsOf"] = {key: iso(t) for key, t in quote["fieldAsOf"].items()}
+                out_items[idx] = item
+        else:
+            from .common import now_ns
+
+            received_at = str(now_ns())
+        end = start + len(symbols)
         return {
-            **clocks(page, {"receivedAt", "asOf", "retryAt"}),
+            **clocks({"receivedAt": received_at, "items": out_items}, {"receivedAt", "asOf", "retryAt"}),
             "nextCursor": str(end) if end < len(request["symbols"]) else None,
         }
 

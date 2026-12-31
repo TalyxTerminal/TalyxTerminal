@@ -17,6 +17,7 @@ const PANEL_NOT_CAPTURABLE_PREFIX = "PanelNotCapturable: ";
 const workspaceListeners = new Set<(workspaceId: string) => void>();
 const exitListeners = new Set<(request: DesktopExitRequest) => void>();
 const windowStateListeners = new Set<(state: DesktopWindowState) => void>();
+const editActionListeners = new Set<(action: "undo" | "redo") => void>();
 
 function dispatchListeners<T>(
   listeners: Set<(payload: T) => void>,
@@ -51,11 +52,23 @@ ipcRenderer.on("talyx:window-state-changed", (_event, state: unknown) => {
 });
 
 ipcRenderer.on("talyx:open-settings", () => {
-  const visibleFrame = Array.from(
-    document.querySelectorAll<HTMLIFrameElement>("iframe[data-workspace-id]"),
-  ).find((frame) => frame.style.display !== "none");
-  const targetWindow = visibleFrame?.contentWindow ?? window;
-  targetWindow.dispatchEvent(new CustomEvent("talyx:settings", { detail: null }));
+  window.dispatchEvent(new CustomEvent("talyx:settings", { detail: null }));
+});
+
+ipcRenderer.on("talyx:edit-action", (_event, action: unknown) => {
+  if (action !== "undo" && action !== "redo") return;
+  dispatchListeners(editActionListeners, action, "edit-action");
+});
+
+window.addEventListener("talyx:check-app-translocation", () => {
+  void ipcRenderer
+    .invoke("talyx:app-translocation")
+    .then((status: unknown) => {
+      if (status && typeof status === "object" && (status as { translocated?: unknown }).translocated === true) {
+        window.dispatchEvent(new CustomEvent("talyx:app-translocation", { detail: status }));
+      }
+    })
+    .catch(() => undefined);
 });
 
 const platform: DesktopPlatform = process.platform === "darwin" ? "darwin" : "win32";
@@ -129,6 +142,14 @@ const api: TalyxDesktop = Object.freeze({
   openExternal: (url: string): Promise<void> => ipcRenderer.invoke("talyx:open-external", url),
   pickPath: (options: PathPickOptions): Promise<string | null> =>
     ipcRenderer.invoke("talyx:pick-path", options ?? {}),
+  performNativeEdit: (action: "undo" | "redo"): Promise<void> =>
+    ipcRenderer.invoke("talyx:native-edit", action),
+  onEditAction: (callback: (action: "undo" | "redo") => void): (() => void) => {
+    editActionListeners.add(callback);
+    return () => {
+      editActionListeners.delete(callback);
+    };
+  },
   requestExit: (): Promise<void> => ipcRenderer.invoke("talyx:request-exit"),
   installUpdate: (): Promise<void> => ipcRenderer.invoke("talyx:install-update"),
   confirmExit: (requestId: string): Promise<void> => ipcRenderer.invoke("talyx:confirm-exit", requestId),

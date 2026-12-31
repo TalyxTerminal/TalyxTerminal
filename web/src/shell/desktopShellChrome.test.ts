@@ -13,8 +13,10 @@ const fixture = `<style>html,body,#root{margin:0;width:100%;height:100%}</style>
   import { createRoot } from "react-dom/client";
   import { TxRoot } from "@talyx/sdk";
   import { ShellHomeBar, ShellTopBar } from "/src/shell/ShellTopBar.tsx";
+  import { PlatformSettingsDialog } from "/src/shell/PlatformControls.tsx";
+  import { HomeSurfaceActiveContext } from "/src/shell/workspaceWindows.tsx";
   import { UpdateNoticeView } from "/src/shell/UpdateNotice.tsx";
-  import { WorkspaceDragProxy } from "/src/shell/workspaceDragProxy.tsx";
+  import { ExperienceShellStyles } from "/src/shell/ExperienceShellStyles.tsx";
   import "/src/shell/PlatformUi.css";
 
   window.__copied = [];
@@ -22,6 +24,8 @@ const fixture = `<style>html,body,#root{margin:0;width:100%;height:100%}</style>
   window.__downloads = 0;
   window.__updatesOpened = 0;
   window.__workspaceClicks = 0;
+  window.__secretRecoverCalls = [];
+  window.__secretStatus = { healthy: true, problem: null, canReset: false };
 
   Object.defineProperty(navigator, "clipboard", {
     configurable: true,
@@ -44,6 +48,14 @@ const fixture = `<style>html,body,#root{margin:0;width:100%;height:100%}</style>
     platform: {
       "network.pac_problem": async () => false,
       "signals.status": async () => ({ configuredPort: 8752, boundPort: 8752, state: "listening", problem: null, hasEnabledWebhooks: false }),
+      "secrets.status": async () => window.__secretStatus,
+      "secrets.recover": async ({ action }) => {
+        window.__secretRecoverCalls.push(action);
+        window.__secretStatus = { healthy: true, problem: null };
+        return { healthy: true, problem: null, reloadedModules: ["market"] };
+      },
+      "settings.read": async () => ({ module: "platform", workspaceId: "global", values: {} }),
+      "migration.last_report": async () => ({ report: null }),
       "updates.read": async () => ({ current: "0.4.0", latest: null, checkedAt: null, problem: null, download: null, notes: null }),
       "updates.download": async () => { window.__downloads += 1; return {}; },
       "updates.open": async () => { window.__updatesOpened += 1; return {}; },
@@ -85,16 +97,49 @@ const fixture = `<style>html,body,#root{margin:0;width:100%;height:100%}</style>
     for (const cb of [...stateListeners]) cb(next);
   };
 
-  function IframeWorkspaceHost() {
-    const [frameEl, setFrameEl] = React.useState(null);
+  function OuterTopBarWorkspaceHost() {
     return React.createElement(React.Fragment, null,
-      React.createElement(WorkspaceDragProxy, { frame: frameEl }),
-      React.createElement("iframe", {
-        ref: setFrameEl,
-        "data-workspace-id": "ws-iframe-1",
-        src: "${fixturePath}?child=workspace",
-        style: { display: "block", width: "100%", height: "100%", border: 0 },
-      }),
+      React.createElement(PlatformSettingsDialog, { activeWorkspaceId: "ws-iframe-1", activeWorkspaceName: "Main" }),
+      React.createElement(HomeSurfaceActiveContext.Provider, { value: false },
+        React.createElement("div", { hidden: true },
+          React.createElement("div", { "data-screen": "home" },
+            React.createElement(ShellHomeBar, {
+              active: "home",
+              attention: [],
+              settingsAlert: false,
+              onNavigate: () => undefined,
+              onFault: () => undefined,
+            }),
+          ),
+        ),
+      ),
+      React.createElement("div", {
+        id: "talyx-layout-manager-candidate",
+        "data-screen": "workspace",
+        style: { height: "calc(100dvh / var(--tx-ui-scale, 1))", display: "flex", flexDirection: "column" },
+      },
+        React.createElement(ExperienceShellStyles),
+        React.createElement("div", { className: "product", style: { flex: 1, minHeight: 0, display: "flex", flexDirection: "column" } },
+          React.createElement(ShellTopBar, {
+            tabs: [{ id: "ws-iframe-1", name: "Main", running: false, aiWork: 0 }],
+            currentId: "ws-iframe-1",
+            attention: [],
+            settingsAlert: false,
+            onHome: () => undefined,
+            onCommunity: () => undefined,
+            onFault: () => undefined,
+            onSelectWorkspace: () => undefined,
+            onWorkspaceMenu: () => { window.__workspaceClicks += 1; },
+          }),
+          React.createElement("div", { style: { flex: 1, minHeight: 0, position: "relative" } },
+            React.createElement("iframe", {
+              "data-workspace-id": "ws-iframe-1",
+              src: "${fixturePath}?child=dock",
+              style: { display: "block", width: "100%", height: "100%", border: 0 },
+            }),
+          ),
+        ),
+      ),
     );
   }
 
@@ -114,9 +159,9 @@ const fixture = `<style>html,body,#root{margin:0;width:100%;height:100%}</style>
           onWorkspaceMenu: () => { window.top.__workspaceClicks += 1; },
         }),
       ));
-    } else if (mode === "iframe-workspace") {
+    } else if (mode === "outer-topbar-workspace") {
       root.render(React.createElement(TxRoot, null,
-        React.createElement(IframeWorkspaceHost),
+        React.createElement(OuterTopBarWorkspaceHost),
       ));
     } else if (mode === "home") {
       root.render(React.createElement(TxRoot, null,
@@ -134,8 +179,8 @@ const fixture = `<style>html,body,#root{margin:0;width:100%;height:100%}</style>
       ));
     }
   };
-  if (new URL(location.href).searchParams.get("child") === "workspace") {
-    window.__renderMode("workspace");
+  if (new URL(location.href).searchParams.get("child") === "dock") {
+    document.body.innerHTML = '<div data-talyx-panel="panel-1" style="width:100%;height:100%;background:#111"></div>';
   }
 </script>`;
 
@@ -162,6 +207,8 @@ describe("Desktop shell chrome and UpdateNotice installMode branches", () => {
           if (source === "../kernel/runtime" && (
             importer?.includes("UpdateNotice.tsx")
             || importer?.includes("PlatformControls.tsx")
+            || importer?.includes("MigrationSettings.tsx")
+            || importer?.includes("DeclaredSettings.tsx")
             || importer?.includes("shellChrome.ts")
           )) {
             return "\0desktop-chrome-runtime";
@@ -361,90 +408,89 @@ describe("Desktop shell chrome and UpdateNotice installMode branches", () => {
     expect(await page.evaluate(() => (window as unknown as { __downloads: number }).__downloads)).toBe(1);
   }, 180_000);
 
-  it("mirrors active workspace iframe top bar drag regions onto the top document and suspends for overlays", async () => {
+  it("lifts the 48px workspace topbar above the iframe with zero drag proxy, singleton SettingsDialog, and secret-store recovery", async () => {
     const page = await context.newPage();
     page.setDefaultTimeout(10_000);
     await page.goto(`${origin}${fixturePath}`, { waitUntil: "commit" });
     await page.waitForFunction(() => typeof (window as unknown as { __renderMode?: unknown }).__renderMode === "function", null, { timeout: 120_000 });
 
     await page.evaluate(() => {
-      const w = window as unknown as { __setDesktop: (p: string, c: unknown) => void; __renderMode: (m: string) => void };
+      const w = window as unknown as {
+        __setDesktop: (p: string, c: unknown) => void;
+        __renderMode: (m: string) => void;
+        __secretStatus: unknown;
+      };
+      w.__secretStatus = {
+        healthy: false,
+        problem: { code: "secret_store_failed", message: "The Windows credential store could not be read.", recoverable: true },
+        canReset: false,
+      };
       w.__setDesktop("win32", { maximized: false, fullScreen: false, insetLeftPx: 0 });
-      w.__renderMode("iframe-workspace");
+      w.__renderMode("outer-topbar-workspace");
     });
 
-    const dragBar = page.locator(".talyx-iframe-drag-bar");
-    await dragBar.waitFor({ state: "attached" });
-    const cutouts = page.locator(".talyx-iframe-drag-cutout");
-    await page.waitForFunction(() => document.querySelectorAll(".talyx-iframe-drag-cutout").length >= 3);
+    await page.locator("#talyx-layout-manager-candidate[data-screen='workspace'] .talyx-topbar[data-desktop='win32']").waitFor();
 
-    const proxyInfo = await page.evaluate(() => {
-      const bar = document.querySelector(".talyx-iframe-drag-bar") as HTMLElement;
-      const cs = getComputedStyle(bar);
-      const cutEls = Array.from(document.querySelectorAll<HTMLElement>(".talyx-iframe-drag-cutout"));
+    const layout = await page.evaluate(() => {
+      const header = document.querySelector("#talyx-layout-manager-candidate[data-screen='workspace'] .talyx-topbar") as HTMLElement;
+      const tab = header.querySelector(".talyx-ws-tab") as HTMLElement;
+      const iframe = document.querySelector("iframe[data-workspace-id='ws-iframe-1']") as HTMLIFrameElement;
+      const headerCs = getComputedStyle(header);
+      const tabCs = getComputedStyle(tab);
       return {
-        barRect: bar.getBoundingClientRect().toJSON(),
-        barAppRegion: cs.getPropertyValue("-webkit-app-region").trim(),
-        barPointerEvents: cs.pointerEvents,
-        cutouts: cutEls.map(el => ({
-          rect: el.getBoundingClientRect().toJSON(),
-          appRegion: getComputedStyle(el).getPropertyValue("-webkit-app-region").trim(),
-          pointerEvents: getComputedStyle(el).pointerEvents,
-        })),
+        proxyBars: document.querySelectorAll(".talyx-iframe-drag-bar, .talyx-iframe-drag-cutout").length,
+        candidateIdCount: document.querySelectorAll("#talyx-layout-manager-candidate").length,
+        headerRect: header.getBoundingClientRect().toJSON(),
+        iframeRect: iframe.getBoundingClientRect().toJSON(),
+        headerMarginBottom: headerCs.marginBottom,
+        headerAppRegion: headerCs.getPropertyValue("-webkit-app-region").trim(),
+        tabAppRegion: tabCs.getPropertyValue("-webkit-app-region").trim(),
       };
     });
-    expect(proxyInfo.barAppRegion).toBe("drag");
-    expect(proxyInfo.barPointerEvents).toBe("none");
-    expect(proxyInfo.barRect.height).toBe(48);
-    expect(proxyInfo.barRect.width).toBe(1280);
-    expect(proxyInfo.cutouts.every(item => item.appRegion === "no-drag" && item.pointerEvents === "none")).toBe(true);
-    // Unmaximized Windows window includes the 4px top resize cutout across the full width.
-    expect(proxyInfo.cutouts.some(item => item.rect.top === 0 && item.rect.height === 4 && item.rect.width >= 1278)).toBe(true);
+    expect(layout.proxyBars).toBe(0);
+    expect(layout.candidateIdCount).toBe(1);
+    expect(layout.headerRect.top).toBe(0);
+    expect(layout.headerRect.height).toBe(48);
+    expect(layout.headerMarginBottom).toBe("0px");
+    expect(layout.headerAppRegion).toBe("drag");
+    expect(layout.tabAppRegion).toBe("no-drag");
+    expect(layout.iframeRect.top).toBe(48);
+    expect(layout.iframeRect.height).toBe(752);
 
-    // Clicking the workspace tab inside the iframe passes right through the pointer-events:none cutout.
-    const frameLocator = page.frameLocator("iframe[data-workspace-id='ws-iframe-1']");
-    await frameLocator.locator(".talyx-ws-tab").click();
+    // Clicking the workspace tab in the outer topbar works directly.
+    await page.locator("#talyx-layout-manager-candidate[data-screen='workspace'] .talyx-ws-tab").click();
     expect(await page.evaluate(() => (window as unknown as { __workspaceClicks: number }).__workspaceClicks)).toBe(1);
 
-    // Maximizing removes the top 4px resize strip cutout automatically.
-    await page.evaluate(() => {
-      (window as unknown as { __pushChrome: (c: unknown) => void }).__pushChrome({ maximized: true, fullScreen: false, insetLeftPx: 0 });
-    });
-    await page.waitForFunction(() => {
-      const cuts = Array.from(document.querySelectorAll<HTMLElement>(".talyx-iframe-drag-cutout"));
-      return !cuts.some(el => {
-        const r = el.getBoundingClientRect();
-        return r.top === 0 && r.height === 4 && r.width >= 1278;
-      });
-    });
+    // Triggering Settings opens exactly ONE singleton SettingsDialog (even with hidden ShellHomeBar mounted).
+    await page.evaluate(() => window.dispatchEvent(new CustomEvent("talyx:settings", { detail: null })));
+    await page.getByRole("dialog", { name: "Settings" }).waitFor({ state: "visible" });
+    expect(await page.getByRole("dialog", { name: "Settings" }).count()).toBe(1);
 
-    // Opening a modal overlay inside the iframe immediately suspends the drag proxy; removing it restores it.
-    await page.evaluate(() => {
-      const iframe = document.querySelector<HTMLIFrameElement>("iframe[data-workspace-id='ws-iframe-1']")!;
-      const dlg = iframe.contentDocument!.createElement("div");
-      dlg.className = "tx-dialog-overlay";
-      dlg.style.cssText = "position:fixed;inset:0;z-index:50;";
-      iframe.contentDocument!.body.appendChild(dlg);
-    });
-    await page.waitForFunction(() => document.querySelectorAll(".talyx-iframe-drag-bar").length === 0);
+    // Secret-store recovery group on Windows (canReset: false) hides "Reset local vault…" while showing "Retry unlock".
+    const recovery = page.locator("[data-secret-store-recovery]");
+    await recovery.waitFor({ state: "visible" });
+    expect(await recovery.innerText()).toContain("The Windows credential store could not be read.");
+    expect(await recovery.getByRole("button", { name: "Retry unlock" }).count()).toBe(1);
+    expect(await recovery.getByRole("button", { name: "Reset local vault…" }).count()).toBe(0);
 
+    // On macOS (canReset: true), "Reset local vault…" is shown, opens the confirmation dialog, and calls secrets.recover.
     await page.evaluate(() => {
-      const iframe = document.querySelector<HTMLIFrameElement>("iframe[data-workspace-id='ws-iframe-1']")!;
-      iframe.contentDocument!.querySelector(".tx-dialog-overlay")?.remove();
+      const next = {
+        healthy: false,
+        problem: { code: "secret_store_failed", message: "The macOS login keychain is locked.", recoverable: true },
+        canReset: true,
+      };
+      (window as unknown as { __secretStatus: unknown }).__secretStatus = next;
+      window.dispatchEvent(new CustomEvent("talyx:secrets-status-changed", { detail: next }));
     });
-    await dragBar.waitFor({ state: "attached" });
-
-    // Opening a dialog in the top document (e.g. exit confirmation) also suspends the drag proxy.
-    await page.evaluate(() => {
-      const overlay = document.createElement("div");
-      overlay.className = "tx-dialog-overlay";
-      overlay.style.cssText = "position:fixed;inset:0;z-index:50;";
-      document.body.appendChild(overlay);
-    });
-    await page.waitForFunction(() => document.querySelectorAll(".talyx-iframe-drag-bar").length === 0);
-    await page.evaluate(() => {
-      document.querySelector(".tx-dialog-overlay")?.remove();
-    });
-    await dragBar.waitFor({ state: "attached" });
+    await recovery.getByRole("button", { name: "Reset local vault…" }).waitFor({ state: "visible" });
+    expect(await recovery.innerText()).toContain("The macOS login keychain is locked.");
+    await recovery.getByRole("button", { name: "Reset local vault…" }).click();
+    const confirmDialog = page.getByRole("dialog", { name: "Reset local credential store?" });
+    await confirmDialog.waitFor({ state: "visible" });
+    expect(await confirmDialog.innerText()).toContain("re-enter saved API keys");
+    await confirmDialog.getByRole("button", { name: "Reset credential store" }).click();
+    await page.waitForFunction(() => document.querySelectorAll("[data-secret-store-recovery]").length === 0);
+    expect(await page.evaluate(() => (window as unknown as { __secretRecoverCalls: string[] }).__secretRecoverCalls)).toEqual(["reset"]);
   }, 180_000);
 });

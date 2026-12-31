@@ -47,7 +47,7 @@ export function SymbolSearch({ ctx, panelId, mode, query, watchlistId }: { ctx: 
         { type: "display.update", patch: { scale: { ...scale, mode: "percent" } } }]);
       return;
     }
-    switchSymbol(ctx, panelId, instrument.instrumentId);
+    switchSymbol(ctx, panelId, instrument.instrumentId, instrument);
   };
   const watchlistTitle = targetSectionName ? t("Add to {section}", { section: targetSectionName }) : t("Add symbol");
   const watchlistPlaceholder = targetSectionName ? t("Add to {section}…", { section: targetSectionName }) : t("Add symbol");

@@ -79,7 +79,14 @@ export function isFieldVisible(
     case "ew_half_life": return caps.covariance && String(values.covariance ?? "ledoit_wolf") === "ew";
     case "min_return": return caps.minReturn;
     case "expected_returns": return caps.returns;
-    case "confidence": return caps.confidence;
+    case "confidence": {
+      if (!caps.confidence) return false;
+      const measure = String(values.risk_measure ?? DEFAULTS.risk_measure);
+      if (caps.measure && (measure === "cvar" || measure === "cdar")) return true;
+      const hasRiskCap = caps.riskCaps.length > 0 && String(values.risk_cap ?? "").trim() !== "";
+      const capMeasure = String(values.risk_cap_measure ?? DEFAULTS.risk_cap_measure);
+      return hasRiskCap && (capMeasure === "cvar" || capMeasure === "cdar");
+    }
     case "l1":
     case "l2": return caps.regularization;
     case "long_cap":

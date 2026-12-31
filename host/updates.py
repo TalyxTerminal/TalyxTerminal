@@ -41,7 +41,8 @@ import httpx
 from talyx_sdk.atomic import write_json_atomic, write_text_atomic
 from talyx_sdk.errors import ContractError
 from talyx_sdk.i18n import t
-from talyx_sdk.network import system_route
+from talyx_sdk.jobs import spawn_detached
+from talyx_sdk.network import NetworkConfigurationError, create_system_ssl_context, system_route
 
 from .module_packages import ALLOWED_GITHUB_HOSTS
 
@@ -92,7 +93,48 @@ def update_folder(data_dir: Path) -> Path:
     return data_dir / "platform" / "updates"
 
 
-def build_macos_install_command(url: str, sha256: str) -> str | None:
+def _detect_macos_app_bundle(root: Path = ROOT) -> Path | None:
+    """Return the enclosing ``.app`` bundle path when running from a packaged macOS app, else None."""
+    try:
+        resolved = root.resolve()
+    except OSError:
+        return None
+    for parent in (resolved, *resolved.parents):
+        if parent.name.endswith(".app") and (parent / "Contents").is_dir():
+            return parent
+    return None
+
+
+def _sanitize_proxy_for_curl(proxy_url: str | None) -> str | None:
+    """Return a credential-free proxy URL safe to pass to ``curl --proxy``, or None."""
+    if not isinstance(proxy_url, str):
+        return None
+    raw = proxy_url.strip()
+    if not raw or any(ch in raw for ch in ("\r", "\n", "\x00")) or any(ch.isspace() for ch in raw):
+        return None
+    parsed = urlsplit(raw)
+    if parsed.scheme.lower() not in {"http", "https", "socks5", "socks5h"}:
+        return None
+    if not parsed.hostname or parsed.username is not None or parsed.password is not None:
+        return None
+    return raw
+
+
+def macos_in_app_update_supported() -> bool:
+    """In-app DMG install on macOS requires both a signed build and Electron macOS install handoff support."""
+    return (
+        os.environ.get("TALYX_MAC_SIGNED") == "1"
+        and os.environ.get("TALYX_MAC_IN_APP_UPDATE") == "1"
+    )
+
+
+def build_macos_install_command(
+    url: str,
+    sha256: str,
+    *,
+    app_path: str | Path | None = None,
+    proxy_url: str | None = None,
+) -> str | None:
     """Build a deterministic SHA-256-verified macOS terminal install/update command for an official GitHub asset."""
     if not isinstance(url, str) or not isinstance(sha256, str):
         return None
@@ -106,26 +148,70 @@ def build_macos_install_command(url: str, sha256: str) -> str | None:
     digest = sha256.strip().lower()
     if not SHA256_HEX.match(digest):
         return None
+
+    clean_app: str | None = None
+    if app_path is not None:
+        candidate_app = str(app_path).strip()
+        if candidate_app and not any(ch in candidate_app for ch in ("\r", "\n", "\x00")):
+            clean_app = candidate_app
+    safe_proxy = _sanitize_proxy_for_curl(proxy_url)
+
+    extra_args: list[str] = []
+    if clean_app is not None:
+        app_arg_idx = 3 + len(extra_args)
+        extra_args.append(clean_app)
+        app_init = f'APP="${{TALYX_APP_PATH:-${app_arg_idx}}}"; '
+    else:
+        app_init = (
+            'APP="${TALYX_APP_PATH:-/Applications/TALYX.app}"; '
+            'if [ -z "${TALYX_APP_PATH:-}" ] && [ ! -e "$APP" ] && [ -e "$HOME/Applications/TALYX.app" ]; then '
+            'APP="$HOME/Applications/TALYX.app"; fi; '
+        )
+
+    if safe_proxy is not None:
+        proxy_arg_idx = 3 + len(extra_args)
+        extra_args.append(safe_proxy)
+        curl_cmd = f'curl -fsSL --proxy "${proxy_arg_idx}" "$1" -o "$DMG"; '
+    else:
+        curl_cmd = 'curl -fsSL "$1" -o "$DMG"; '
+
+    tail_args = " ".join([shlex.quote(raw_url), digest, *(shlex.quote(arg) for arg in extra_args)])
     return (
         "bash -c '"
         "set -euo pipefail; "
-        'APP="/Applications/TALYX.app"; '
+        f"{app_init}"
+        'APP_DIR="$(dirname "$APP")"; '
+        'case "$APP_DIR" in "$HOME"|"$HOME"/*) mkdir -p "$APP_DIR" 2>/dev/null || true ;; esac; '
+        'if [ ! -d "$APP_DIR" ] || [ ! -w "$APP_DIR" ] || { [ -e "$APP" ] && [ ! -w "$APP" ]; }; then '
+        'echo "No write permission for $APP_DIR. Re-run with sudo or set TALYX_APP_PATH=\\"$HOME/Applications/TALYX.app\\"." >&2; '
+        'exit 1; fi; '
+        'if pgrep -f "$APP/Contents/MacOS/" >/dev/null 2>&1; then '
+        'echo "TALYX is currently running at $APP. Quit TALYX first, then re-run this command." >&2; '
+        'exit 1; fi; '
         'TMP="$(mktemp -d)"; MNT="$TMP/mnt"; DMG="$TMP/TALYX-macOS-arm64.dmg"; '
         'STAGE_DIR=""; BACKUP=""; '
+        'detach_dmg() { '
+        '[ -d "$MNT" ] || return 0; '
+        'for _ in 1 2 3 4 5; do '
+        'if hdiutil detach "$MNT" -quiet 2>/dev/null; then return 0; fi; '
+        'sleep 1; '
+        'done; '
+        'hdiutil detach "$MNT" -force -quiet 2>/dev/null || true; '
+        '}; '
         'cleanup() { '
-        'hdiutil detach "$MNT" -quiet 2>/dev/null || true; '
+        'detach_dmg; '
         'if [ -n "$BACKUP" ] && [ -e "$BACKUP" ] && [ ! -e "$APP" ]; then mv "$BACKUP" "$APP" 2>/dev/null || true; fi; '
         'if [ -n "$STAGE_DIR" ]; then rm -rf "$STAGE_DIR" 2>/dev/null || true; fi; '
         'rm -rf "$TMP" 2>/dev/null || true; '
         '}; '
         'trap cleanup EXIT; '
-        'curl -fsSL "$1" -o "$DMG"; '
+        f"{curl_cmd}"
         'printf "%s  %s\\n" "$2" "$DMG" | shasum -a 256 -c -; '
         'mkdir -p "$MNT"; hdiutil attach "$DMG" -nobrowse -readonly -mountpoint "$MNT" -quiet; '
-        'STAGE_DIR="$(mktemp -d /Applications/.TALYX.update.XXXXXX)"; '
+        'STAGE_DIR="$(mktemp -d "$APP_DIR/.TALYX.update.XXXXXX")"; '
         'STAGE="$STAGE_DIR/TALYX.app"; BACKUP="$STAGE_DIR/TALYX.prev.app"; '
         'ditto "$MNT/TALYX.app" "$STAGE"; '
-        'hdiutil detach "$MNT" -quiet; '
+        'detach_dmg; '
         'xattr -cr "$STAGE"; '
         'codesign --verify --deep --strict "$STAGE"; '
         'if [ -e "$APP" ]; then mv "$APP" "$BACKUP"; fi; '
@@ -133,7 +219,7 @@ def build_macos_install_command(url: str, sha256: str) -> str | None:
         'if [ -e "$BACKUP" ] && [ ! -e "$APP" ]; then mv "$BACKUP" "$APP" || true; fi; '
         'exit 1; fi; '
         'rm -rf "$BACKUP"'
-        f"' _ {shlex.quote(raw_url)} {digest}"
+        f"' _ {tail_args}"
     )
 
 
@@ -188,7 +274,11 @@ class _UpdateTransport(httpx.AsyncBaseTransport):
         route = await asyncio.to_thread(system_route, str(request.url))
         key = (route.proxy, route.username, route.password)
         if key not in self.transports:
-            self.transports[key] = httpx.AsyncHTTPTransport(proxy=route.auth_url, trust_env=False)
+            self.transports[key] = httpx.AsyncHTTPTransport(
+                proxy=route.auth_url,
+                verify=create_system_ssl_context(),
+                trust_env=False,
+            )
         return await self.transports[key].handle_async_request(request)
 
     async def aclose(self):
@@ -391,12 +481,25 @@ class Updates:
                     downloadable = matched
                     size = matched["size"]
                 elif target_platform == "darwin":
-                    if os.environ.get("TALYX_MAC_SIGNED") == "1":
+                    if macos_in_app_update_supported():
                         install_mode = "in_app"
                         downloadable = matched
                         size = matched["size"]
                     else:
-                        cmd = build_macos_install_command(matched["url"], matched["sha256"])
+                        detected_app = _detect_macos_app_bundle() if sys.platform == "darwin" else None
+                        effective_proxy: str | None = None
+                        try:
+                            route = await asyncio.to_thread(system_route, matched["url"])
+                            if route.proxy and route.username is None and route.password is None:
+                                effective_proxy = route.remote_dns_address
+                        except NetworkConfigurationError:
+                            effective_proxy = None
+                        cmd = build_macos_install_command(
+                            matched["url"],
+                            matched["sha256"],
+                            app_path=detected_app,
+                            proxy_url=effective_proxy,
+                        )
                         if cmd is not None:
                             install_mode = "command"
                             install_command = cmd
@@ -428,7 +531,14 @@ class Updates:
         latest = self.state["latest"]
         if latest is None:
             raise ContractError("not_found", t("No newer version is known; check for one first."))
-        webbrowser.open(latest["url"])
+        url = str(latest["url"])
+        parsed = urlsplit(url)
+        if parsed.scheme not in ("http", "https"):
+            raise ContractError("invalid_input", t("Release URL must use http or https."))
+        if sys.platform == "darwin":
+            spawn_detached(["/usr/bin/open", url])
+            return
+        webbrowser.open(url)
 
     # ── downloading ─────────────────────────────────────────────────────
 

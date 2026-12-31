@@ -10,6 +10,7 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import itertools
+import os
 import re
 import shutil
 from collections.abc import AsyncIterator, Awaitable, Callable
@@ -21,6 +22,7 @@ from uuid import uuid4
 import orjson
 from talyx_sdk.errors import ContractError
 from talyx_sdk.i18n import t
+from talyx_sdk.platform_files import is_os_metadata_name
 from talyx_sdk.recycle import recycle_directory
 
 from .files import finish_before_cancel, write_atomic, write_json
@@ -308,7 +310,14 @@ class Workspaces:
                 return  # the user removed it: nothing to copy, the copy gets its own folder when first asked
             target = self._new_folder(name)
             try:
-                await finish_before_cancel(asyncio.to_thread(shutil.copytree, own, target))
+                await finish_before_cancel(
+                    asyncio.to_thread(
+                        shutil.copytree,
+                        own,
+                        target,
+                        ignore=lambda _d, names: {n for n in names if is_os_metadata_name(n)},
+                    )
+                )
             except BaseException:
                 if target.exists():
                     await finish_before_cancel(asyncio.to_thread(shutil.rmtree, target))
@@ -317,12 +326,22 @@ class Workspaces:
             self.folders[copy_id] = str(target)
             await self.persist()
 
+    @staticmethod
+    def _count_user_files(folder: Path) -> int:
+        total = 0
+        for _dirpath, dirnames, filenames in os.walk(folder, topdown=True, followlinks=False):
+            dirnames[:] = [name for name in dirnames if not is_os_metadata_name(name)]
+            for filename in filenames:
+                if not is_os_metadata_name(filename):
+                    total += 1
+        return total
+
     async def folder_preview(self, workspace_id: str) -> list[str]:
         """The folder deleting the workspace moves to the Recycle Bin: the one TALYX made for it."""
         own = self.own_folder(workspace_id)
         if own is None or not own.is_dir():
             return []
-        files = await asyncio.to_thread(lambda: sum(1 for item in own.rglob("*") if item.is_file()))
+        files = await asyncio.to_thread(self._count_user_files, own)
         if files == 0:
             return []
         if files == 1:

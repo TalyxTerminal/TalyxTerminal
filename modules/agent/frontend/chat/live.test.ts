@@ -176,3 +176,167 @@ it("humanizes non-file changes card labels while preserving file names and trans
     installLanguage("en", {});
   }
 });
+
+it("orders legacy thinking strictly before model prose when timestamps match and skips phantom empty model steps", () => {
+  const turn: Turn = {id:"t-legacy", createdAt:0, startedAt:0, finishedAt:10, state:"completed", conversationId:"chat",
+    workspaceId:"ws", text:"Hi", error:null, wake:{kind:"user"}, inbox:[]};
+  // Legacy persistence wrote model_<id> BEFORE thinking_<id> with identical startedAt and smaller orderKey.
+  const emptyModel: AgentCard = {id:"model_empty", type:"process_group", turnId:"t-legacy", title:"Composing response",
+    createdAt:1, updatedAt:1, orderKey:"0001", steps:[{id:"empty", title:"Model response", details:{text:""},
+      state:"running", startedAt:1, finishedAt:null, orderKey:"0001", createdAt:1, updatedAt:1}]};
+  const legacyModel: AgentCard = {id:"model_r1", type:"process_group", turnId:"t-legacy", title:"Composing response",
+    createdAt:5, updatedAt:6, orderKey:"0002", steps:[{id:"r1", title:"Model response", details:{text:"Checking market data..."},
+      state:"completed", startedAt:5, finishedAt:6, orderKey:"0002", createdAt:5, updatedAt:6}]};
+  const legacyThinking: AgentCard = {id:"thinking_r1", type:"thinking", turnId:"t-legacy", text:"First let me check.",
+    startedAt:5, finishedAt:5.8, createdAt:5, updatedAt:5.8, orderKey:"0003"};
+  const tool: AgentCard = {id:"process_t-legacy", type:"process_group", turnId:"t-legacy", title:"Working",
+    createdAt:6, updatedAt:7, orderKey:"0004", steps:[{id:"call1", title:"Quote", action:"market.quote", details:{},
+      state:"completed", startedAt:6, finishedAt:7, orderKey:"0004", createdAt:6, updatedAt:7}]};
+
+  const [work] = chatItems({turns:[turn], cards:[emptyModel, legacyModel, legacyThinking, tool]});
+  expect(work.kind).toBe("work");
+  if (work.kind === "work") {
+    expect(work.steps.map(s => [s.id, s.kind])).toEqual([
+      ["thinking_r1", "thinking"],
+      ["r1", "note"],
+      ["call1", "tool"],
+    ]);
+  }
+});
+
+it("keeps running model prose in work without bottom-bubble teleportation and promotes only completed non-tool replies", () => {
+  const activeTurn: Turn = {id:"t-stream", createdAt:0, startedAt:0, finishedAt:null, state:"running",
+    conversationId:"chat", workspaceId:"ws", text:"Hello", error:null, wake:{kind:"user"}, inbox:[]};
+  const thinkingRunning: AgentCard = {id:"thinking_r1", type:"thinking", turnId:"t-stream", text:"Thinking about greeting",
+    startedAt:1, finishedAt:null, createdAt:1, updatedAt:2, orderKey:"1", modelRunId:"r1"};
+
+  // Phase 1: thinking only -> single running work item with running thinking step.
+  const phase1 = chatItems({turns:[activeTurn], cards:[thinkingRunning]});
+  expect(phase1.map(i => i.kind)).toEqual(["work"]);
+  expect(phase1[0].kind === "work" && [phase1[0].running, phase1[0].steps[0].kind, phase1[0].steps[0].state]).toEqual([true, "thinking", "running"]);
+
+  // Phase 2a: text starts streaming (state="running", hasToolCalls=false) -> stays chronologically inside `work`
+  // as a live note rather than flashing as a bottom answer bubble that would teleport upward if tool calls follow.
+  const thinkingDone: AgentCard = {...thinkingRunning, finishedAt:3, updatedAt:3};
+  const streamingModel: AgentCard = {id:"model_r1", type:"process_group", turnId:"t-stream", title:"Composing response",
+    createdAt:3, updatedAt:4, orderKey:"2", steps:[{id:"r1", title:"Model response",
+      details:{text:"Hello! How can I help?", hasToolCalls:false, modelRunId:"r1"},
+      state:"running", startedAt:3, finishedAt:null, orderKey:"2", createdAt:3, updatedAt:4}]};
+  const phase2a = chatItems({turns:[activeTurn], cards:[thinkingDone, streamingModel]});
+  expect(phase2a.map(i => [i.kind, i.id])).toEqual([["work", "work_t-stream"]]);
+  expect(phase2a[0].kind === "work" && phase2a[0].running).toBe(true);
+  expect(phase2a[0].kind === "work" && phase2a[0].steps.map(s => [s.id, s.kind, s.note ?? false])).toEqual([
+    ["thinking_r1", "thinking", false],
+    ["r1", "note", true],
+  ]);
+
+  // Phase 2b: if tool_call_chunks arrive, prose remains in the exact same chronological `work` slot above the tool call.
+  const preToolModel: AgentCard = {...streamingModel, steps:[{...streamingModel.steps[0], details:{text:"Checking AAPL...", hasToolCalls:true, modelRunId:"r1"}, state:"completed", finishedAt:4}]};
+  const toolCall: AgentCard = {id:"process_t-stream", type:"process_group", turnId:"t-stream", title:"Working",
+    createdAt:4, updatedAt:5, orderKey:"3", steps:[{id:"tc1", title:"Quote AAPL", action:"market.quote",
+      details:{effects:["read"]}, state:"running", startedAt:4, finishedAt:null, orderKey:"3", createdAt:4, updatedAt:5}]};
+  const phase2b = chatItems({turns:[activeTurn], cards:[thinkingDone, preToolModel, toolCall]});
+  expect(phase2b.map(i => [i.kind, i.id])).toEqual([["work", "work_t-stream"]]);
+  expect(phase2b[0].kind === "work" && phase2b[0].steps.map(s => s.id)).toEqual(["thinking_r1", "r1", "tc1"]);
+
+  // Phase 2c: when a non-tool model call completes (state="completed", hasToolCalls=false) before the committed answer card,
+  // it promotes cleanly to `answer_<turnId>` and folds thinking above it.
+  const completedModel: AgentCard = {...streamingModel, steps:[{...streamingModel.steps[0], state:"completed", finishedAt:4.5}]};
+  const phase2c = chatItems({turns:[activeTurn], cards:[thinkingDone, completedModel]});
+  expect(phase2c.map(i => [i.kind, i.id])).toEqual([["work", "work_t-stream"], ["answer", "answer_t-stream"]]);
+  expect(phase2c[0].kind === "work" && [phase2c[0].running, phase2c[0].steps[0].seconds]).toEqual([false, 2]);
+  expect(phase2c[1].kind === "answer" && [phase2c[1].streaming, phase2c[1].text]).toEqual([true, "Hello! How can I help?"]);
+
+  // Phase 3: final committed answer replaces streaming draft under the exact same item id with zero duplicate model step.
+  const doneTurn: Turn = {...activeTurn, state:"completed", finishedAt:5};
+  const committedAnswer = {id:"answer_t-stream", type:"answer", role:"assistant", turnId:"t-stream",
+    text:"Hello! How can I help?", modelStepId:"r1", references:[], sources:[], view:null, attachments:[],
+    createdAt:5, updatedAt:5, orderKey:"3"} as unknown as AgentCard;
+  const phase3 = chatItems({turns:[doneTurn], cards:[thinkingDone, completedModel, committedAnswer]});
+  expect(phase3.map(i => [i.kind, i.id])).toEqual([["work", "work_t-stream"], ["answer", "answer_t-stream"]]);
+  expect(phase3[1].kind === "answer" && Boolean(phase3[1].streaming)).toBe(false);
+});
+
+it("keeps intro prose before tool calls inside work and never teleports round 2 work backwards across surface cards", () => {
+  const turn: Turn = {id:"t-multi", createdAt:0, startedAt:0, finishedAt:20, state:"completed",
+    conversationId:"chat", workspaceId:"ws", text:"Run backtest", error:null, wake:{kind:"user"}, inbox:[]};
+  const user: AgentCard = {id:"user_t-multi", type:"answer", role:"user", turnId:"t-multi", text:"Run backtest",
+    references:[], sources:[], view:null, attachments:[], createdAt:0, updatedAt:0, orderKey:"0"};
+  const think1: AgentCard = {id:"thinking_1", type:"thinking", turnId:"t-multi", text:"Round 1 reasoning",
+    startedAt:1, finishedAt:2, createdAt:1, updatedAt:2, orderKey:"1"};
+  const prose1: AgentCard = {id:"model_1", type:"process_group", turnId:"t-multi", title:"Composing response",
+    createdAt:2, updatedAt:3, orderKey:"2", steps:[{id:"m1", title:"Model response",
+      details:{text:"Running backtest now.", hasToolCalls:true}, state:"completed", startedAt:2, finishedAt:3, orderKey:"2", createdAt:2, updatedAt:3}]};
+  const approval = {id:"app_1", type:"approval", turnId:"t-multi", version:2, conversationId:"chat", childRunId:null,
+    toolCallId:"tc1", callId:"c1", action:"quant.run", input:{}, proposal:{risks:["write"]}, state:"allowed",
+    decision:"allow", reason:"", createdAt:4, updatedAt:5, orderKey:"4", expiresAt:null} as unknown as AgentCard;
+  const proc: AgentCard = {id:"process_t-multi", type:"process_group", turnId:"t-multi", title:"Working",
+    createdAt:6, updatedAt:15, orderKey:"6", steps:[
+      {id:"s1", title:"Run backtest", action:"quant.run", details:{effects:["write"]}, state:"completed", startedAt:6, finishedAt:8, orderKey:"6", createdAt:6, updatedAt:8},
+      {id:"s2", title:"Fetch metrics", action:"quant.metrics", details:{effects:["read"]}, state:"completed", startedAt:13, finishedAt:15, orderKey:"13", createdAt:13, updatedAt:15},
+    ]};
+  const summary: AgentCard = {id:"sum_1", type:"summary", turnId:"t-multi", title:"Momentum Backtest", subtitle:"1D",
+    keyNumbers:[{label:"Sharpe", value:"1.8", unit:"", direction:"up"}],
+    openTarget:{module:"quant", panelType:"backtest", objectId:"bt-1"}, createdAt:9, updatedAt:9, orderKey:"9"};
+  const think2: AgentCard = {id:"thinking_2", type:"thinking", turnId:"t-multi", text:"Round 2 reasoning",
+    startedAt:11, finishedAt:12, createdAt:11, updatedAt:12, orderKey:"11"};
+  const answer: AgentCard = {id:"answer_t-multi", type:"answer", role:"assistant", turnId:"t-multi", text:"Sharpe is 1.8.",
+    modelStepId:"m2", references:[], sources:[], view:null, attachments:[], createdAt:18, updatedAt:18, orderKey:"18"};
+  const changes: AgentCard = {id:"changes_t-multi", type:"changes", turnId:"t-multi", undone:false,
+    items:[{callId:"c1", objectId:"bt-1", label:"Momentum Backtest", kind:"created", reversible:true, openTarget:null}],
+    createdAt:5, updatedAt:19, orderKey:"5"};
+
+  const items = chatItems({turns:[turn], cards:[user, think1, prose1, approval, changes, proc, summary, think2, answer]});
+  expect(items.map(i => [i.kind, i.id])).toEqual([
+    ["user", "user_t-multi"],
+    ["work", "work_t-multi"],
+    ["approval", "app_1"],
+    ["work", "work_t-multi_1"],
+    ["result", "sum_1"],
+    ["work", "work_t-multi_2"],
+    ["answer", "answer_t-multi"],
+    ["changes", "changes_t-multi"],
+  ]);
+  const w0 = items[1], w1 = items[3], w2 = items[5];
+  expect(w0.kind === "work" && w0.steps.map(s => s.id)).toEqual(["thinking_1", "m1"]);
+  expect(w1.kind === "work" && w1.steps.map(s => s.id)).toEqual(["s1"]);
+  expect(w2.kind === "work" && w2.steps.map(s => s.id)).toEqual(["thinking_2", "s2"]);
+});
+
+it("deduplicates plan card modelStepId against streaming model card", () => {
+  const turn: Turn = {id:"t-plan", createdAt:0, startedAt:0, finishedAt:5, state:"completed",
+    conversationId:"chat", workspaceId:"ws", text:"Make a plan", error:null, wake:{kind:"user"}, inbox:[]};
+  const model: AgentCard = {id:"model_p1", type:"process_group", turnId:"t-plan", title:"Composing response",
+    createdAt:1, updatedAt:4, orderKey:"1", steps:[{id:"p1", title:"Model response", details:{text:"Step 1. Do X"},
+      state:"completed", startedAt:1, finishedAt:4, orderKey:"1", createdAt:1, updatedAt:4}]};
+  const plan: AgentCard = {id:"plan_t-plan", type:"plan", turnId:"t-plan", text:"Step 1. Do X (refined)", modelStepId:"p1",
+    state:"waiting", createdAt:5, updatedAt:5, orderKey:"2"};
+  const items = chatItems({turns:[turn], cards:[model, plan]});
+  expect(items.map(i => i.kind)).toEqual(["plan", "plan-ask"]);
+});
+
+it("does not split active work or clear running when non-rendered task/result cards exist and skips blank thinking", () => {
+  const turn: Turn = {id:"t-task", createdAt:0, startedAt:0, finishedAt:null, state:"running",
+    conversationId:"chat", workspaceId:"ws", text:"Run job", error:null, wake:{kind:"user"}, inbox:[]};
+  const blankThink: AgentCard = {id:"thinking_blank", type:"thinking", turnId:"t-task", text:"   \n",
+    startedAt:1, finishedAt:null, createdAt:1, updatedAt:1, orderKey:"1"};
+  const proc: AgentCard = {id:"process_t-task", type:"process_group", turnId:"t-task", title:"Working",
+    createdAt:2, updatedAt:8, orderKey:"2", steps:[
+      {id:"s1", title:"Start job", action:"quant.run", details:{effects:["write"]}, state:"completed", startedAt:2, finishedAt:3, orderKey:"2", createdAt:2, updatedAt:3},
+      {id:"s2", title:"Read output", action:"quant.read", details:{effects:["read"]}, state:"running", startedAt:7, finishedAt:null, orderKey:"7", createdAt:7, updatedAt:8},
+    ]};
+  const bgTask = {id:"task_c1", type:"task", turnId:"t-task", callId:"c1", state:"running", action:"quant.run",
+    op:null, title:"Backtest", task:{progress:"50%"}, result:null, summary:null, error:null, openTarget:null,
+    createdAt:4, updatedAt:5, orderKey:"4"} as unknown as AgentCard;
+  const bgResult = {id:"task_c2", type:"result", turnId:"t-task", callId:"c2", state:"completed", action:"quant.run",
+    op:null, title:"Backtest", result:{}, summary:null, error:null, openTarget:null,
+    createdAt:9, updatedAt:9, orderKey:"9"} as unknown as AgentCard;
+
+  const items = chatItems({turns:[turn], cards:[blankThink, proc, bgTask, bgResult]});
+  expect(items.length).toBe(1);
+  expect(items[0].kind).toBe("work");
+  if (items[0].kind === "work") {
+    expect(items[0].running).toBe(true);
+    expect(items[0].steps.map(s => s.id)).toEqual(["s1", "s2"]);
+  }
+});

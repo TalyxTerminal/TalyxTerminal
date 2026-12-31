@@ -22,10 +22,14 @@ from __future__ import annotations
 
 import asyncio
 import json
+import logging
 import time
 from typing import Any
 
+from talyx_sdk import ContractError
 from talyx_sdk.i18n import mark, t
+
+logger = logging.getLogger(__name__)
 
 from vocabulary.identity import normalize_timeframe, timeframe_nanoseconds
 from vocabulary.instruments import ASSET_CLASSES, MarketInstrument
@@ -591,9 +595,14 @@ class SourceAdmin:
         }
 
     def selection(self, market: str | None = None) -> list[dict]:
-        markets = [market] if market else ["US", "CN", "HK", "TW"]
+        market_upper = market.upper() if market else None
+        equity_markets = (
+            ["US", "CN", "HK", "TW"]
+            if market_upper is None
+            else ([] if market_upper in ("FX", "COIN") else [market])
+        )
         out = []
-        for name in markets:
+        for name in equity_markets:
             probe = {"identityVersion": 2, "venueId": name, "assetClass": "equity", "marketType": "spot"}
             for kind in MARKET_KINDS:
                 spans = (("daily", "1d"), ("intraday", "1m")) if kind == "bars" else ((None, None),)
@@ -608,19 +617,44 @@ class SourceAdmin:
                     if label:
                         item["timeframes"] = label
                     out.append(item)
+
+        extra_probes: list[tuple[str, str, dict[str, Any], tuple[tuple[str, str | None, str | None], ...]]] = [
+            (
+                "FX (fx)",
+                "FX",
+                {"identityVersion": 2, "venueId": "FX", "assetClass": "fx", "marketType": "spot"},
+                (("bars", "daily", "1d"), ("bars", "intraday", "1m"), ("quotes", None, None)),
+            ),
+            (
+                "FX (precious_metal)",
+                "FX",
+                {"identityVersion": 2, "venueId": "FX", "assetClass": "precious_metal", "marketType": "spot"},
+                (("bars", "daily", "1d"), ("bars", "intraday", "1m"), ("quotes", None, None)),
+            ),
+            (
+                "COIN",
+                "COIN",
+                {"identityVersion": 2, "venueId": "COIN", "assetClass": "crypto", "marketType": "spot"},
+                (("listings", None, None), ("market_cap", None, None)),
+            ),
+        ]
+        for label_market, probe_market, probe, specs in extra_probes:
+            if market_upper is not None and probe_market != market_upper:
+                continue
+            for kind, tf_label, tf in specs:
+                ranked = self.registry.rank(probe, kind, tf, history=kind not in ("listings", "quotes"))
+                if ranked:
+                    item = {
+                        "market": label_market,
+                        "kind": kind,
+                        "source": self.market.source_ref(ranked[0][0]),
+                        "reason": self.reason(ranked, probe, kind, tf),
+                    }
+                    if tf_label:
+                        item["timeframes"] = tf_label
+                    out.append(item)
+
         if not market:
-            extra_probes = [
-                ("FX", {"identityVersion": 2, "venueId": "FX", "assetClass": "fx", "marketType": "spot"}, ("bars",)),
-                ("COIN", {"identityVersion": 2, "venueId": "COIN", "assetClass": "crypto", "marketType": "spot"},
-                 ("listings", "market_cap")),
-            ]
-            for name, probe, kinds in extra_probes:
-                for kind in kinds:
-                    ranked = self.registry.rank(probe, kind, "1d" if kind == "bars" else None,
-                                                history=kind != "listings")
-                    if ranked:
-                        out.append({"market": name, "kind": kind, "source": self.market.source_ref(ranked[0][0]),
-                                    "reason": self.reason(ranked, probe, kind, "1d" if kind == "bars" else None)})
             for source_id, entry in sorted(self.registry.entries.items()):
                 if not self.registry.usable(entry) or not entry.coverage:
                     continue
@@ -722,7 +756,11 @@ class SourceAdmin:
         if include_status_detail:
             detail_key = getattr(entry.source, "status_detail_key", None)
             if detail_key:
-                detail = entry.source.status_detail(source_id)
+                try:
+                    detail = entry.source.status_detail(source_id)
+                except (MarketError, ContractError, OSError, RuntimeError, TimeoutError, ValueError) as exc:
+                    logger.warning("Failed to inspect status detail for source %s: %s", source_id, exc)
+                    detail = None
                 if detail is not None:
                     out[detail_key] = detail
         return out
@@ -837,7 +875,15 @@ class SourceAdmin:
     # ── tests ───────────────────────────────────────────────────────────────
 
     def _record_probe_error(self, source_id: str, entry, exc: BaseException) -> None:
-        """Record auth/plan/transport failures discovered by test/probe on the registry entry."""
+        """Record auth/plan/transport/timeout failures discovered by test/probe on the registry entry."""
+        if isinstance(exc, (asyncio.TimeoutError, TimeoutError)):
+            timeout_err = MarketError(
+                "source_unavailable",
+                t("No answer within 10 s"),
+                source_id=source_id,
+            )
+            self.registry.unreached(source_id, timeout_err)
+            return
         if not isinstance(exc, MarketError):
             return
         if exc.code == "unauthorized":
@@ -868,6 +914,9 @@ class SourceAdmin:
             return result
         entry.rejected = None
         entry.problem = None
+        prev_test = (self.last_tests.get(source_id) or {"tests": [{}]})["tests"][0]
+        if prev_test.get("unreachable") in TEST_PROBLEMS:
+            self.last_tests.pop(source_id, None)
         self.registry.reached(source_id)
         result["latencyMs"] = int((time.perf_counter() - started) * 1000)
         result["passed"] = 1
@@ -1094,7 +1143,12 @@ class SourceAdmin:
                 if r["kind"] == "bars" and _in_scope(r.get("scope") or {}, target.instrument)
                 for p in (r.get("periods") or ())
             ]
-            kind, period = min(matching_periods or bar_periods, key=lambda item: timeframe_nanoseconds(item[1]["timeframe"]))
+            pool = matching_periods or bar_periods
+            # Skip tick-synthesized periods (e.g. Dukascopy 1s synthesizedFrom="quotes") in conformance probes
+            # so write_source(op="test") probes native bar endpoints instead of timing out downloading 24h ticks.
+            native_pool = [item for item in pool if not item[1].get("synthesizedFrom")]
+            candidates = native_pool or pool
+            kind, period = min(candidates, key=lambda item: timeframe_nanoseconds(item[1]["timeframe"]))
             timeframe = period["timeframe"]
             step = timeframe_nanoseconds(timeframe)
             now = now_ns()

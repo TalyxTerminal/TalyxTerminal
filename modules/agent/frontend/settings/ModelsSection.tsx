@@ -62,6 +62,7 @@ function Models({ settings, client, refresh }: { settings: AgentSettings; client
           { id: "remove", label: models.length > 0 ? t("Remove connection (remove models first)") : t("Remove connection"), tone: "danger" as const, disabled: models.length > 0, onSelect: () => void removeConnection(connection) },
         ]} />
       </>}>
+        {connection.credential.locked && <TxSettingsNote tone="error">{connection.credential.problem?.message || t("System credential store is locked. Unlock it to use this connection.")}</TxSettingsNote>}
         {actions.error?.id === connection.id && <TxSettingsNote tone="error">{actions.error.text}</TxSettingsNote>}
         {!models.length && <TxSettingsNote>{t("No models from this connection yet.")}</TxSettingsNote>}
         {models.map(model => <ModelRow key={model.id} model={model} connection={connection} client={client}
@@ -84,7 +85,11 @@ function Models({ settings, client, refresh }: { settings: AgentSettings; client
 
 function connectionDetail(connection: ModelConnection): string {
   if (connection.kind === "local") return t("This computer · {url}", { url: connection.baseUrl });
-  const key = connection.credential.configured ? t("Key {mask}", { mask: connection.credential.mask ?? "••••" }) : t("No key");
+  const key = connection.credential.locked
+    ? t("Credential store locked")
+    : connection.credential.configured
+      ? t("Key {mask}", { mask: connection.credential.mask ?? "••••" })
+      : t("No key");
   return connection.kind === "relay" ? t("Relay · {protocol}-compatible · {url} · {key}", { protocol: connection.protocol === "anthropic" ? "Anthropic" : "OpenAI", url: connection.baseUrl, key }) : key;
 }
 
@@ -219,7 +224,7 @@ function useConnectionForm(choice: Choice, settings: AgentSettings, client: Agen
       {sites && <TxField label={t("Site")} hint={t("Keys from the China site and the international site are separate; use the one your key came from.")}>
         <TxSegmented label={t("Site")} value={site} options={sites.map(item => ({ value: item.id, label: item.name }))} onChange={setSite} />
       </TxField>}
-      <TxField label={t("API key")} hint={t("Stored in Windows Credential Manager. TALYX never shows it again.")}><TxInput type="password" autoComplete="off" autoFocus value={key} onChange={event => setKey(event.target.value)} /></TxField>
+      <TxField label={t("API key")} hint={t("Stored in your system's credential store. TALYX never shows it again.")}><TxInput type="password" autoComplete="off" autoFocus value={key} onChange={event => setKey(event.target.value)} /></TxField>
     </>}
     {kind === "local" && <>
       <TxField label={t("App")}><TxSegmented label={t("App")} value={local} options={[{ value: "ollama", label: t("Ollama") }, { value: "lmstudio", label: t("LM Studio") }]}

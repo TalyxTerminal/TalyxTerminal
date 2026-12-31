@@ -103,10 +103,19 @@ def build_sanitized_rustflags_list(
     *,
     extra_roots: Sequence[Path] = (),
 ) -> list[str]:
-    """Return individual rustc flag tokens with ordered ``--remap-path-prefix`` rules and Windows ``/PDBALTPATH``."""
+    """Return individual rustc flag tokens with ordered ``--remap-path-prefix`` rules and platform linker sanitization."""
     flags = [f"--remap-path-prefix={src}={dst}" for src, dst in _remap_pairs(repo_root, cargo_target_dir, extra_roots)]
     if os.name == "nt":
         flags.extend(("-C", "link-arg=/PDBALTPATH:%_PDB%"))
+    elif sys.platform == "darwin":
+        flags.extend(
+            (
+                "-C",
+                "link-arg=-Wl,-install_name,@rpath/_talyx_quant_engine.so",
+                "-C",
+                f"link-arg=-Wl,-oso_prefix,{cargo_target_dir.resolve()}/",
+            )
+        )
     return flags
 
 
@@ -150,8 +159,15 @@ def verify_sanitized_binary(
     violations: list[str] = []
     for name in sorted(names):
         for enc_label, needle in (("utf8", name.encode("utf-8")), ("utf16le", name.encode("utf-16-le"))):
-            if re.search(re.escape(needle), data, re.I):
-                violations.append(f"{binary_path.name}: leaked private string ({enc_label}): {name}")
+            match = re.search(re.escape(needle), data, re.I)
+            if match:
+                start = max(0, match.start() - 24)
+                end = min(len(data), match.end() + 72)
+                snippet = data[start:end].decode("utf-8" if enc_label == "utf8" else "utf-16-le", errors="replace")
+                snippet = "".join(ch if 32 <= ord(ch) < 127 else " " for ch in snippet).strip()
+                violations.append(
+                    f"{binary_path.name}: leaked private string ({enc_label}): {name} [near: {snippet[:120]}]"
+                )
     return violations
 
 
@@ -209,6 +225,11 @@ def build_engine(
     env["TMP"] = str(temp_dir)
     env.pop("RUSTFLAGS", None)
     env["CARGO_ENCODED_RUSTFLAGS"] = build_sanitized_encoded_rustflags(repo, target_dir, extra_roots=extra_roots)
+    if sys.platform == "darwin":
+        c_remaps = " ".join(f"-ffile-prefix-map={src}={dst}" for src, dst in _remap_pairs(repo, target_dir, extra_roots))
+        for var in ("CFLAGS", "CXXFLAGS"):
+            existing = env.get(var, "").strip()
+            env[var] = f"{existing} {c_remaps}".strip()
     cargo_bin = str(cargo.parent)
     if cargo_bin not in env.get("PATH", "").split(os.pathsep):
         env["PATH"] = f"{cargo_bin}{os.pathsep}{env.get('PATH', '')}"
@@ -226,6 +247,8 @@ def build_engine(
 
     out_dir = (dest_dir or (repo / NATIVE_ENGINE_REL)).resolve()
     out_path = _atomic_copy(compiled, out_dir / expected_binary_name(py))
+    if sys.platform == "darwin" and shutil.which("strip"):
+        subprocess.run(["strip", "-x", str(out_path)], check=True)
 
     if verify_sanitized:
         leaks = verify_sanitized_binary(out_path, repo, extra_roots=extra_roots)

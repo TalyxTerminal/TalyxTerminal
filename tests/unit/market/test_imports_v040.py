@@ -403,12 +403,12 @@ def test_large_100mb_space_delimited_file_fast_preview_and_bounded_streaming_imp
     async def scenario():
         market = Market(None, tmp_path / "market", sources=[])
         large_file = tmp_path / "EURUSD_S1.txt"
-        target_rows = 1_850_000  # ~100.5 MB (each row ~57 bytes)
+        target_rows = 1_900_000  # >= 100 MB on both LF (POSIX) and CRLF (Windows)
 
         try:
-            # Generate ~104 MB MT5/Tickstory-style space-delimited 1s bar file quickly (~21 days)
+            # Generate >= 100 MB MT5/Tickstory-style space-delimited 1s bar file quickly (~22 days)
             header = "<DATE> <TIME> <OPEN> <HIGH> <LOW> <CLOSE> <TICKVOL> <VOL> <SPREAD>\n"
-            with large_file.open("w", encoding="utf-8", buffering=4 * 1024 * 1024) as fh:
+            with large_file.open("w", encoding="utf-8", newline="\n", buffering=4 * 1024 * 1024) as fh:
                 fh.write(header)
                 rows_written = 0
                 day = 1

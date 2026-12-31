@@ -759,3 +759,177 @@ def test_freeze_shares_rejects_non_pit_in_strict_mode_and_raw_filter_guards(tmp_
     assert ds.by_id["US:BABA"].reporting_currency == "CNY"
     cur = FundamentalsCursor(ds)
     assert math.isclose(cur.raw("BABA", "custom_q", _ts(2024, 5, 10)), 42.0, rel_tol=1e-12)
+
+
+def test_raw_financial_short_name_resolution_end_to_end_and_ambiguity_guard(tmp_path: Path):
+    """Short raw metric names resolve identically in Market reader + Quant dataset and reject ambiguity."""
+    from modules.market.backend.app import Market
+    from modules.market.backend.financials_norm import CANONICAL_VERSION
+
+    async def scenario():
+        market = Market(None, tmp_path / "mkt_q_raw", sources=[])
+        try:
+            aapl_id = market.identity.upsert_listings(
+                "US",
+                [{"code": "AAPL", "name": "Apple", "assetClass": "equity", "currency": "USD", "calendarId": "XNYS"}],
+                source="test",
+            )[0]
+            cn_id = market.identity.upsert_listings(
+                "CN",
+                [{"code": "600519.SH", "name": "Moutai", "assetClass": "equity", "currency": "CNY", "calendarId": "XSHG"}],
+                source="test",
+            )[0]
+            p_end = str(_ts(2024, 3, 31))
+            k_at = str(_ts(2024, 5, 1))
+            market.research.write_financials(
+                aapl_id,
+                {
+                    "source": "sec",
+                    "pointInTime": True,
+                    "filingDateMode": "strict",
+                    "canonicalVersion": CANONICAL_VERSION,
+                    "rows": [
+                        {"metric": "revenue_ttm", "periodEnd": p_end, "periodKind": "TTM", "value": "380000000000", "unit": "USD", "currency": "USD", "knownAt": k_at, "scope": "standard"},
+                        {"metric": "raw:sec:us-gaap:DeferredRevenue", "periodEnd": p_end, "periodKind": "MRQ", "value": "8200000000", "unit": "USD", "currency": "USD", "knownAt": k_at, "scope": "raw"},
+                    ],
+                },
+                source="sec",
+            )
+            market.research.write_financials(
+                cn_id,
+                {
+                    "source": "baostock",
+                    "pointInTime": True,
+                    "filingDateMode": "strict",
+                    "canonicalVersion": CANONICAL_VERSION,
+                    "rows": [
+                        {"metric": "revenue_ttm", "periodEnd": p_end, "periodKind": "TTM", "value": "150000000000", "unit": "CNY", "currency": "CNY", "knownAt": k_at, "scope": "standard"},
+                        {"metric": "raw:baostock:profit:netProfit", "periodEnd": p_end, "periodKind": "FQ", "value": "24000000000", "unit": "CNY", "currency": "CNY", "knownAt": k_at, "scope": "raw"},
+                    ],
+                },
+                source="baostock",
+            )
+
+            # End-to-end: Market read_research(format="file") with bare short names -> Quant build_fundamentals_dataset
+            us_resp = await market.public.research({
+                "data": "financials",
+                "symbols": [aapl_id],
+                "scope": "all",
+                "metrics": ["revenue_ttm", "DeferredRevenue"],
+                "format": "file",
+                "fill": "none",
+            })
+            us_tbl = pq.read_table(us_resp["file"]["path"])
+            us_ds = build_fundamentals_dataset(
+                financials_table=us_tbl,
+                info={
+                    "instruments": [{"instrumentId": aapl_id, "column": "AAPL", "symbol": "AAPL", "currency": "USD"}],
+                    "extras": {"financials": {"rawSpecs": [
+                        {"alias": "deferred_rev", "metric": "DeferredRevenue"},
+                        {"alias": "deferred_exact", "metric": "raw:sec:us-gaap:DeferredRevenue"},
+                    ]}},
+                },
+            )
+            us_cur = FundamentalsCursor(us_ds)
+            assert math.isclose(us_cur.raw("AAPL", "deferred_rev", _ts(2024, 5, 10)), 8.2e9, rel_tol=1e-12)
+            assert math.isclose(us_cur.raw("AAPL", "deferred_exact", _ts(2024, 5, 10)), 8.2e9, rel_tol=1e-12)
+
+            cn_resp = await market.public.research({
+                "data": "financials",
+                "symbols": [cn_id],
+                "scope": "all",
+                "metrics": ["revenue_ttm", "netProfit"],
+                "format": "file",
+                "fill": "none",
+            })
+            cn_tbl = pq.read_table(cn_resp["file"]["path"])
+            cn_ds = build_fundamentals_dataset(
+                financials_table=cn_tbl,
+                info={
+                    "instruments": [{"instrumentId": cn_id, "column": "600519.SH", "symbol": "600519.SH", "currency": "CNY"}],
+                    "extras": {"financials": {"rawSpecs": [{"alias": "np", "metric": "netProfit"}]}},
+                },
+            )
+            cn_cur = FundamentalsCursor(cn_ds)
+            assert math.isclose(cn_cur.raw("600519.SH", "np", _ts(2024, 5, 10)), 2.4e10, rel_tol=1e-12)
+        finally:
+            await market.close()
+
+    asyncio.run(scenario())
+
+    # Quant dataset rejects ambiguous short names on one instrument instead of silently merging two concepts
+    amb_tbl = pa.table({
+        "instrumentId": ["US:MIX", "US:MIX"],
+        "sourceId": ["sec", "sec"],
+        "metric": ["raw:sec:us-gaap:DeferredRevenue", "raw:sec:ifrs-full:DeferredRevenue"],
+        "periodEnd": [_ts(2024, 3, 31), _ts(2024, 3, 31)],
+        "periodKind": ["MRQ", "MRQ"],
+        "value": [100.0, 200.0],
+        "unit": ["USD", "USD"],
+        "currency": ["USD", "USD"],
+        "knownAt": [_ts(2024, 5, 1), _ts(2024, 5, 1)],
+        "revision": [0, 0],
+        "scope": ["raw", "raw"],
+    })
+    amb_info = {
+        "instruments": [{"instrumentId": "US:MIX", "column": "MIX", "symbol": "MIX", "currency": "USD"}],
+        "extras": {"financials": {"rawSpecs": [{"alias": "def_rev", "metric": "DeferredRevenue"}]}},
+    }
+    with pytest.raises(ContractError) as exc:
+        build_fundamentals_dataset(financials_table=amb_tbl, info=amb_info)
+    assert exc.value.code == "ambiguous"
+    assert "raw:sec:us-gaap:DeferredRevenue" in exc.value.message
+    assert "raw:sec:ifrs-full:DeferredRevenue" in exc.value.message
+
+    # Explicit source filter disambiguates when two sources carry the same concept short name
+    multi_src_tbl = pa.table({
+        "instrumentId": ["US:MIX", "US:MIX"],
+        "sourceId": ["sec", "sharadar"],
+        "metric": ["raw:sec:us-gaap:DeferredRevenue", "raw:sharadar:deferredrevenue"],
+        "periodEnd": [_ts(2024, 3, 31), _ts(2024, 3, 31)],
+        "periodKind": ["MRQ", "MRQ"],
+        "value": [100.0, 250.0],
+        "unit": ["USD", "USD"],
+        "currency": ["USD", "USD"],
+        "knownAt": [_ts(2024, 5, 1), _ts(2024, 5, 1)],
+        "revision": [0, 0],
+        "scope": ["raw", "raw"],
+    })
+    ds_src = build_fundamentals_dataset(
+        financials_table=multi_src_tbl,
+        info={
+            "instruments": [{"instrumentId": "US:MIX", "column": "MIX", "symbol": "MIX", "currency": "USD"}],
+            "extras": {"financials": {"rawSpecs": [
+                {"alias": "def_sh", "metric": "DeferredRevenue", "source": "sharadar"},
+            ]}},
+        },
+    )
+    assert math.isclose(FundamentalsCursor(ds_src).raw("MIX", "def_sh", _ts(2024, 5, 10)), 250.0, rel_tol=1e-12)
+
+    # Filtering by source/periodKind must not inherit is_raw from rows excluded by the filter
+    mixed_scope_tbl = pa.table({
+        "instrumentId": ["US:MIX", "US:MIX"],
+        "sourceId": ["sec", "sharadar"],
+        "metric": ["vendor:DeferredRevenue", "vendor:DeferredRevenue"],
+        "periodEnd": [_ts(2024, 3, 31), _ts(2024, 3, 31)],
+        "periodKind": ["MRQ", "MRQ"],
+        "value": [111.0, 222.0],
+        "unit": ["USD", "USD"],
+        "currency": ["USD", "USD"],
+        "knownAt": [_ts(2024, 5, 1), _ts(2024, 5, 1)],
+        "revision": [0, 0],
+        "scope": ["standard", "raw"],
+    })
+    ds_filtered = build_fundamentals_dataset(
+        financials_table=mixed_scope_tbl,
+        info={
+            "instruments": [{"instrumentId": "US:MIX", "column": "MIX", "symbol": "MIX", "currency": "USD"}],
+            "extras": {"financials": {"rawSpecs": [
+                {"alias": "def_sec", "metric": "DeferredRevenue", "source": "sec"},
+                {"alias": "def_sh", "metric": "DeferredRevenue", "source": "sharadar"},
+            ]}},
+        },
+    )
+    cur_f = FundamentalsCursor(ds_filtered)
+    assert math.isnan(cur_f.raw("MIX", "def_sec", _ts(2024, 5, 10)))
+    assert math.isclose(cur_f.raw("MIX", "def_sh", _ts(2024, 5, 10)), 222.0, rel_tol=1e-12)

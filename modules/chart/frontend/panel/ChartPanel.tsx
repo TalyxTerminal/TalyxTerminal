@@ -1,8 +1,8 @@
-﻿import { t } from "../i18n";
+import { t } from "../i18n";
 /* A Chart panel is one TradingView layout: one top bar, the drawing toolbar on the left, the charts edge to edge, the
    right rail, the bottom bar; separators are 1px lines. The one overlay a panel has open is rendered here. */
 import { useEffect, useMemo, useRef, useState, type KeyboardEvent, type MouseEvent as ReactMouseEvent, type PointerEvent as ReactPointerEvent } from "react";
-import { TxButton, type ModuleContext } from "@talyx/sdk";
+import { isImeComposing, TxButton, type ModuleContext } from "@talyx/sdk";
 import { chartEntry, openOverlay, refreshCatalog, registerChartNavigator, registerPanelCommander, setLayout, setUi, store, undo, useStore, chartAction } from "../store";
 import { executeChartNavigation, executePanelCommand } from "./panelCommands";
 import { ChartCell } from "../chart/ChartCell";
@@ -38,6 +38,32 @@ import { ChartMenu, type ChartMenuAt } from "./ChartMenu";
 
 const SHORTCUT_TOOLS = Object.fromEntries(Object.entries(TOOL_SHORTCUTS).map(([tool, keys]) => [keys!.toLowerCase(), tool as OverlayType]));
 
+/** Resolve a drawing tool shortcut key, using physical `event.code` for Option/Alt chords so macOS dead-keys/diacritics work. */
+export function resolveDrawingShortcutKey(event: Pick<KeyboardEvent, "altKey" | "shiftKey" | "key" | "code">): string {
+  const codeMatch = event.altKey && typeof event.code === "string" ? /^Key([A-Z])$/.exec(event.code) : null;
+  const letter = codeMatch ? codeMatch[1].toLowerCase() : event.key.toLowerCase();
+  return `${event.altKey ? "alt+" : ""}${event.shiftKey ? "shift+" : ""}${letter}`;
+}
+
+/** Attach scoped `talyx:edit-action` Undo/Redo handling to one Chart panel root so side-by-side panels stay isolated
+    and Monaco / native inputs inside the panel keep their own edit stack. */
+export function attachChartPanelEditAction(
+  element: HTMLElement,
+  onUndoRedo: (redo: boolean) => void,
+): () => void {
+  const onEditAction = (rawEvent: Event) => {
+    if (rawEvent.defaultPrevented) return;
+    const detail = (rawEvent as CustomEvent<{ action?: string }>).detail;
+    if (detail?.action !== "undo" && detail?.action !== "redo") return;
+    const target = rawEvent.target as HTMLElement | null;
+    if (target?.closest?.("input, textarea, [contenteditable], .monaco-editor, [role=dialog], [role=menu]")) return;
+    rawEvent.preventDefault();
+    onUndoRedo(detail.action === "redo");
+  };
+  element.addEventListener("talyx:edit-action", onEditAction);
+  return () => element.removeEventListener("talyx:edit-action", onEditAction);
+}
+
 /** Format the active chart's instrument open target key, preserving non-default priceBasis and importId. */
 export function instrumentOpenTargetKey(document: Pick<ChartDocument, "instrument" | "series">): string {
   const basis = document.series.priceBasis && document.series.priceBasis !== "last"
@@ -49,6 +75,7 @@ export function instrumentOpenTargetKey(document: Pick<ChartDocument, "instrumen
 
 export function ChartPanel({ ctx, panelId }: { ctx: ModuleContext; panelId: string }) {
   const layout = useStore(state => state.layouts[panelId]);
+  const panelRef = useRef<HTMLDivElement>(null);
   const bindings = useRef(new Map<string, ChartBinding>()).current;
   const wheelZoomRef = useRef(DEFAULT_WHEEL_ZOOM);
   const current = useRef(layout);
@@ -113,6 +140,20 @@ export function ChartPanel({ ctx, panelId }: { ctx: ModuleContext; panelId: stri
     wheelZoomRef.current = value;
     for (const binding of bindings.values()) binding.setWheelZoom(value);
   }), [ctx, bindings]);
+  // Isolated menu Undo/Redo: only the focused Chart panel consumes `talyx:edit-action` for its own canvas,
+  // yielding to Monaco editors and native inputs inside the panel.
+  useEffect(() => {
+    const el = panelRef.current;
+    if (!el) return;
+    return attachChartPanelEditAction(el, redo => {
+      const active = current.current?.active;
+      if (!active) return;
+      const activeChart = chartEntry(active)?.chart;
+      if (activeChart && (redo ? activeChart.canRedo : activeChart.canUndo)) {
+        void chartAction(active, () => undo(ctx, active, redo));
+      }
+    });
+  }, [ctx]);
   // The current view: the active chart's symbol, timeframe, panel layout and visible range; refreshed before Agent reads it.
   useEffect(() => {
     if (!document || !layout) return;
@@ -162,11 +203,12 @@ export function ChartPanel({ ctx, panelId }: { ctx: ModuleContext; panelId: stri
 
   // TradingView's keys on the chart: typing opens symbol search; Ctrl+Z / Ctrl+Y / Ctrl+Shift+Z; Alt+Shift+Right jumps to latest; Alt+letter arms a drawing tool; Esc disarms.
   const onKey = (event: KeyboardEvent) => {
+    if (isImeComposing(event)) return;
     const target = event.target as HTMLElement;
-    if (target.closest("input, textarea, [contenteditable], [role=dialog], [role=menu]")) return;
+    if (target.closest("input, textarea, [contenteditable], .monaco-editor, [role=dialog], [role=menu]")) return;
     const active = current.current.active;
     const lowerKey = event.key.toLowerCase();
-    const keys = `${event.altKey ? "alt+" : ""}${event.shiftKey ? "shift+" : ""}${lowerKey}`;
+    const keys = resolveDrawingShortcutKey(event);
     if ((event.ctrlKey || event.metaKey) && (lowerKey === "z" || lowerKey === "y")) {
       event.preventDefault();
       const redo = lowerKey === "y" || event.shiftKey;
@@ -298,7 +340,7 @@ export function ChartPanel({ ctx, panelId }: { ctx: ModuleContext; panelId: stri
     });
   };
 
-  return <div className="chart-panel" onKeyDown={onKey}>
+  return <div ref={panelRef} className="chart-panel" data-talyx-edit-target="" onKeyDown={onKey}>
     <TopBar ctx={ctx} panelId={panelId} chartId={layout.active} binding={() => bindings.get(current.current.active)} />
     {workspaceError && <p className="chart-alert-error chart-panel-note" role="alert">{t("Watchlists, alerts and indicators are unavailable:")} {workspaceError}</p>}
     {!workspaceError && catalogError && <div className="chart-alert-error chart-panel-note chart-panel-note-row" role="alert">

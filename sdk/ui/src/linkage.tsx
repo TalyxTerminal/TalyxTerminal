@@ -69,6 +69,8 @@ export interface PathPickOptions {
   defaultName?: string;
   defaultExtension?: string;
   initialDir?: string;
+  /** On macOS, allow selecting or navigating into .app / package bundles when picking files or folders. */
+  allowPackages?: boolean;
 }
 export interface ModuleContext {
   readonly moduleId: string; readonly panelRef?: PanelRef; readonly viewRef?: ViewRef;
@@ -103,6 +105,8 @@ export interface ModuleContext {
     settings: { open(section?: string): void };
     community: { open(target?: CommunityOpenTarget): void };
     files: {
+      /** True when running inside the TALYX desktop app where native file/folder pickers are available. */
+      readonly canPickPath: boolean;
       /** Opens a native file, folder or save dialog in the desktop app; rejects with code "unsupported" in browser dev mode. */
       pickPath(options: PathPickOptions): Promise<string | null>;
     };
@@ -212,6 +216,7 @@ export * from "./ui/index";
 export * from "./workspaceContext";
 export * from "./i18n";
 export { formatShortcut, isMacPlatform } from "./shortcuts";
+export { isImeComposing, type KeyboardLikeEvent } from "./ime";
 /** Generic JSON and render fault values shared with the shell. */
 export type JsonPrimitive = string | number | boolean | null;
 export type JsonValue = JsonPrimitive | JsonValue[] | { [key: string]: JsonValue };

@@ -1125,7 +1125,7 @@ def test_migration_post_import_clears_cross_platform_mt5_terminal_path(tmp_path:
         assert "terminalPath" not in saved_default["settings"]
 
     # Explicit cross-platform PostImportContext always clears incompatible terminalPath on a fresh DB
-    fresh_prefs.write("mt5", "settings", {"terminalPath"}, {"terminalPath": old_path})
+    SourceSettings(fresh_data).write("mt5", "settings", {"terminalPath"}, {"terminalPath": old_path})
     explicit_cross = _run(market_migration.post_import(fresh_ctx, PostImportContext(sourcePlatform=other_platform)))
     assert len(explicit_cross.unboundPaths) == 1
     assert explicit_cross.unboundPaths[0].oldPath == old_path

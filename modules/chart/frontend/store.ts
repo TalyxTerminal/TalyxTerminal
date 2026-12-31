@@ -3,6 +3,7 @@
 import { createStore } from "zustand/vanilla";
 import { useStore as useZustand } from "zustand";
 import { Platform, type Json, type ModuleContext } from "@talyx/sdk";
+import type { Instrument } from "@talyx/vocab";
 import { t } from "./i18n";
 import { onPageVisible, post, reconnectDelay, subscribeChart, subscribeWorkspace } from "./api";
 import { DEFAULT_TERMINAL_STREAM_CODES, ManagedStream } from "./managedStream";
@@ -476,6 +477,7 @@ interface PanelCommanderEntry {
 const panelCommanders = new Map<string, PanelCommanderEntry>();
 const chartNavigators = new Map<string, ChartNavigator>();
 const panelEmptyHandlers = new Map<string, () => void>();
+const blankPanelPickers = new Map<string, (instrument: Instrument) => void>();
 const handledPanelCommands = new Set<string>();
 const MAX_HANDLED_PANEL_COMMANDS = 256;
 
@@ -514,6 +516,11 @@ export function registerChartNavigator(chartId: string, handler: ChartNavigator)
 export function registerPanelEmptyHandler(panelId: string, handler: () => void): () => void {
   panelEmptyHandlers.set(panelId, handler);
   return () => { if (panelEmptyHandlers.get(panelId) === handler) panelEmptyHandlers.delete(panelId); };
+}
+
+export function registerBlankPanelPicker(panelId: string, handler: (instrument: Instrument) => void): () => void {
+  blankPanelPickers.set(panelId, handler);
+  return () => { if (blankPanelPickers.get(panelId) === handler) blankPanelPickers.delete(panelId); };
 }
 
 export function errorCodeOf(error: unknown): string {
@@ -1099,8 +1106,12 @@ export function removeObjects(ctx: ModuleContext, chartId: string, what: "drawin
 }
 
 /** The active chart shows this symbol; with symbol sync on, every unlocked chart of the layout follows (TradingView's layout sync). */
-export function switchSymbol(ctx: ModuleContext, panelId: string, instrumentId: string): void {
+export function switchSymbol(ctx: ModuleContext, panelId: string, instrumentId: string, instrument?: Instrument): void {
   const layout = store.getState().layouts[panelId];
+  if (!layout || layout.charts.length === 0) {
+    blankPanelPickers.get(panelId)?.(instrument ?? ({ instrumentId } as Instrument));
+    return;
+  }
   const targets = layout.sync.symbol
     ? layout.charts.filter(id => id === layout.active || !layout.lockedCharts?.[id])
     : [layout.active];
@@ -1356,7 +1367,11 @@ export async function executeChartRemedy(
 // ── layouts and panel state ──────────────────────────────────────────────
 
 export function setLayout(panelId: string, change: (layout: Layout) => Layout): void {
-  store.setState(state => ({ layouts: { ...state.layouts, [panelId]: change(state.layouts[panelId]) } }));
+  store.setState(state => {
+    const existing = state.layouts[panelId];
+    if (!existing) return {};
+    return { layouts: { ...state.layouts, [panelId]: change(existing) } };
+  });
 }
 
 /** Whether two layouts differ only in which chart is active (a derived change that leaves the workspace saved). */
@@ -1440,7 +1455,7 @@ function samePlace(before: FavoriteToolsUi | undefined, next: FavoriteToolsUi): 
 
 export function setUi(panelId: string, change: Partial<PanelUi>): void {
   store.setState(state => {
-    const next = { ...state.ui[panelId], ...change };
+    const next = { ...(state.ui[panelId] ?? newPanelUi(state.layouts[panelId])), ...change };
     const ui = { ui: { ...state.ui, [panelId]: next } };
     const layout = state.layouts[panelId];
     if (!layout || !KEPT_IN_LAYOUT.some(key => key in change)) return ui;

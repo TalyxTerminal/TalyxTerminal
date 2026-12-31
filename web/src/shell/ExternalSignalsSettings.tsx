@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import {
-  TxAlert, TxButton, TxDetails, TxDialog, TxEmpty, TxField, TxIcon, TxIconButton, TxInput, TxMenu, TxRow,
+  isImeComposing, TxAlert, TxButton, TxDetails, TxDialog, TxEmpty, TxField, TxIcon, TxIconButton, TxInput, TxMenu, TxRow,
   TxSettingsGroup, TxSettingsNote, TxSettingsPage, TxStateWord, TxSwitch, TxTextarea, TxTooltip, type TxMenuItem,
 } from "@talyx/sdk";
 import { platformRuntime } from "../kernel/runtime";
@@ -543,7 +543,7 @@ export function ExternalSignalsSection({ workspaceId = "global", onSwitchToGloba
               if (portNote) setPortNote(null);
             }}
             onKeyDown={event => {
-              if (event.key === "Enter" && portDirty && !savingPort && portValidation.value !== null) {
+              if (!isImeComposing(event) && event.key === "Enter" && portDirty && !savingPort && portValidation.value !== null) {
                 void saveWebhookPort();
               }
             }}

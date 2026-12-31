@@ -1,6 +1,6 @@
 import { execFileSync } from "node:child_process";
 import type { app as ElectronApp, nativeTheme as ElectronNativeTheme, powerSaveBlocker as ElectronPowerSaveBlocker } from "electron";
-import type { HostBridge } from "./bridge";
+import type { DesktopToastPayload, HostBridge } from "./bridge";
 import { configureLanguage } from "./i18n";
 import { buildLoginItemSettings, legacyWindowsRunValueName } from "./loginItem";
 import {
@@ -11,6 +11,68 @@ import {
 } from "./theme";
 
 export { buildLoginItemSettings, legacyWindowsRunValueName } from "./loginItem";
+
+export interface DesktopNotificationLike {
+  on(event: "show", listener: () => void): this;
+  on(event: "click", listener: () => void): this;
+  on(event: "close", listener: () => void): this;
+  on(event: "failed", listener: (event: unknown, error: string) => void): this;
+  show(): void;
+  close(): void;
+}
+
+export interface DeliverDesktopToastOptions {
+  payload: DesktopToastPayload;
+  isSupported: () => boolean;
+  createNotification: () => DesktopNotificationLike;
+  onResult: (id: string, ok: boolean, error: string | null) => void;
+  onClick: (id: string) => void;
+  onTrack?: (id: string, notification: DesktopNotificationLike) => void;
+  onUntrack?: (id: string) => void;
+}
+
+/** Deliver an OS desktop notification immediately without stalling for `"show"` under Focus Assist / DND.
+ *  Synchronous throws or immediate `"failed"` emissions report `ok: false`; later async `"failed"` events
+ *  are logged and untracked cleanly. */
+export function deliverDesktopToast(options: DeliverDesktopToastOptions): void {
+  const { payload, isSupported, createNotification, onResult, onClick, onTrack, onUntrack } = options;
+  if (!isSupported()) {
+    onResult(payload.id, false, "OS desktop notifications are not supported");
+    return;
+  }
+
+  let settled = false;
+  const settle = (ok: boolean, error: string | null): void => {
+    if (settled) return;
+    settled = true;
+    onResult(payload.id, ok, error);
+  };
+
+  try {
+    const notification = createNotification();
+    onTrack?.(payload.id, notification);
+
+    notification.on("click", () => {
+      onClick(payload.id);
+    });
+    notification.on("close", () => {
+      onUntrack?.(payload.id);
+    });
+    notification.on("failed", (_event, errorText) => {
+      onUntrack?.(payload.id);
+      const detail = typeof errorText === "string" && errorText.trim() ? errorText.trim() : "OS desktop notification failed";
+      console.warn(`Desktop notification ${payload.id} failed:`, detail);
+      settle(false, detail);
+    });
+
+    notification.show();
+    settle(true, null);
+  } catch (error) {
+    onUntrack?.(payload.id);
+    const message = error instanceof Error ? error.message : String(error);
+    settle(false, message);
+  }
+}
 
 const LEGACY_WIN_RUN_KEY = "HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Run";
 
@@ -192,7 +254,11 @@ export class DesktopEffectsController {
   }
 
   private syncLoginItem(enabled: boolean): void {
-    const needsLegacyCleanup = this.platform === "win32" && this.packaged && !this.cleanedLegacyLogin;
+    // Only register OS login items in packaged builds (avoids registering Electron.app in dev checkouts).
+    if (!this.packaged) {
+      return;
+    }
+    const needsLegacyCleanup = this.platform === "win32" && !this.cleanedLegacyLogin;
     const desired = buildLoginItemSettings({
       enabled,
       platform: this.platform,
@@ -201,16 +267,25 @@ export class DesktopEffectsController {
       mainScriptPath: this.mainScriptPath,
       dataRoot: this.dataRoot,
     });
+    const queryOpts = this.platform === "win32"
+      ? { path: desired.path, args: desired.args }
+      : undefined;
     try {
-      const current = this.loginItemApi.getLoginItemSettings(
-        this.platform === "win32"
-          ? { path: desired.path, args: desired.args }
-          : undefined,
-      );
-      if (current.openAtLogin !== enabled || (enabled && needsLegacyCleanup)) {
+      const current = this.loginItemApi.getLoginItemSettings(queryOpts);
+      let applied = current.openAtLogin === enabled;
+      if (!applied || (enabled && needsLegacyCleanup)) {
         this.loginItemApi.setLoginItemSettings(desired);
+        const verified = this.loginItemApi.getLoginItemSettings(queryOpts);
+        const macStatus = (verified as { status?: string }).status;
+        const macBlocked = this.platform === "darwin" && enabled && typeof macStatus === "string" && macStatus !== "enabled";
+        applied = verified.openAtLogin === enabled && !macBlocked;
+        if (!applied) {
+          console.warn(
+            `Login item synchronization did not take effect (requested=${enabled}, actual=${verified.openAtLogin}${macStatus ? `, status=${macStatus}` : ""})`,
+          );
+        }
       }
-      if (needsLegacyCleanup) {
+      if (needsLegacyCleanup && (applied || !enabled)) {
         if (this.cleanupLegacyLogin(this.dataRoot)) {
           this.cleanedLegacyLogin = true;
         }

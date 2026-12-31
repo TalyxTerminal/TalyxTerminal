@@ -4,6 +4,7 @@ live-quote stitching, and point-in-time financials loader for the Market Screene
 from __future__ import annotations
 
 import os
+import time
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
@@ -26,6 +27,7 @@ if TYPE_CHECKING:
 _BAR_COLUMNS = ("open", "high", "low", "close", "volume", "turnover", "buyVolume", "sellVolume")
 _ALL_BAR_COLUMNS = (*_BAR_COLUMNS, "delta")
 _DEFAULT_PROJ_COLS = frozenset({"open", "high", "low", "close", "volume", "turnover"})
+MAX_BAR_CACHE_ENTRIES = 4
 _BarPack = tuple[dict[str, np.ndarray], dict[str, np.ndarray], np.ndarray, np.ndarray, np.ndarray]
 _TrimmedBars = tuple[
     dict[str, np.ndarray], np.ndarray, np.ndarray, np.ndarray, np.ndarray,
@@ -189,18 +191,19 @@ def _query_bars_duckdb(
         ORDER BY s.idx, d.time ASC
     """
     with screener._duck_lock:
+        duck = screener._get_duck()
         id_tbl = pa.table({
             "instrumentId": pa.array(inst_ids, type=pa.string()),
             "idx": pa.array(np.arange(n, dtype=np.int32), type=pa.int32()),
             "as_of_ns": pa.array(as_of_col, type=pa.int64()),
         })
-        screener._duck.register("_scope_ids", id_tbl)
+        duck.register("_scope_ids", id_tbl)
         try:
-            return screener._duck.execute(query).to_arrow_table()
+            return duck.execute(query).to_arrow_table()
         except duckdb.Error as exc:
             raise MarketError("source_unavailable", t("Screener bar query failed: {err}", err=str(exc))) from exc
         finally:
-            screener._duck.unregister("_scope_ids")
+            duck.unregister("_scope_ids")
 
 
 def _trim_and_scatter_bars(
@@ -276,8 +279,11 @@ def load_bars_duckdb(
     as_of_key: Any = (as_of_ns, tuple(as_of_by_idx)) if as_of_by_idx is not None else as_of_ns
     exact_key = (scope_sig, fsig, lookback_bars, as_of_key, needs_orderflow, needs_poc, proj_cols)
     with screener._cache_lock:
+        screener._last_run_at = time.monotonic()
         hit = screener._bar_cache.get(exact_key)
         if hit is not None:
+            if hasattr(screener._bar_cache, "move_to_end"):
+                screener._bar_cache.move_to_end(exact_key)
             return dict(hit[0]), dict(hit[1]), hit[2], hit[3], hit[4]
         bar_items = list(screener._bar_cache.items())
 
@@ -307,8 +313,12 @@ def load_bars_duckdb(
     )
     pack = (raw_cols, adj_cols, lengths, last_times, last_close_times)
     with screener._cache_lock:
-        if len(screener._bar_cache) >= 4:
-            screener._bar_cache.pop(next(iter(screener._bar_cache)))
+        screener._last_run_at = time.monotonic()
+        while len(screener._bar_cache) >= MAX_BAR_CACHE_ENTRIES:
+            if hasattr(screener._bar_cache, "popitem"):
+                screener._bar_cache.popitem(last=False)
+            else:
+                screener._bar_cache.pop(next(iter(screener._bar_cache)))
         screener._bar_cache[exact_key] = pack
     return dict(raw_cols), dict(adj_cols), lengths, last_times, last_close_times
 

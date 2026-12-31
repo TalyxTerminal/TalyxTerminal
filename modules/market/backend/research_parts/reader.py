@@ -9,7 +9,7 @@ from talyx_sdk.i18n import t
 
 from ..common import DAY_NS, MarketError, now_ns, ns_of_date
 from ..data import READ_REQUEST_LIMIT
-from ..financials_norm import market_timezone
+from ..financials_norm import STANDARD_STORED_SET, market_timezone
 from ..routing import in_worker
 from .history import (
     _day,
@@ -441,6 +441,78 @@ async def _load_doc(
     return doc
 
 
+def effective_financials_scope(explicit_scope: str | None, metrics: list[str] | tuple[str, ...] | None) -> str:
+    """Resolve effective financials scope: single source of truth for reader filtering and Parquet metadata."""
+    if explicit_scope is not None:
+        return explicit_scope
+    for raw_m in metrics or ():
+        m = str(raw_m or "").strip()
+        if m and (m.startswith("raw:") or m not in STANDARD_STORED_SET):
+            return "all"
+    return "standard"
+
+
+def _resolve_requested_financial_metrics(
+    metrics_list: list[str],
+    rows: list[dict[str, Any]],
+    *,
+    effective_scope: str,
+    instrument_id: str,
+) -> set[str]:
+    """Resolve requested financial metrics against available rows.
+
+    1. Exact match always wins.
+    2. For non-``raw:`` requested raw/bare metrics, fall back to an unambiguous colon-segment suffix
+       ``:{metric}`` on raw rows (exact-case first, then case-insensitive).
+    3. If a bare short name matches multiple distinct full raw metrics for the same instrument,
+       raise ``MarketError("ambiguous", ...)`` instead of silently mixing concepts.
+    """
+    available_all = {str(r["metric"]) for r in rows}
+    available_raw = {str(r["metric"]) for r in rows if row_scope_of(r) == "raw"}
+    matched: set[str] = set()
+    for raw_req in metrics_list:
+        req = str(raw_req or "").strip()
+        if not req:
+            continue
+        if req in available_all:
+            matched.add(req)
+            continue
+        if req.startswith("raw:") or req.startswith(":"):
+            continue
+        if effective_scope != "raw" and req in STANDARD_STORED_SET:
+            continue
+        suffix = f":{req}"
+        exact_case = sorted(m for m in available_raw if m.endswith(suffix))
+        if len(exact_case) == 1:
+            matched.add(exact_case[0])
+            continue
+        if len(exact_case) > 1:
+            raise MarketError(
+                "ambiguous",
+                t(
+                    "Financial metric '{metric}' matches multiple raw fields ({matches}); specify the full metric name.",
+                    metric=req,
+                    matches=", ".join(exact_case[:10]),
+                ),
+                details={"metric": req, "instrumentId": instrument_id, "candidates": exact_case},
+            )
+        suffix_cf = suffix.casefold()
+        ci_matches = sorted(m for m in available_raw if m.casefold().endswith(suffix_cf))
+        if len(ci_matches) == 1:
+            matched.add(ci_matches[0])
+        elif len(ci_matches) > 1:
+            raise MarketError(
+                "ambiguous",
+                t(
+                    "Financial metric '{metric}' matches multiple raw fields ({matches}); specify the full metric name.",
+                    metric=req,
+                    matches=", ".join(ci_matches[:10]),
+                ),
+                details={"metric": req, "instrumentId": instrument_id, "candidates": ci_matches},
+            )
+    return matched
+
+
 async def _load_rows(
     research,
     instrument: dict,
@@ -555,14 +627,10 @@ async def _load_rows(
     if doc is None:
         return []
     if kind == "financials":
-        metrics_list = list(value.get("metrics") or [])
+        metrics_list = [str(m).strip() for m in (value.get("metrics") or ()) if str(m or "").strip()]
         metrics_set = set(metrics_list)
         kinds_set = set(value.get("periodKinds") or [])
-        explicit_scope = value.get("scope")
-        if explicit_scope is None:
-            effective_scope = "all" if any(m.startswith("raw:") for m in metrics_list) else "standard"
-        else:
-            effective_scope = explicit_scope
+        effective_scope = effective_financials_scope(value.get("scope"), metrics_list)
 
         rows: list[dict] = []
         if effective_scope in ("standard", "all"):
@@ -579,17 +647,26 @@ async def _load_rows(
         if as_of is not None:
             rows = [row for row in rows if int(row["knownAt"]) <= as_of]
 
-        filtered: list[dict] = []
+        scoped_rows: list[dict] = []
         for row in rows:
             row_scope = row_scope_of(row)
             if effective_scope != "all" and row_scope != effective_scope:
                 continue
-            if metrics_set and row["metric"] not in metrics_set:
-                continue
             if kinds_set and row["periodKind"] not in kinds_set:
                 continue
             row["scope"] = row_scope
-            filtered.append(row)
+            scoped_rows.append(row)
+
+        if metrics_list:
+            matched_metrics = _resolve_requested_financial_metrics(
+                metrics_list,
+                scoped_rows,
+                effective_scope=effective_scope,
+                instrument_id=instrument_id,
+            )
+            filtered = [row for row in scoped_rows if row["metric"] in matched_metrics]
+        else:
+            filtered = scoped_rows
 
         filtered = filter_with_prior_financials(filtered, start, end, include_prior=include_prior)
 

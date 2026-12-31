@@ -7,7 +7,7 @@ import re
 import shutil
 import subprocess
 import sys
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from pathlib import Path
 
 from talyx_sdk import ContractError
@@ -18,6 +18,17 @@ from talyx_sdk.jobs import spawn_detached
 PREFIX = "TALYX: "
 MACOS_SYSTEM_CODE = Path("/Applications/Visual Studio Code.app/Contents/Resources/app/bin/code")
 MACOS_USER_CODE_REL = Path("Applications/Visual Studio Code.app/Contents/Resources/app/bin/code")
+_TALYX_PRIVATE_ENV_VARS = (
+    "PYTHONPATH",
+    "UV_PROJECT_ENVIRONMENT",
+    "DYLD_FALLBACK_LIBRARY_PATH",
+    "VIRTUAL_ENV",
+    "PYTHONHOME",
+    "PYTHONNOUSERSITE",
+    "TALYX_LIBOMP_PATH",
+    "TALYX_NODE_EXECUTABLE",
+    "TALYX_NODE_RUN_AS_NODE",
+)
 
 
 def jsonc(text: str):
@@ -93,6 +104,70 @@ def find_code_command(
     return None
 
 
+def _clean_path_value(
+    raw_path: str,
+    strip_dirs: set[str],
+    *,
+    pathsep: str,
+    is_win: bool,
+) -> str:
+    kept: list[str] = []
+    for entry in raw_path.split(pathsep):
+        if not entry:
+            continue
+        norm = os.path.normpath(entry)
+        key = norm.lower() if is_win else norm
+        if key in strip_dirs:
+            continue
+        kept.append(entry)
+    return pathsep.join(kept)
+
+
+def clean_vscode_env(
+    env: Mapping[str, str] | None = None,
+    *,
+    executable: str | Path | None = None,
+    platform: str | None = None,
+) -> dict[str, str]:
+    """Return a clean environment for launching VS Code without TALYX's private Python/uv/dylib vars."""
+    active_platform = platform or sys.platform
+    is_win = active_platform == "win32"
+    pathsep = ";" if is_win else ":"
+    cleaned = dict(os.environ if env is None else env)
+
+    strip_dirs: set[str] = set()
+    def _mark_dir(candidate: Path) -> None:
+        raw = os.path.normpath(str(candidate))
+        strip_dirs.add(raw.lower() if is_win else raw)
+        try:
+            resolved = os.path.normpath(str(candidate.resolve()))
+            strip_dirs.add(resolved.lower() if is_win else resolved)
+        except OSError:
+            pass
+
+    for var in ("VIRTUAL_ENV", "UV_PROJECT_ENVIRONMENT"):
+        value = cleaned.get(var)
+        if value:
+            venv_root = Path(value)
+            _mark_dir(venv_root / "bin")
+            _mark_dir(venv_root / "Scripts")
+
+    exe_path = Path(executable or sys.executable)
+    exe_parent = exe_path.parent
+    if exe_parent.name in {"bin", "Scripts"} and (
+        exe_parent.parent.name == ".venv" or (exe_parent.parent / "pyvenv.cfg").is_file()
+    ):
+        _mark_dir(exe_parent)
+
+    for var in _TALYX_PRIVATE_ENV_VARS:
+        cleaned.pop(var, None)
+
+    for path_key in [k for k in cleaned if (k.upper() == "PATH" if is_win else k == "PATH")]:
+        cleaned[path_key] = _clean_path_value(cleaned[path_key], strip_dirs, pathsep=pathsep, is_win=is_win)
+
+    return cleaned
+
+
 def open_folder(root: Path):
     command = find_code_command()
     if command is None:
@@ -102,5 +177,7 @@ def open_folder(root: Path):
                 t("VS Code was not found. Install Visual Studio Code in Applications, or run 'Shell Command: Install code command in PATH' in VS Code, then retry."),
             )
         raise ContractError("unavailable", t("VS Code's code command was not found. Install VS Code and enable 'Add to PATH', then retry."))
-    options = {"creationflags": subprocess.CREATE_NO_WINDOW} if sys.platform == "win32" else {}
+    options: dict[str, object] = {"env": clean_vscode_env()}
+    if sys.platform == "win32":
+        options["creationflags"] = subprocess.CREATE_NO_WINDOW
     spawn_detached([command, str(root)], **options)

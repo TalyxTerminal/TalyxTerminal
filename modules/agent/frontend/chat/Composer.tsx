@@ -2,7 +2,7 @@ import { compact, thinkingLabel } from "../settings/modelInfo";
 export { compact };
 import { t } from "../i18n";
 import { Fragment, useEffect, useRef, useState, type ClipboardEvent, type ReactNode } from "react";
-import { TxButton, TxIcon, TxIconButton, TxMenu, TxPopover, TxSegmented, TxSwitch, TxTooltip, useTxToast } from "@talyx/sdk";
+import { TxButton, TxIcon, TxIconButton, TxMenu, TxPopover, TxSegmented, TxSwitch, TxTooltip, isImeComposing, useTxToast } from "@talyx/sdk";
 import { ATTACHMENT_ACCEPT, LONG_PASTE_CHAR_THRESHOLD, MAX_ATTACHMENT_BYTES, createPastedTextAttachment } from "../data/client";
 import type { Choices, Command, FileChoice, ModelChoice, Permission } from "./model";
 
@@ -173,10 +173,11 @@ export function Composer(props: ComposerProps) {
         onChange={event => setText(event.target.value)}
         onPaste={handlePaste}
         onKeyDown={event => {
+          if (isImeComposing(event)) return;
           if (suggestions.length && (event.key === "ArrowDown" || event.key === "ArrowUp")) { event.preventDefault(); setPick(index => (index + (event.key === "ArrowDown" ? 1 : suggestions.length - 1)) % suggestions.length); return; }
           if (suggestions.length && (event.key === "Tab" || event.key === "Enter")) { event.preventDefault(); suggestions[pick].apply(); return; }
           if (event.key === "Tab" && running && text.trim() !== "") { event.preventDefault(); props.onQueue(text.trim()); setText(""); return; }
-          if (event.key === "Enter" && !event.shiftKey && !event.nativeEvent.isComposing) { event.preventDefault(); send(); }
+          if (event.key === "Enter" && !event.shiftKey) { event.preventDefault(); send(); }
         }} />
       <div className="chat-tools">
         <TxMenu label={t("Add")} items={[

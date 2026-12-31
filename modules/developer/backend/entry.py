@@ -407,6 +407,6 @@ async def project_module_status(input: m.ProjectId, call: Call) -> m.ProjectModu
 @module.action("projects.remove", effects=["delete"], errors=["conflict", "unavailable", "permission_denied", "recycle_failed"],
                examples=[{"projectId": "<id>", "mode": "forget", "expectedRootUri": "file:///D:/work", "rootIdentity": "<identity>"}])
 async def remove_project(input: m.RemoveProjectInput, call: Call) -> m.RemovedProject:
-    """Remove a project listing (forget), or also move the project folder to the Windows Recycle Bin (trash).
+    """Remove a project listing (forget), or also move the project folder to the system trash / Recycle Bin (trash).
     Use rootUri and rootIdentity from projects.list or projects.open. Save or discard unsaved project files first."""
     return await _running().projects.remove_checked(input.projectId, input.mode, str(file_path(input.expectedRootUri)), input.rootIdentity)

@@ -23,6 +23,7 @@ from talyx_sdk import ContractError
 from talyx_sdk.atomic import write_text_atomic
 from talyx_sdk.i18n import t
 
+from vocabulary.identity import normalize_timeframe
 from vocabulary.python.types import FileRef
 
 from . import authoring, exports, wire
@@ -449,6 +450,19 @@ async def first_output(app, feed, ref: dict, params: dict) -> dict:
         app.indicators.detach(feed, instance, listener)
 
 
+def _validate_timeframe(timeframe: str) -> str:
+    """Validate and canonicalize a timeframe string at action entry (Q-6)."""
+    try:
+        return normalize_timeframe(timeframe)
+    except (AttributeError, TypeError, ValueError):
+        raise ContractError(
+            "invalid_input",
+            t("Invalid timeframe {timeframe}", timeframe=timeframe),
+            execution="not_started",
+            effects="none",
+        ) from None
+
+
 async def window_of(app, instrument: dict, series: dict, chart_type: str, projection: dict | None, latest_rows=None,
                     chart_window=None):
     """Raw recent reads finish as soon as the requested page arrives. A read with indicators waits for the whole window,
@@ -478,9 +492,15 @@ async def read_data(app, value: dict, call_ctx) -> dict:
         wanted = [(item.id, item.definition.model_dump(), item.params) for item in document.indicators]
     else:
         if not value.get("symbol") or not value.get("timeframe"):
-            raise ContractError("invalid_input", t("Give chartId, or symbol and timeframe"))
+            raise ContractError(
+                "invalid_input",
+                t("Give chartId, or symbol and timeframe"),
+                execution="not_started",
+                effects="none",
+            )
+        timeframe = _validate_timeframe(value["timeframe"])
         instrument = await resolve(app, value["symbol"])
-        series = app.market.default_series(instrument, value["timeframe"])
+        series = app.market.default_series(instrument, timeframe)
         chart_type, projection = "candles", None
         wanted = []
         for index, item in enumerate(value.get("indicators", [])):
@@ -509,8 +529,10 @@ async def read_data(app, value: dict, call_ctx) -> dict:
     replay = flow.replay if flow else None
     if flow is not None and flow.extended and chart_type in PROJECTED and value.get("chartId"):
         projection = flow._effective_projection(document)
-    feed = replay.feed if replay else await window_of(app, instrument, series, chart_type, projection, recent,
-                                                      flow.chart_id if flow and flow.extended else None)
+    feed = replay.feed if replay else await window_of(
+        app, instrument, series, chart_type, projection, recent,
+        flow.chart_id if flow and flow.extended else None,
+    )
     try:
         for indicator_id, (ref, params, message) in outputs.items():
             if message is None:
@@ -876,8 +898,9 @@ async def navigate_chart(app, value: dict, call_ctx) -> dict:
         if value.get("autoScale") is None:
             raise ContractError("invalid_input", t("set_auto_scale requires autoScale"))
         command["autoScale"] = bool(value["autoScale"])
-    ack = await app.send_chart_navigation(workspace, chart_id, command)
-    return {
+    nav_timeout = 30.0 if op in ("goto_time", "goto_range") else 10.0
+    ack = await app.send_chart_navigation(workspace, chart_id, command, timeout=nav_timeout)
+    result = {
         "chartId": chart_id,
         "op": op,
         "from": iso(ack.get("from")),
@@ -885,6 +908,9 @@ async def navigate_chart(app, value: dict, call_ctx) -> dict:
         "autoScale": bool(ack.get("autoScale", True)),
         "backfilling": bool(ack.get("backfilling", False)),
     }
+    if ack.get("clampedReason"):
+        result["clampedReason"] = ack["clampedReason"]
+    return result
 
 
 async def retry_indicator(app, value: dict, call_ctx) -> dict:

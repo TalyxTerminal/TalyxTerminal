@@ -20,7 +20,7 @@ from talyx_sdk.i18n import t
 
 from vocabulary.identity import is_sub_minute_timeframe
 
-from . import research
+from . import cold_start, research
 from .commands import CommandError, apply
 from .document import (
     BRICK_TYPES,
@@ -59,7 +59,6 @@ def normalize_price_basis(instrument: dict, price_basis: str | None) -> str | No
 from .models import ResearchLayer
 from .store import Store
 
-DEFAULT_INSTRUMENT = "okx:BTC/USDT"  # Market's exact form for a spot pair: VENUE:BASE/QUOTE
 MAX_CHARTS_PER_WORKSPACE = 8
 MAX_DRAWINGS_PER_GROUP = 2000
 
@@ -292,10 +291,11 @@ class Charts:
                 "document": entry.document.for_view(),
                 "drawingGroup": drawing_group(entry.document), "canUndo": bool(entry.undo), "canRedo": bool(entry.redo)}
 
-    async def default_instrument(self) -> dict:
-        """A new chart without a symbol: OKX BTC/USDT spot (live around the clock, no account)."""
-        record, = await self.market.records([DEFAULT_INSTRUMENT])
-        return record
+    async def default_instrument(self, workspace: str | None = None, *, include_recent: bool = False) -> dict | None:
+        """Resolve a healthy default instrument via Market public contracts (workspace recent -> healthy watchlist)."""
+        return await cold_start.resolve_default_instrument(
+            self.store, self.market, include_recent=include_recent, workspace=workspace,
+        )
 
     async def create(self, workspace: str, instrument_id: str | None, timeframe: str | None,
                      import_id: str | None, copy_of: str | None, *, indicators: list[Indicator] | None = None,
@@ -304,12 +304,23 @@ class Charts:
         chart_id = "chart-" + uuid.uuid4().hex[:12]
         pinned: list[str] = []
         committed = False
+        chosen_instrument_id: str | None = None
         try:
             if copy_of is not None:
                 document = self.entry(workspace, copy_of).document.model_copy(update={"id": chart_id}, deep=True)
             else:
-                instrument = (await self.market.instrument(instrument_id))[0] if instrument_id else \
-                    await self.default_instrument()
+                if instrument_id:
+                    instrument = (await self.market.instrument(instrument_id))[0]
+                else:
+                    instrument = await self.default_instrument(workspace, include_recent=False)
+                    if instrument is None:
+                        raise ContractError(
+                            "invalid_input",
+                            t("Specify symbol (or layers) to create a chart; no healthy watchlist instrument is available."),
+                            execution="not_started",
+                            effects="none",
+                        )
+                chosen_instrument_id = instrument.get("instrumentId")
                 # An indicator drawn below the price (RSI) comes with its own pane, as when added to a chart.
                 extra_panes = list(dict.fromkeys(item.paneId for item in indicators or [] if item.paneId != PRICE_PANE))
                 panes = [Pane(id=PRICE_PANE, height=3.0), *(Pane(id=pane_id) for pane_id in extra_panes)]
@@ -339,6 +350,7 @@ class Charts:
                             result = self.commit_resolved(old, [{"type": "selection.set", "instrument": instrument, "series": series},
                                 *({"type": "layer.set", "layer": layer.model_dump(mode="json", by_alias=True)} for layer in saved_layers)])
                             committed = True
+                            cold_start.record_last_instrument(self.store, workspace, chosen_instrument_id)
                             return result
                 document = ChartDocument(id=chart_id, instrument=instrument, panes=panes,
                                          chartType=effective_chart_type,
@@ -349,6 +361,8 @@ class Charts:
                                              {"id": "volume", "definition": {"source": "builtin", "id": "volume"}})])
             self.store.put_chart(chart_id, workspace, 1, document.model_dump(mode="json", by_alias=True))
             committed = True
+            if chosen_instrument_id:
+                cold_start.record_last_instrument(self.store, workspace, chosen_instrument_id)
             entry = self.entries[chart_id] = Entry(chart_id, workspace, 1, document, None, None)
             self.published(entry)
             return self.state(entry)
@@ -561,8 +575,12 @@ class Charts:
             resolved = await self.resolve(entry.document, commands, pin_into=pinned)
             if base_revision != entry.revision:
                 raise ContractError("conflict", t("The chart changed meanwhile"), {"revision": entry.revision})
+            previous_inst_id = entry.document.instrument.get("instrumentId")
             result = self.commit_resolved(entry, resolved, sync_chart_ids=sync_chart_ids)
             committed = True
+            next_inst_id = entry.document.instrument.get("instrumentId")
+            if next_inst_id and next_inst_id != previous_inst_id:
+                cold_start.record_last_instrument(self.store, workspace, next_inst_id)
             return result
         finally:
             if pinned:

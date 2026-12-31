@@ -10,7 +10,7 @@ const MIN_HEIGHT = 140;
 
 /** The panel's tabs, for the bottom bar. Screener opens Market's screener panel. */
 export function BottomTabs({ ctx, panelId }: { ctx: ModuleContext; panelId: string }) {
-  const tab = useStore(state => state.ui[panelId].bottomPanel);
+  const tab = useStore(state => state.ui[panelId]?.bottomPanel ?? null);
   const open = (id: Tab | null) => setUi(panelId, { bottomPanel: id });
   return <div className="chart-bottom-tabs" role="tablist" aria-label={t("Bottom panel")}>
     <TxButton variant="tool" size="sm"
@@ -24,8 +24,8 @@ export function BottomTabs({ ctx, panelId }: { ctx: ModuleContext; panelId: stri
 }
 
 export function BottomPanel({ ctx, panelId }: { ctx: ModuleContext; panelId: string }) {
-  const tab = useStore(state => state.ui[panelId].bottomPanel);
-  const height = useStore(state => state.ui[panelId].bottomHeight);
+  const tab = useStore(state => state.ui[panelId]?.bottomPanel ?? null);
+  const height = useStore(state => state.ui[panelId]?.bottomHeight ?? 300);
   const section = useRef<HTMLElement>(null);
   if (!tab) return null;
   return <section ref={section} className="chart-bottom" style={{ height }} aria-label={t("Bottom panel")}>

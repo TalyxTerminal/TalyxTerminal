@@ -7,6 +7,10 @@ midnight as UTC and its ``closeTime`` the actual close. Crypto (24_7) uses UTC d
 
 from __future__ import annotations
 
+import logging
+import os
+import subprocess
+import sys
 import threading
 from datetime import date, time, timedelta
 from functools import lru_cache
@@ -21,6 +25,8 @@ from vocabulary.trading_day import parse_day_start, trading_day_start_utc
 
 from . import calendar_cache
 from .common import DAY_NS, NS, MarketError
+
+logger = logging.getLogger(__name__)
 
 CONTINUOUS = "24_7"
 FX_24_5 = "FX_24_5"
@@ -142,6 +148,89 @@ def _exchange(name: str):
         raise MarketError("unsupported", t("Unknown trading calendar {name}", name=name)) from exc
 
 
+_ORIG_EXCHANGE = _exchange
+_SUBPROCESS_INVALID_CALENDAR_EXIT = 2
+
+
+def _build_bundle_in_process(name: str, fp: str) -> calendar_cache.CalendarBundle:
+    cal = _exchange(name)
+    frame = cal.schedule
+    days = frame.index.values.astype("datetime64[D]")
+    opens = frame["open"].values.astype("datetime64[ns]").astype(np.int64)
+    closes = frame["close"].values.astype("datetime64[ns]").astype(np.int64)
+    break_start = frame["break_start"].values.astype("datetime64[ns]").astype(np.int64)
+    break_end = frame["break_end"].values.astype("datetime64[ns]").astype(np.int64)
+    tz_name = str(cal.tz)
+    midnights = calendar_cache.local_midnight_zoneinfo(tz_name, days)
+    close_t = cal.close_times[-1][1]
+    close_offset_ns = (close_t.hour * 3600 + close_t.minute * 60) * NS
+    regular_length = int(np.median(closes - opens))
+    bundle = calendar_cache.CalendarBundle(
+        calendar_id=name,
+        timezone=tz_name,
+        days=days,
+        opens=opens,
+        closes=closes,
+        break_start=break_start,
+        break_end=break_end,
+        midnights=midnights,
+        close_offset_ns=close_offset_ns,
+        regular_length=regular_length,
+    )
+    calendar_cache.save_cached(bundle, fp)
+    return bundle
+
+
+def _build_bundle_subprocess(name: str, fp: str) -> calendar_cache.CalendarBundle | None:
+    """Generate a missing exchange calendar cache in a short-lived child process so ``pandas`` and
+    ``exchange_calendars`` exit immediately instead of staying resident in Market's main process."""
+    cache_dir = calendar_cache.get_cache_dir()
+    if cache_dir is None or _exchange is not _ORIG_EXCHANGE:
+        return None
+    repo_root = Path(__file__).resolve().parents[3]
+    sdk_root = repo_root / "sdk"
+    env = dict(os.environ)
+    existing_pp = env.get("PYTHONPATH", "")
+    pp_parts = [str(repo_root), str(sdk_root)]
+    if existing_pp:
+        pp_parts.append(existing_pp)
+    env["PYTHONPATH"] = os.pathsep.join(pp_parts)
+    creationflags = subprocess.CREATE_NO_WINDOW if sys.platform == "win32" else 0
+    try:
+        completed = subprocess.run(
+            [
+                sys.executable,
+                "-m",
+                "modules.market.backend.calendar_cache",
+                "--build",
+                name,
+                "--cache-dir",
+                str(cache_dir),
+            ],
+            env=env,
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            timeout=60,
+            check=False,
+            creationflags=creationflags,
+        )
+    except (OSError, subprocess.SubprocessError) as exc:
+        logger.debug("Calendar cache subprocess failed for %s: %s", name, exc)
+        return None
+    if completed.returncode == _SUBPROCESS_INVALID_CALENDAR_EXIT:
+        raise MarketError("unsupported", t("Unknown trading calendar {name}", name=name))
+    if completed.returncode != 0:
+        logger.debug(
+            "Calendar cache subprocess exited %s for %s: %s",
+            completed.returncode,
+            name,
+            (completed.stderr or "").strip()[:240],
+        )
+        return None
+    return calendar_cache.load_cached(name, fp)
+
+
 @lru_cache(maxsize=32)
 def _bundle(name: str) -> calendar_cache.CalendarBundle:
     fp = _fingerprint(name)
@@ -149,32 +238,10 @@ def _bundle(name: str) -> calendar_cache.CalendarBundle:
         cached = calendar_cache.load_cached(name, fp)
         if cached is not None:
             return cached
-        cal = _exchange(name)
-        frame = cal.schedule
-        days = frame.index.values.astype("datetime64[D]")
-        opens = frame["open"].values.astype("datetime64[ns]").astype(np.int64)
-        closes = frame["close"].values.astype("datetime64[ns]").astype(np.int64)
-        break_start = frame["break_start"].values.astype("datetime64[ns]").astype(np.int64)
-        break_end = frame["break_end"].values.astype("datetime64[ns]").astype(np.int64)
-        tz_name = str(cal.tz)
-        midnights = calendar_cache.local_midnight_zoneinfo(tz_name, days)
-        close_t = cal.close_times[-1][1]
-        close_offset_ns = (close_t.hour * 3600 + close_t.minute * 60) * NS
-        regular_length = int(np.median(closes - opens))
-        bundle = calendar_cache.CalendarBundle(
-            calendar_id=name,
-            timezone=tz_name,
-            days=days,
-            opens=opens,
-            closes=closes,
-            break_start=break_start,
-            break_end=break_end,
-            midnights=midnights,
-            close_offset_ns=close_offset_ns,
-            regular_length=regular_length,
-        )
-        calendar_cache.save_cached(bundle, fp)
-        return bundle
+        built = _build_bundle_subprocess(name, fp)
+        if built is not None:
+            return built
+        return _build_bundle_in_process(name, fp)
 
 
 def prepare(names: tuple[str, ...] = EXCHANGES) -> None:

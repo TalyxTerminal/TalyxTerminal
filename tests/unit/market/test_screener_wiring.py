@@ -93,7 +93,10 @@ def test_screener_no_swallowed_errors_stitch_shape_duckdb_cache_and_presets(tmp_
         quoted_root = tmp_path / "O'Brien's Market"
         market = Market(None, quoted_root, sources=[])
         try:
-            mem = market.screener._duck.execute("SELECT current_setting('memory_limit')").fetchone()[0]
+            # DuckDB is lazily initialized on first query to avoid resident RAM on idle boots.
+            assert market.screener._duck is None
+            with market.screener._duck_lock:
+                mem = market.screener._get_duck().execute("SELECT current_setting('memory_limit')").fetchone()[0]
             assert mem is not None and str(mem).strip() != ""
 
             iid_a = market.identity.upsert_listings("US", [{"code": "AAPL", "name": "Apple Inc.", "assetClass": "equity", "currency": "USD"}], source="test")[0]

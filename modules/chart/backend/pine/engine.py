@@ -440,10 +440,14 @@ class Worker:
     async def close(self) -> None:
         self.watchdog.cancel()
         try:
-            await self.started
-        except (OSError, AssertionError, ValueError):
-            return  # it never ran (no process, or it died before saying ready)
-        await self.process.close()
+            if not self.started.done():
+                self.started.cancel()
+            try:
+                await self.started
+            except (OSError, AssertionError, ValueError, asyncio.CancelledError):
+                pass
+        finally:
+            await self.process.close()
 
 
 class PineEngine:

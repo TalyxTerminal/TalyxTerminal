@@ -1271,6 +1271,15 @@ class Planner:
         full_end = self.reach_end(plan, self.base_end(plan, full_start, full_end), now)
         return full_start, full_end
 
+    def provisional_settle_cutoff(self, plan: FetchPlan, now: int) -> int:
+        """Timestamp at or before which ``provisionalSpans`` are past settlement and eligible for archive overwrite."""
+        entry = self.registry.entries.get(plan.source_id) if plan.source_id else None
+        rule = entry.source.archive_settle_rules(plan.source_id, plan.base) if entry is not None else None
+        if rule is not None and rule.settle_delay_after_utc_day_ns is not None:
+            delay = int(rule.settle_delay_after_utc_day_ns)
+            return ((now - delay) // DAY_NS) * DAY_NS if now >= delay else 0
+        return self.published_through(plan, now)
+
     def missing(
         self,
         plan: FetchPlan,
@@ -1302,7 +1311,16 @@ class Planner:
             if retry_unavailable or pointer is None
             else [[a, b, "have"] for a, b, retry, _problem in pointer.get("unavailable", []) if int(retry) > now_val]
         )
-        held = sorted(spans + waiting) if waiting else spans
+        # Hold unsettled provisional spans so Planner does not loop re-fetching unpublished archives;
+        # once past the settlement cutoff, release them so authoritative archive fetches overwrite & trim them.
+        unsettled_prov: list[list] = []
+        if pointer and pointer.get("provisionalSpans"):
+            settle_cutoff = self.provisional_settle_cutoff(plan, now_val)
+            for p_lo, p_hi, p_kind in pointer["provisionalSpans"]:
+                lo_i, hi_i = int(p_lo), int(p_hi)
+                if hi_i > settle_cutoff:
+                    unsettled_prov.append([max(lo_i, settle_cutoff), hi_i, p_kind])
+        held = sorted(spans + waiting + unsettled_prov) if (waiting or unsettled_prov) else spans
         return [
             (max(a, lo), min(b, hi))
             for lo, hi in reach

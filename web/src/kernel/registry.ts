@@ -47,9 +47,14 @@ export interface Remote {
   call(name: string, input: Json, options?: { module?: string; signal?: AbortSignal }): Promise<Json>;
   subscribe(name: string, params: Json, onItem: (item: Json) => void | Promise<void>, options?: StreamOptions & { module?: string }): Promise<Subscription>;
 }
+export type StatusItemValue = { level: "ok" | "busy" | "warn" | "error"; text?: string; tooltip?: string; visible?: boolean };
+
 /** What the workspace frame does for the kernel: panels are its layout's. */
 export interface PanelShell {
   open(type: string, state: Json, position?: PanelPosition | null): Promise<PanelRef>;
+  openTarget?(target: { module: string; panelType: string; objectId: string; position?: PanelPosition | null; reuse?: boolean }): Promise<PanelRef>;
+  list?(type?: string): PanelRef[];
+  active?(type?: string): PanelRef | null;
   activate(ref: PanelRef): void;
   close(ref: PanelRef, options?: { force?: boolean }): Promise<void>;
   settings(section?: string): void;
@@ -75,7 +80,9 @@ export class FrontendKernel {
   /** Modules whose frontend runs in this window. */
   readonly modules = new Map<string, LiveModule>();
   readonly panels = new Map<string, LivePanel>();
-  readonly statusValues = new Map<string, { level: "ok" | "busy" | "warn" | "error"; text?: string; tooltip?: string; visible?: boolean }>();
+  readonly statusValues = new Map<string, StatusItemValue>();
+  /** Status items mirrored from the active workspace iframe (merged by `effectiveStatusValue`). */
+  readonly mirroredStatusValues = new Map<string, StatusItemValue>();
   readonly panelStatuses = new Map<string, PanelStatus>();
   readonly change = signalValue(0);
   readonly displayed = signalValue(true);
@@ -97,6 +104,34 @@ export class FrontendKernel {
   bindSession(sessionId: string): void {
     this.sessionId = sessionId;
     for (const panel of this.panels.values()) panel.ref.sessionId = sessionId;
+  }
+  /** Replace status items mirrored from the currently active workspace frame and notify observers if changed. */
+  setMirroredStatusValues(items: ReadonlyMap<string, StatusItemValue> | Record<string, StatusItemValue>): void {
+    const entries: Array<[string, StatusItemValue]> = items instanceof Map
+      ? [...items.entries()]
+      : Object.entries(items);
+    const same = entries.length === this.mirroredStatusValues.size
+      && entries.every(([key, value]) => {
+        const prev = this.mirroredStatusValues.get(key);
+        return prev !== undefined
+          && prev.level === value.level
+          && prev.text === value.text
+          && prev.tooltip === value.tooltip
+          && prev.visible === value.visible;
+      });
+    if (same) return;
+    this.mirroredStatusValues.clear();
+    for (const [key, value] of entries) this.mirroredStatusValues.set(key, copy(value));
+    this.changed();
+  }
+  /** Effective value of a declared `platform.status_item` key (`${moduleId}.${id}`): when the active workspace
+      iframe mirrors a live status for a key, it supersedes any stale top-window status (allowing error clears and
+      `visible: false` to take effect cleanly). */
+  effectiveStatusValue(key: string): StatusItemValue | undefined {
+    if (this.mirroredStatusValues.has(key)) {
+      return this.mirroredStatusValues.get(key);
+    }
+    return this.statusValues.get(key);
   }
   private changed(): void { this.change.set(this.change.get() + 1); }
 
@@ -236,6 +271,10 @@ export class FrontendKernel {
     const type = `${target.module}.${target.panelType}`;
     const declared = this.panelType(type);
     if (!declared || declared.spec.visibility === "private") throw failure("invalid_input", t("{type} is not a public panel", { type }));
+    if (this.shell?.openTarget) {
+      if (!this.modules.get(target.module)?.ready || !this.factories.has(type)) throw failure("unavailable", t("{type} is not available", { type }));
+      return await this.shell.openTarget(target);
+    }
     if (target.reuse !== false) {
       const shows = (panel: LivePanel) => {
         const reported = this.viewReports.get(panel.ref.panelId)?.openTargets;
@@ -401,12 +440,14 @@ export class FrontendKernel {
     this.changed();
     return { ref, instance: { ...instance, dispose: () => { prepareDispose(); this.disposeScope(scope, owner); } }, setPresentation: (a, v) => {
       if (scope.disposed || this.presentations.get(panelId)?.ref.mountId !== ref.mountId) return;
+      const activeChanged = active.get() !== a;
       active.set(a); visible.set(v);
       if (a && v) {
         this.focusClock = Math.max(Date.now(), this.focusClock + 1);
         panel.focusedAt = this.focusClock;
         this.lastBusinessPanel = { ...ref };
       }
+      if (activeChanged) this.changed();
     } };
   }
   /** Where a module draws: a third-party module's in its own shadow root, with the design system installed there. */
@@ -647,23 +688,64 @@ export class FrontendKernel {
       panels: {
         open: async input => { ensureLive(); return this.openPanel(owner, input); },
         openTarget: async target => { ensureLive(); return this.openTarget(target); },
-        list: type => [...this.panels.values()].filter(p => !type || p.type === type).map(p => p.ref),
-        active: type => [...this.panels.values()].find(p => p.active.get() && (!type || p.type === type))?.ref ?? null,
+        list: type => this.shell?.list
+          ? this.shell.list(type)
+          : [...this.panels.values()].filter(p => !type || p.type === type).map(p => p.ref),
+        active: type => this.shell?.active
+          ? this.shell.active(type)
+          : ([...this.panels.values()].find(p => p.active.get() && (!type || p.type === type))?.ref ?? null),
         setStatus: (ref, value) => {
           ensureLive();
           if (this.panel(ref).type.split(".", 1)[0] !== owner) throw failure("permission_denied", t("Panel status belongs to its module"));
           if (!["idle", "running", "attention"].includes(value.state) || typeof value.text !== "string") throw failure("invalid_input", t("Invalid panel status"));
           this.panelStatuses.set(ref.panelId, copy(value)); this.changed();
         },
-        activate: ref => { this.panel(ref); this.shell?.activate(ref); },
-        close: async ref => { this.panel(ref); await this.shell?.close(ref); },
+        activate: ref => {
+          if (this.panels.has(ref.panelId)) {
+            this.panel(ref);
+            this.shell?.activate(ref);
+            return;
+          }
+          if (this.shell?.list) {
+            this.shell.activate(ref);
+            return;
+          }
+          this.panel(ref);
+        },
+        close: async ref => {
+          if (this.panels.has(ref.panelId)) {
+            this.panel(ref);
+            await this.shell?.close(ref);
+            return;
+          }
+          if (this.shell?.list) {
+            await this.shell.close(ref);
+            return;
+          }
+          this.panel(ref);
+        },
       },
       settings: { open: section => { this.shell?.settings(section); } },
       community: { open: target => { ensureLive(); this.shell?.community?.(target ?? null); } },
       files: {
+        get canPickPath(): boolean {
+          if (typeof window === "undefined") return false;
+          try {
+            return typeof (window.top?.talyxDesktop ?? window.talyxDesktop)?.pickPath === "function";
+          } catch {
+            return typeof window.talyxDesktop?.pickPath === "function";
+          }
+        },
         pickPath: async options => {
           ensureLive();
-          const desktop = typeof window !== "undefined" ? window.top?.talyxDesktop : undefined;
+          let desktop: { pickPath?: (opts: typeof options) => Promise<string | null> } | undefined;
+          if (typeof window !== "undefined") {
+            try {
+              desktop = window.top?.talyxDesktop ?? window.talyxDesktop;
+            } catch {
+              desktop = window.talyxDesktop;
+            }
+          }
           if (!desktop?.pickPath) {
             throw failure("unsupported", t("Choosing files or folders requires the TALYX desktop app."));
           }

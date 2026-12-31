@@ -1,10 +1,10 @@
 import { PropertySelect } from "../shared/PropertyField";
 import { CodeSetting } from "../shared/CodeSetting";
 import { FundamentalsControls, isEquityUniverse } from "../shared/FundamentalsControls";
-import { signalUniverseFlags, type SignalUniverseFlags } from "../shared/universeMarkets";
-
-export { signalUniverseFlags, type SignalUniverseFlags };
+import { shouldShowSignalShortBorrow, signalUniverseFlags, type SignalUniverseFlags } from "../shared/universeMarkets";
 import { DerivedSeriesPicker } from "../data/DerivedSeriesPicker";
+
+export { shouldShowSignalShortBorrow, signalUniverseFlags, type SignalUniverseFlags };
 /* Tailored left Setup column for Signal Research's 4 modes:
    - Formula: evaluation & preprocessing + universe filters
    - Multi-factor: immutable snapshot library upstream factor picker (refs + one-click version switch),
@@ -171,7 +171,7 @@ export function SignalSetup({
   const excludeSt = filters.excludeSt !== false;
   const resolvedMarkets = options?.markets;
   const universeFlags = signalUniverseFlags(data, resolvedMarkets);
-  const showShortBorrow = portfolioMode !== "long_only" && !universeFlags.isPurePerp;
+  const showShortBorrow = shouldShowSignalShortBorrow(portfolioMode, universeFlags);
   const extremes = String(runCfg.extremes);
   const scale = String(runCfg.scale);
   const neutralize = String(runCfg.neutralize ?? "none");
@@ -265,9 +265,9 @@ export function SignalSetup({
   const weightingLabel = weighting === "equal" ? t("Equal") : weighting === "rolling_ic" ? t("Rolling IC") : weighting === "rolling_icir" ? t("Rolling ICIR") : weighting;
   const featureSetLabel = FEATURE_SETS.find(item => item.value === featureSet)?.label ?? featureSet;
   const filterSummary = [
-    filters.halted !== false ? t("exclude halted") : t("include halted"),
+    ...(!universeFlags.isPureCryptoOrFx ? [filters.halted !== false ? t("exclude halted") : t("include halted")] : []),
     ...(universeFlags.hasCn ? [excludeSt ? t("exclude ST") : t("include ST")] : []),
-    `${Number(filters.newListingDays)}d`,
+    ...(!universeFlags.isPureFxOrCfd ? [`${Number(filters.newListingDays)}d`] : []),
     `${Math.round(Number(filters.illiquidPercentile) * 100)}%`,
   ].join(", ");
   const derivedList = Array.isArray(data?.derivedSeries) ? data.derivedSeries : [];
@@ -852,7 +852,7 @@ export function SignalSetup({
           <NumberBox
             label={t("Short borrow")}
             value={borrowPct}
-            unit="%"
+            unit={t("%/yr")}
             min={0}
             max={100}
             onValue={v => { if (v !== null) onRunChange({ borrowPct: v }); }}
@@ -934,13 +934,15 @@ export function SignalSetup({
     </TxParamGroup>
 
     <TxParamGroup title={t("Universe filters")} summary={filterSummary} defaultOpen={false}>
-      <div className="fx-chk">
-        <TxCheckbox
-          label={t("Exclude halted bars")}
-          checked={filters.halted !== false}
-          onCheckedChange={checked => updateFilter({ halted: checked })}
-        />
-      </div>
+      {!universeFlags.isPureCryptoOrFx && (
+        <div className="fx-chk">
+          <TxCheckbox
+            label={t("Exclude halted bars")}
+            checked={filters.halted !== false}
+            onCheckedChange={checked => updateFilter({ halted: checked })}
+          />
+        </div>
+      )}
       {universeFlags.hasCn && (
         <div className="fx-chk">
           <TxCheckbox
@@ -950,17 +952,19 @@ export function SignalSetup({
           />
         </div>
       )}
-      <TxParamRow label={t("Min listing age")}>
-        <NumberBox
-          label={t("Min listing age")}
-          value={Number(filters.newListingDays)}
-          unit="d"
-          integer
-          min={0}
-          max={1000}
-          onValue={v => { if (v !== null) updateFilter({ newListingDays: v }); }}
-        />
-      </TxParamRow>
+      {!universeFlags.isPureFxOrCfd && (
+        <TxParamRow label={t("Min listing age")}>
+          <NumberBox
+            label={t("Min listing age")}
+            value={Number(filters.newListingDays)}
+            unit="d"
+            integer
+            min={0}
+            max={1000}
+            onValue={v => { if (v !== null) updateFilter({ newListingDays: v }); }}
+          />
+        </TxParamRow>
+      )}
       <TxParamRow label={t("Drop bottom liquidity")}>
         <NumberBox
           label={t("Drop bottom liquidity")}
@@ -974,7 +978,9 @@ export function SignalSetup({
       <TxParamRow label={t("Min cross-section")}>
         <TxParamValue>{t("{count} names", { count: options?.minNames ?? 3 })}</TxParamValue>
       </TxParamRow>
-      {data && onDataChange && isEquityUniverse(data, resolvedMarkets) && (
+      {data && onDataChange && isEquityUniverse(data, resolvedMarkets, {
+        hasFundamentalsEligible: options.hasFundamentalsEligible,
+      }) && (
         <FundamentalsControls data={data} onDataChange={onDataChange} markets={resolvedMarkets} />
       )}
     </TxParamGroup>

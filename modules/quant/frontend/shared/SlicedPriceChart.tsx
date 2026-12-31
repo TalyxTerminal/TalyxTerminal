@@ -122,6 +122,68 @@ export function zoomViewportRange(
   return clampViewportRange(nextFrom, nextFrom + nextSpan, fullFrom, fullTo, minSpanMs);
 }
 
+export interface SlicedWheelInput {
+  deltaX: number;
+  deltaY: number;
+  deltaMode?: number;
+  ctrlKey: boolean;
+  metaKey: boolean;
+  clientX: number;
+  rectLeft: number;
+  rectWidth: number;
+}
+
+/**
+ * Interpret wheel/trackpad gestures for SlicedPriceChart:
+ * - Pinch / Ctrl+wheel / Cmd+wheel -> smooth exponential zoom anchored at cursor X.
+ * - Two-finger horizontal scroll (|deltaX| > |deltaY|) -> horizontal time pan.
+ * - Plain vertical mouse wheel -> zoom anchored at cursor X (matching chart.layer_chart).
+ */
+export function applySlicedWheelGesture(
+  input: SlicedWheelInput,
+  currentRange: [number, number],
+  fullRange: [number, number],
+  minSpanMs = 60_000,
+): { handled: boolean; nextRange?: [number, number] } {
+  const scale = input.deltaMode === 1 ? 16 : input.deltaMode === 2 ? 120 : 1;
+  const dx = input.deltaX * scale;
+  const dy = input.deltaY * scale;
+  const plotW = Math.max(10, input.rectWidth - 72);
+  const [curFrom, curTo] = currentRange;
+  const [fullFrom, fullTo] = fullRange;
+
+  if (input.ctrlKey || input.metaKey) {
+    if (dy === 0) return { handled: true };
+    const frac = (input.clientX - input.rectLeft - 8) / plotW;
+    const clamped = Math.max(-180, Math.min(180, dy));
+    const factor = Math.exp(clamped * 0.008);
+    return {
+      handled: true,
+      nextRange: zoomViewportRange(curFrom, curTo, frac, factor, fullFrom, fullTo, minSpanMs),
+    };
+  }
+
+  if (Math.abs(dx) > Math.abs(dy) && Math.abs(dx) > 0) {
+    const shiftMs = (dx / plotW) * (curTo - curFrom);
+    return {
+      handled: true,
+      nextRange: clampViewportRange(curFrom + shiftMs, curTo + shiftMs, fullFrom, fullTo, minSpanMs),
+    };
+  }
+
+  if (dy !== 0) {
+    const frac = (input.clientX - input.rectLeft - 8) / plotW;
+    const clamped = Math.max(-180, Math.min(180, dy));
+    const factor = Math.exp(clamped * 0.0025);
+    return {
+      handled: true,
+      nextRange: zoomViewportRange(curFrom, curTo, frac, factor, fullFrom, fullTo, minSpanMs),
+    };
+  }
+
+  return { handled: false };
+}
+
 export function formatAxisTime(ms: number, spanMs: number): string {
   const d = new Date(ms);
   const pad = (n: number) => String(n).padStart(2, "0");
@@ -451,11 +513,25 @@ export function SlicedPriceChart({
     const holder = containerRef.current;
     if (!holder) return;
     const onWheel = (event: WheelEvent) => {
-      event.preventDefault();
       const rect = holder.getBoundingClientRect();
-      const frac = (event.clientX - rect.left - 8) / Math.max(10, rect.width - 72);
-      const [curFrom, curTo] = viewRangeRef.current;
-      updateRange(zoomViewportRange(curFrom, curTo, frac, event.deltaY > 0 ? 1.25 : 0.8, fullWindowRef.current[0], fullWindowRef.current[1], minSpan));
+      const outcome = applySlicedWheelGesture(
+        {
+          deltaX: event.deltaX,
+          deltaY: event.deltaY,
+          deltaMode: event.deltaMode,
+          ctrlKey: event.ctrlKey,
+          metaKey: event.metaKey,
+          clientX: event.clientX,
+          rectLeft: rect.left,
+          rectWidth: rect.width,
+        },
+        viewRangeRef.current,
+        fullWindowRef.current,
+        minSpan,
+      );
+      if (!outcome.handled) return;
+      event.preventDefault();
+      if (outcome.nextRange) updateRange(outcome.nextRange);
     };
     holder.addEventListener("wheel", onWheel, { passive: false });
     return () => holder.removeEventListener("wheel", onWheel);

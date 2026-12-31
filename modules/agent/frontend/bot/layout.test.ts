@@ -17,8 +17,9 @@ describe("Agent narrow Bot/Chat layout", () => {
   <div id="root"></div><script type="module">
     import React from "react";
     import { createRoot } from "react-dom/client";
-    import { TxButton, TxIconButton, TxRoot } from "@talyx/sdk";
+    import { TxButton, TxIconButton, TxRoot, TxRow, TxSegmented, TxSettingsGroup, TxSwitch } from "@talyx/sdk";
     import { Markdown } from "/../modules/agent/frontend/cards/markdown.tsx";
+    import { Items } from "/../modules/agent/frontend/chat/Items.tsx";
     import "/../modules/agent/frontend/chat/chat.css";
     import "/../modules/agent/frontend/bot/bot.css";
 
@@ -37,6 +38,52 @@ describe("Agent narrow Bot/Chat layout", () => {
     function LayoutHarness() {
       const [chatSummaryOpen, setChatSummaryOpen] = React.useState(true);
       const [botRailOpen, setBotRailOpen] = React.useState(true);
+      const [streamStage, setStreamStage] = React.useState("thinking");
+      const [memoryOn, setMemoryOn] = React.useState(false);
+      const noopActions = {
+        open() {}, decide() {}, undo() {}, pane() {}, copy() {}, fork() {}, failure() {},
+      };
+      const timelineItems = streamStage === "done"
+        ? [
+            { kind: "work", id: "work_t1", seconds: 2, running: false, steps: [{ id: "th1", kind: "thinking", label: "**Step 1**: Verify quotes", detail: "**Step 1**: Verify quotes", seconds: 2 }] },
+            { kind: "answer", id: "answer_t1", text: "Final reply ready.", refs: {}, streaming: false },
+          ]
+        : streamStage === "streaming-note"
+        ? [
+            {
+              kind: "work",
+              id: "work_t1",
+              seconds: 3,
+              running: true,
+              steps: [
+                { id: "th1", kind: "thinking", label: "**Step 1**: Verify quotes", detail: "**Step 1**: Verify quotes", seconds: 2 },
+                { id: "m1", kind: "note", note: true, label: "Live streaming answer prose...", state: "running" },
+              ],
+            },
+          ]
+        : streamStage === "thinking-paused"
+        ? [
+            { kind: "work", id: "work_t1", seconds: 2, running: true, steps: [{ id: "th1", kind: "thinking", label: "**Step 1**: Verify quotes", detail: "**Step 1**: Verify quotes", seconds: 2 }] },
+          ]
+        : [
+            { kind: "work", id: "work_t1", seconds: 1, running: true, steps: [{ id: "th1", kind: "thinking", label: "**Step 1**: Checking **BTC**", detail: "**Step 1**: Checking **BTC**", state: "running" }] },
+            { kind: "answer", id: "answer_t1", text: "Draft answer...", refs: {}, streaming: true },
+          ];
+      const longRunningItems = [
+        {
+          kind: "work",
+          id: "work_long",
+          seconds: 9,
+          running: true,
+          steps: [
+            { id: "s1", kind: "tool", label: "Step 1", icon: "read" },
+            { id: "s2", kind: "tool", label: "Step 2", icon: "read" },
+            { id: "s3", kind: "tool", label: "Step 3", icon: "read" },
+            { id: "s4", kind: "tool", label: "Step 4", icon: "read" },
+            { id: "s5", kind: "tool", label: "Step 5", icon: "run", state: "running" },
+          ],
+        },
+      ];
       return React.createElement(TxRoot, null,
         React.createElement("div", { id: "bot-wrap", style: { width: "360px", height: "220px", display: "flex", flexDirection: "column" } },
           React.createElement("div", { className: "bot-exp-file" },
@@ -140,8 +187,13 @@ describe("Agent narrow Bot/Chat layout", () => {
                   ),
                 ),
                 botRailOpen && React.createElement("aside", { id: "narrow-bot-rail", className: "bot-rail" },
-                  React.createElement("div", { className: "bot-rail-body" },
-                    Array.from({ length: 8 }, (_, idx) => React.createElement("p", { key: idx, className: "bot-rail-none" }, "Routine " + (idx + 1))),
+                  React.createElement("div", { className: "bot-rail-head" },
+                    React.createElement("span", { className: "bot-rail-gap" }),
+                    React.createElement("span", { className: "bot-rail-title" }, "Details"),
+                    React.createElement(TxIconButton, { id: "close-bot-rail", size: "sm", icon: "close", label: "Close details", onClick: () => setBotRailOpen(false) }),
+                  ),
+                  React.createElement("div", { id: "narrow-bot-rail-body", className: "bot-rail-body" },
+                    Array.from({ length: 30 }, (_, idx) => React.createElement("p", { key: idx, className: "bot-rail-none" }, "Routine " + (idx + 1) + ": " + longParagraph)),
                   ),
                 ),
               ),
@@ -165,6 +217,35 @@ describe("Agent narrow Bot/Chat layout", () => {
                 ),
                 React.createElement("span", { id: "ultra-narrow-overflow", className: "bot-head-overflow" },
                   React.createElement(TxIconButton, { size: "sm", icon: "more", label: "Bot actions" }),
+                ),
+              ),
+            ),
+          ),
+        ),
+        React.createElement("div", { id: "timeline-container", style: { width: "420px" } },
+          React.createElement(TxButton, { id: "pause-thinking", size: "sm", onClick: () => setStreamStage("thinking-paused") }, "PauseThinking"),
+          React.createElement(TxButton, { id: "stream-note", size: "sm", onClick: () => setStreamStage("streaming-note") }, "StreamNote"),
+          React.createElement(TxButton, { id: "finish-stream", size: "sm", onClick: () => setStreamStage("done") }, "Finish"),
+          React.createElement("div", { id: "timeline-items" },
+            React.createElement(Items, { items: timelineItems, actions: noopActions }),
+          ),
+          React.createElement("div", { id: "long-work-items" },
+            React.createElement(Items, { items: longRunningItems, actions: noopActions }),
+          ),
+        ),
+        React.createElement("div", { id: "bot-settings-narrow", style: { width: "300px" } },
+          React.createElement("div", { className: "bot-settings" },
+            React.createElement(TxSettingsGroup, { title: "Memory", className: "bot-card" },
+              React.createElement(TxRow, { title: "Remember across runs" },
+                React.createElement(TxSwitch, { hideLabel: true, label: "Remember across runs", checked: memoryOn, onCheckedChange: setMemoryOn }),
+              ),
+            ),
+            React.createElement(TxSettingsGroup, { title: "Experience", className: "bot-card" },
+              React.createElement("div", { className: "bot-row-stack" },
+                React.createElement(TxRow, { title: "Learn from finished work" },
+                  React.createElement(TxSegmented, { size: "sm", value: "off", onChange: () => {}, options: [
+                    { value: "off", label: "Off" }, { value: "ask", label: "Ask first" }, { value: "auto", label: "Auto" },
+                  ] }),
                 ),
               ),
             ),
@@ -313,13 +394,44 @@ describe("Agent narrow Bot/Chat layout", () => {
     await page.close();
   }, 30_000);
 
-  it("scrolls genuinely overflowing Bot messages inside 680x600 narrow split without crushing bot-center when rail is expanded or collapsed", async () => {
+  it("gives narrow Bot details full height with zero 40% cap and restores scrollable Bot messages when closed", async () => {
     const page = await context.newPage();
     await page.setViewportSize({ width: 1280, height: 1400 });
     await page.goto(`${origin}/__agent_layout__`);
-    await page.waitForSelector("#narrow-bot-stream");
+    await page.waitForSelector("#narrow-bot-rail");
 
-    const measure = () => page.evaluate(() => {
+    // Bot details rail open in narrow 680x600 split: occupies 100% of .bot-body, hides .bot-center, and scrolls cleanly
+    const expanded = await page.evaluate(() => {
+      const body = document.querySelector("#narrow-bot-container .bot-body") as HTMLElement;
+      const center = document.getElementById("narrow-bot-center")!;
+      const rail = document.getElementById("narrow-bot-rail")!;
+      const railBody = document.getElementById("narrow-bot-rail-body")!;
+      railBody.scrollTop = 0;
+      railBody.scrollTop = 360;
+      const scrolledMid = railBody.scrollTop;
+      return {
+        bodyHeight: body.getBoundingClientRect().height,
+        bodyWidth: body.getBoundingClientRect().width,
+        railHeight: rail.getBoundingClientRect().height,
+        railWidth: rail.getBoundingClientRect().width,
+        railMaxHeight: getComputedStyle(rail).maxHeight,
+        centerDisplay: getComputedStyle(center).display,
+        railScrollHeight: railBody.scrollHeight,
+        railClientHeight: railBody.clientHeight,
+        scrolledMid,
+      };
+    });
+    expect(expanded.railMaxHeight).toBe("none");
+    expect(expanded.railHeight).toBeGreaterThanOrEqual(expanded.bodyHeight - 1);
+    expect(expanded.railWidth).toBeGreaterThanOrEqual(expanded.bodyWidth - 1);
+    expect(expanded.centerDisplay).toBe("none");
+    expect(expanded.railScrollHeight).toBeGreaterThan(expanded.railClientHeight);
+    expect(expanded.scrolledMid).toBeGreaterThan(0);
+
+    // Close Bot details rail via its narrow header close button and verify Bot stream scrolls cleanly
+    await page.click("#close-bot-rail");
+    await page.waitForSelector("#narrow-bot-rail", { state: "detached" });
+    const collapsed = await page.evaluate(() => {
       const container = document.getElementById("narrow-bot-container")!;
       const center = document.getElementById("narrow-bot-center")!;
       const stream = document.getElementById("narrow-bot-stream")!;
@@ -333,31 +445,17 @@ describe("Agent narrow Bot/Chat layout", () => {
       return {
         containerBottom: container.getBoundingClientRect().bottom,
         composerBottom: composer.getBoundingClientRect().bottom,
-        centerTop: center.getBoundingClientRect().top,
+        centerDisplay: getComputedStyle(center).display,
         centerWidth: center.getBoundingClientRect().width,
-        railBottom: rail ? rail.getBoundingClientRect().bottom : null,
+        railPresent: rail !== null,
         scrollHeight: stream.scrollHeight,
         clientHeight: stream.clientHeight,
         scrolledMid,
         scrolledEnd,
       };
     });
-
-    // Bot details rail expanded
-    const expanded = await measure();
-    expect(expanded.railBottom).not.toBeNull();
-    expect(expanded.railBottom!).toBeLessThanOrEqual(expanded.centerTop + 0.5);
-    expect(expanded.centerWidth).toBeGreaterThanOrEqual(500);
-    expect(expanded.composerBottom).toBeLessThanOrEqual(expanded.containerBottom + 0.5);
-    expect(expanded.scrollHeight).toBeGreaterThan(expanded.clientHeight);
-    expect(expanded.scrolledMid).toBeGreaterThan(0);
-    expect(expanded.scrolledEnd).toBeGreaterThan(expanded.scrolledMid);
-
-    // Collapse Bot details rail and re-verify
-    await page.click("#toggle-bot-rail");
-    await page.waitForSelector("#narrow-bot-rail", { state: "detached" });
-    const collapsed = await measure();
-    expect(collapsed.railBottom).toBeNull();
+    expect(collapsed.railPresent).toBe(false);
+    expect(collapsed.centerDisplay).toBe("flex");
     expect(collapsed.centerWidth).toBeGreaterThanOrEqual(500);
     expect(collapsed.composerBottom).toBeLessThanOrEqual(collapsed.containerBottom + 0.5);
     expect(collapsed.scrollHeight).toBeGreaterThan(collapsed.clientHeight);
@@ -387,6 +485,132 @@ describe("Agent narrow Bot/Chat layout", () => {
     expect(headMetrics.overflowWidth).toBeGreaterThan(0);
     expect(headMetrics.headScrollW).toBeLessThanOrEqual(headMetrics.headClientW + 1);
     expect(headMetrics.overflowRight).toBeLessThanOrEqual(headMetrics.headRight + 0.5);
+
+    await page.close();
+  }, 30_000);
+
+  it("renders thinking as live preview then collapsible Markdown prose, hides actions while streaming, and stacks narrow Bot settings cleanly", async () => {
+    const page = await context.newPage();
+    await page.setViewportSize({ width: 1280, height: 1800 });
+    await page.goto(`${origin}/__agent_layout__`);
+    await page.waitForSelector("#timeline-items");
+
+    // While running: thinking shows live preview with Markdown (no <pre class="chat-code">), streaming answer has no Copy/Fork buttons.
+    const live = await page.evaluate(() => {
+      const box = document.getElementById("timeline-items")!;
+      return {
+        shimmerText: box.querySelector(".chat-shimmer")?.textContent ?? "",
+        hasPreview: box.querySelector(".chat-thinking-preview") !== null,
+        hasPreviewBold: box.querySelector(".chat-thinking-preview strong")?.textContent ?? "",
+        hasCodePre: box.querySelector("pre.chat-code") !== null,
+        streamingAttr: box.querySelector(".chat-answer-block")?.getAttribute("data-streaming"),
+        actionsCount: box.querySelectorAll(".chat-actions").length,
+      };
+    });
+    expect(live.shimmerText).toBe("Thinking…");
+    expect(live.hasPreview).toBe(true);
+    expect(live.hasPreviewBold).toBe("Step 1");
+    expect(live.hasCodePre).toBe(false);
+    expect(live.streamingAttr).toBe("true");
+    expect(live.actionsCount).toBe(0);
+
+    // Collapsing the live thinking preview must NOT leak into multi-step Work and hide subsequent streaming prose!
+    await page.click("#timeline-items .chat-worked-toggle");
+    expect(await page.locator("#timeline-items .chat-thinking-preview").count()).toBe(0);
+    await page.click("#stream-note");
+    const streamingNote = await page.evaluate(() => {
+      const box = document.getElementById("timeline-items")!;
+      return {
+        noteText: box.querySelector(".chat-note")?.textContent?.trim() ?? "",
+        nestedThinkingLabel: box.querySelector(".chat-thinking .chat-worked-label")?.textContent ?? "",
+      };
+    });
+    expect(streamingNote.noteText).toBe("Live streaming answer prose...");
+    expect(streamingNote.nestedThinkingLabel).toBe("Thought for 2s");
+
+    // When a single thinking step finishes while the turn is still running (before next token/tool arrives),
+    // it MUST stay in a single-level "Thought for 2s" layout without jumping into a nested "Working -> Thought" wrapper!
+    await page.click("#pause-thinking");
+    const paused = await page.evaluate(() => {
+      const box = document.getElementById("timeline-items")!;
+      return {
+        label: box.querySelector(".chat-worked-label")?.textContent ?? "",
+        shimmerCount: box.querySelectorAll(".chat-shimmer").length,
+        nestedThinkingCount: box.querySelectorAll(".chat-thinking").length,
+      };
+    });
+    expect(paused.label).toBe("Thought for 2s");
+    expect(paused.shimmerCount).toBe(0);
+    expect(paused.nestedThinkingCount).toBe(0);
+
+    // Long running turns (> LIVE_STEPS = 3) collapse earlier steps behind "2 earlier steps" and expand on click.
+    const longCollapsed = await page.evaluate(() => {
+      const box = document.getElementById("long-work-items")!;
+      return {
+        earlierText: box.querySelector(".chat-work-earlier")?.textContent ?? "",
+        stepLabels: Array.from(box.querySelectorAll(".chat-step-label")).map(el => el.textContent),
+      };
+    });
+    expect(longCollapsed.earlierText).toBe("2 earlier steps");
+    expect(longCollapsed.stepLabels).toEqual(["Step 3", "Step 4", "Step 5"]);
+
+    await page.click("#long-work-items .chat-work-earlier");
+    const longExpanded = await page.evaluate(() => {
+      const box = document.getElementById("long-work-items")!;
+      return {
+        hasEarlier: box.querySelector(".chat-work-earlier") !== null,
+        stepLabels: Array.from(box.querySelectorAll(".chat-step-label")).map(el => el.textContent),
+      };
+    });
+    expect(longExpanded.hasEarlier).toBe(false);
+    expect(longExpanded.stepLabels).toEqual(["Step 1", "Step 2", "Step 3", "Step 4", "Step 5"]);
+
+    // After finishing: thinking folds to "Thought for 2s" and expands on click to readable Markdown prose (not <pre>); answer reveals actions.
+    await page.click("#finish-stream");
+    const settled = await page.evaluate(() => {
+      const box = document.getElementById("timeline-items")!;
+      return {
+        label: box.querySelector(".chat-worked-label")?.textContent ?? "",
+        bodyVisibleBeforeClick: box.querySelector(".chat-thinking-body") !== null,
+        actionsCount: box.querySelectorAll(".chat-actions").length,
+      };
+    });
+    expect(settled.label).toBe("Thought for 2s");
+    expect(settled.bodyVisibleBeforeClick).toBe(false);
+    expect(settled.actionsCount).toBe(1);
+
+    await page.click("#timeline-items .chat-worked-toggle");
+    const expanded = await page.evaluate(() => {
+      const box = document.getElementById("timeline-items")!;
+      return {
+        hasBody: box.querySelector(".chat-thinking-body") !== null,
+        bodyBold: box.querySelector(".chat-thinking-body strong")?.textContent ?? "",
+        hasCodePre: box.querySelector("pre.chat-code") !== null,
+      };
+    });
+    expect(expanded.hasBody).toBe(true);
+    expect(expanded.bodyBold).toBe("Step 1");
+    expect(expanded.hasCodePre).toBe(false);
+
+    // Narrow 300px Bot settings: Memory off has exactly 1 row inside card; Experience stacks segmented control cleanly below 1-line title.
+    const settingsMetrics = await page.evaluate(() => {
+      const root = document.getElementById("bot-settings-narrow")!;
+      const cards = root.querySelectorAll(".tx-settings-card");
+      const memChildren = cards[0].children.length;
+      const expTitle = cards[1].querySelector(".tx-settings-name") as HTMLElement;
+      const expSeg = cards[1].querySelector(".tx-seg") as HTMLElement;
+      return {
+        memChildren,
+        expTitleBottom: expTitle.getBoundingClientRect().bottom,
+        expTitleHeight: expTitle.getBoundingClientRect().height,
+        expSegTop: expSeg.getBoundingClientRect().top,
+        expSegWidth: expSeg.getBoundingClientRect().width,
+      };
+    });
+    expect(settingsMetrics.memChildren).toBe(1);
+    expect(settingsMetrics.expTitleHeight).toBeLessThanOrEqual(28);
+    expect(settingsMetrics.expSegTop).toBeGreaterThanOrEqual(settingsMetrics.expTitleBottom - 1);
+    expect(settingsMetrics.expSegWidth).toBeGreaterThanOrEqual(240);
 
     await page.close();
   }, 30_000);

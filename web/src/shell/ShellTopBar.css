@@ -11,13 +11,12 @@
   --talyx-logo-size: 28px;
   --talyx-window-button: 46px;
   --talyx-ws-tab-max: 220px;
-  position: sticky;
-  top: 0;
+  position: relative;
   z-index: 40;
   display: flex;
+  flex: 0 0 var(--tx-topbar-height);
   align-items: center;
   height: var(--tx-topbar-height);
-  margin-bottom: calc(-1 * var(--tx-topbar-height));
   min-width: 0;
   padding-left: var(--tx-space-2-half);
   background: linear-gradient(180deg, color-mix(in srgb, var(--tx-bg) 55%, transparent), color-mix(in srgb, var(--tx-bg) 20%, transparent));
@@ -28,6 +27,11 @@
   line-height: normal;
   color: var(--tx-text);
   user-select: none;
+}
+.talyx-topbar[data-place="home"] {
+  position: sticky;
+  top: 0;
+  margin-bottom: calc(-1 * var(--tx-topbar-height));
 }
 :root[data-theme="light"] .talyx-topbar {
   background: linear-gradient(180deg, color-mix(in srgb, var(--tx-bg) 36%, transparent), color-mix(in srgb, var(--tx-bg) 10%, transparent));
@@ -79,22 +83,6 @@
   [role="alertdialog"],
   [role="menu"]
 ) {
-  -webkit-app-region: no-drag;
-}
-
-/* Top-document drag proxy for active workspace iframes: Chromium ignores `-webkit-app-region: drag` inside
-   child frames, so the top window mirrors the iframe top bar's drag strip and interactive cutouts with
-   `pointer-events: none` (preserving native OS dragging, snapping, and click-through to iframe controls). */
-.talyx-iframe-drag-bar {
-  position: fixed;
-  z-index: 40;
-  pointer-events: none;
-  -webkit-app-region: drag;
-}
-.talyx-iframe-drag-cutout {
-  position: fixed;
-  z-index: 41;
-  pointer-events: none;
   -webkit-app-region: no-drag;
 }
 
@@ -332,10 +320,6 @@
 }
 #talyx-layout-manager-candidate .product > main > .screen > :is(.manager-shell, .news-shell) {
   border-top: var(--tx-topbar-height) solid transparent;
-}
-#talyx-layout-manager-candidate[data-screen="workspace"] .product > main {
-  box-sizing: border-box;
-  padding-top: var(--tx-topbar-height);
 }
 
 @media (prefers-reduced-motion: reduce) {

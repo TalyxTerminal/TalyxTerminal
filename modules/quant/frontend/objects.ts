@@ -387,20 +387,21 @@ export interface DataDefaults {
   account: {currency: string; capital: number; leverage: number; fee: {maker: number; taker: number} | null; defaults: {capital: number; leverage: number; fee: {maker: number; taker: number} | null}};
   strategy?: Pick<
     import("./strategy/api").RunSettingsView,
-    "defaults" | "kind" | "applicable" | "commission" | "markets" | "currencies" | "isMultiMarket" | "isMultiCurrency" | "capabilities" | "strategyCapabilities" | "reportProjection" | "notes"
+    "defaults" | "kind" | "applicable" | "commission" | "markets" | "currencies" | "isMultiMarket" | "isMultiCurrency" | "hasFundamentalsEligible" | "capabilities" | "strategyCapabilities" | "reportProjection" | "notes"
   >;
   market?: string;
   markets?: string[];
   currencies?: string[];
   isMultiMarket?: boolean;
   isMultiCurrency?: boolean;
+  hasFundamentalsEligible?: boolean | null;
   timezone?: string;
   dayStart?: string;
   fill?: string;
   shorting?: boolean;
   costs?: Record<string, unknown>;
   exchange?: Record<string, unknown>;
-  capabilities?: Record<string, unknown>;
+  capabilities?: Record<string, unknown> | Record<string, unknown>[];
   reportProjection?: import("./strategy/api").ReportProjection;
   notes?: string[];
 }
@@ -789,11 +790,12 @@ export const api = (ctx: ModuleContext) => {
         currencies?: string[];
         isMultiMarket?: boolean;
         isMultiCurrency?: boolean;
+        hasFundamentalsEligible?: boolean | null;
         run: import("./strategy/api").RunSettings;
         kind: import("./strategy/api").MarketKind;
         applicable: import("./strategy/api").RunSettingsView["applicable"];
         commission: import("./strategy/api").RunSettingsView["commission"];
-        capabilities?: Record<string, unknown>;
+        capabilities?: Record<string, unknown> | Record<string, unknown>[];
         strategyCapabilities?: import("./strategy/capabilities").StrategyCapabilities;
         reportProjection?: import("./strategy/api").ReportProjection;
         notes?: string[];
@@ -811,6 +813,7 @@ export const api = (ctx: ModuleContext) => {
         currencies: def.currencies,
         isMultiMarket: def.isMultiMarket,
         isMultiCurrency: def.isMultiCurrency,
+        hasFundamentalsEligible: def.hasFundamentalsEligible,
         timezone: def.timezone,
         dayStart: def.dayStart,
         fill,
@@ -829,6 +832,7 @@ export const api = (ctx: ModuleContext) => {
           currencies: def.currencies,
           isMultiMarket: def.isMultiMarket,
           isMultiCurrency: def.isMultiCurrency,
+          hasFundamentalsEligible: def.hasFundamentalsEligible,
           capabilities: def.capabilities,
           strategyCapabilities: def.strategyCapabilities,
           reportProjection: def.reportProjection,

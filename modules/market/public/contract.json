@@ -5326,6 +5326,18 @@
      "title": "Failed",
      "type": "integer"
     },
+    "canRetry": {
+     "default": false,
+     "title": "Canretry",
+     "type": "boolean"
+    },
+    "failures": {
+     "items": {
+      "$ref": "#/$defs/Failure"
+     },
+     "title": "Failures",
+     "type": "array"
+    },
     "waitingFor": {
      "anyOf": [
       {
@@ -5517,7 +5529,17 @@
    "additionalProperties": false,
    "properties": {
     "operation": {
-     "anyOf": [
+     "discriminator": {
+      "mapping": {
+       "cancel": "#/$defs/ChangeDownload",
+       "inspect_resume": "#/$defs/ChangeDownload",
+       "list": "#/$defs/ListDownloads",
+       "resume": "#/$defs/ChangeDownload",
+       "resume_paid": "#/$defs/ChangeDownload"
+      },
+      "propertyName": "op"
+     },
+     "oneOf": [
       {
        "$ref": "#/$defs/ListDownloads"
       },
@@ -8677,7 +8699,8 @@
       "found",
       "redirect",
       "ambiguous",
-      "not_found"
+      "not_found",
+      "unavailable"
      ],
      "title": "Status",
      "type": "string"
@@ -8768,6 +8791,17 @@
      ],
      "default": null,
      "title": "Conflicts"
+    },
+    "problem": {
+     "anyOf": [
+      {
+       "$ref": "#/$defs/Problem"
+      },
+      {
+       "type": "null"
+      }
+     ],
+     "default": null
     }
    },
    "required": [
@@ -10004,8 +10038,16 @@
      "type": "string"
     },
     "instrumentId": {
-     "title": "Instrumentid",
-     "type": "string"
+     "anyOf": [
+      {
+       "type": "string"
+      },
+      {
+       "type": "null"
+      }
+     ],
+     "default": null,
+     "title": "Instrumentid"
     },
     "quote": {
      "anyOf": [
@@ -10032,7 +10074,6 @@
    },
    "required": [
     "symbol",
-    "instrumentId",
     "quote",
     "problem"
    ],
@@ -12105,8 +12146,7 @@
      "anyOf": [
       {
        "items": {
-        "additionalProperties": true,
-        "type": "object"
+        "$ref": "#/$defs/ScreenCondition"
        },
        "type": "array"
       },
@@ -12698,6 +12738,68 @@
    "title": "ScanImport",
    "type": "object"
   },
+  "ScreenCondition": {
+   "properties": {
+    "field": {
+     "maxLength": 256,
+     "minLength": 1,
+     "title": "Field",
+     "type": "string"
+    },
+    "op": {
+     "enum": [
+      ">",
+      ">=",
+      "<",
+      "<=",
+      "==",
+      "!=",
+      "gt",
+      "gte",
+      "lt",
+      "lte",
+      "eq",
+      "ne",
+      "between",
+      "in",
+      "not in",
+      "expr"
+     ],
+     "title": "Op",
+     "type": "string"
+    },
+    "rhs": {
+     "default": null,
+     "title": "Rhs"
+    },
+    "lo": {
+     "default": null,
+     "title": "Lo"
+    },
+    "hi": {
+     "default": null,
+     "title": "Hi"
+    },
+    "label": {
+     "anyOf": [
+      {
+       "type": "string"
+      },
+      {
+       "type": "null"
+      }
+     ],
+     "default": null,
+     "title": "Label"
+    }
+   },
+   "required": [
+    "field",
+    "op"
+   ],
+   "title": "ScreenCondition",
+   "type": "object"
+  },
   "ScreenDelete": {
    "additionalProperties": false,
    "properties": {
@@ -12909,8 +13011,7 @@
      "anyOf": [
       {
        "items": {
-        "additionalProperties": true,
-        "type": "object"
+        "$ref": "#/$defs/ScreenCondition"
        },
        "type": "array"
       },
@@ -13293,8 +13394,7 @@
      "anyOf": [
       {
        "items": {
-        "additionalProperties": true,
-        "type": "object"
+        "$ref": "#/$defs/ScreenCondition"
        },
        "type": "array"
       },
@@ -13548,7 +13648,8 @@
        "enum": [
         "market",
         "watchlist",
-        "instruments"
+        "instruments",
+        "symbols"
        ],
        "type": "string"
       },
@@ -18310,7 +18411,16 @@
    "additionalProperties": false,
    "properties": {
     "operation": {
-     "anyOf": [
+     "discriminator": {
+      "mapping": {
+       "delete": "#/$defs/ScreenDelete",
+       "migrate": "#/$defs/ScreenMigrate",
+       "save": "#/$defs/ScreenSave",
+       "save_script": "#/$defs/ScreenSaveScript"
+      },
+      "propertyName": "op"
+     },
+     "oneOf": [
       {
        "$ref": "#/$defs/ScreenSave"
       },
@@ -18442,7 +18552,16 @@
    "additionalProperties": false,
    "properties": {
     "operation": {
-     "anyOf": [
+     "discriminator": {
+      "mapping": {
+       "create": "#/$defs/WatchlistCreate",
+       "delete": "#/$defs/WatchlistDelete",
+       "migrate": "#/$defs/WatchlistMigrate",
+       "update": "#/$defs/WatchlistUpdate"
+      },
+      "propertyName": "op"
+     },
+     "oneOf": [
       {
        "$ref": "#/$defs/WatchlistCreate"
       },

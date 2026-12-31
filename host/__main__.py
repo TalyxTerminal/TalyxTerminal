@@ -13,6 +13,7 @@ from pathlib import Path
 from talyx_sdk.process import raise_macos_nofile_limit
 
 from .app import ROOT, Host, HostConfig
+from .files import default_data_dir
 from .instance import AppInstallMutex, HostInstance
 from .server import run
 
@@ -21,7 +22,7 @@ DAILY_DATA = ROOT / "data" / "store"
 
 def main() -> None:
     parser = argparse.ArgumentParser(description="Run the TALYX Host")
-    parser.add_argument("--data-dir", default=os.environ.get("TALYX_DATA_DIR") or str(DAILY_DATA))
+    parser.add_argument("--data-dir", default=str(default_data_dir()))
     parser.add_argument("--user-dir", default=None,
                         help="the user's files: default user/ with the daily data (data/store), else the data dir")
     parser.add_argument("--port", type=int, default=8000)

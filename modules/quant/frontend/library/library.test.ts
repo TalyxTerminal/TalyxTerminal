@@ -4,6 +4,7 @@ import { libraryApi, type ImportPreviewView } from "./api";
 import { deleteBlockReason, extractConflictRefs } from "./ArchiveSheet";
 import { bindingLabel, ownerLabel } from "./format";
 import {
+  STANDARD_CALENDARS,
   buildPreviewRequest,
   canAdvanceStep1,
   canAdvanceStep2,
@@ -13,7 +14,7 @@ import {
 } from "./ImportWizard";
 import { buildValuesQuery } from "./ItemValues";
 import { buildDownstreamOptions, tabsFor } from "./LibraryItem";
-import { clampSplit, neighbour } from "./LibraryPage";
+import { clampSplit, neighbour, resolveLibraryKeyAction } from "./LibraryPage";
 import { formatSnapshotMeta, KIND_LABEL } from "./LibraryTable";
 import { openRunInChart } from "../shared/openInChart";
 
@@ -99,6 +100,83 @@ describe("Passive Library pure helpers", () => {
     expect(clampSplit(1200, 10)).toBeGreaterThanOrEqual(300);
   });
 
+  it("pierces Shadow DOM overlays and excludes combobox/menu/listbox roles from LibraryPage keyboard shortcuts", () => {
+    const emptyDoc = { nodeType: 9, querySelector: () => null } as unknown as ParentNode;
+    const hasSelector = (selector: string, matchedRoles: string[]) => {
+      const parts = selector.split(",").map(part => part.trim());
+      return matchedRoles.some(role => parts.includes(role));
+    };
+    const makeEl = (matchedRoles: string[], root: unknown = emptyDoc) => ({
+      closest: (selector: string) => (hasSelector(selector, matchedRoles) ? ({} as Element) : null),
+      matches: (selector: string) => hasSelector(selector, matchedRoles),
+      getRootNode: () => root,
+    }) as unknown as Element;
+
+    const plainRow = makeEl([]);
+    expect(resolveLibraryKeyAction({ key: "ArrowDown", target: plainRow, defaultPrevented: false }, { open: true, doc: emptyDoc })).toBe("next");
+    expect(resolveLibraryKeyAction({ key: "ArrowUp", target: plainRow, defaultPrevented: false }, { open: true, doc: emptyDoc })).toBe("prev");
+    expect(resolveLibraryKeyAction({ key: "Escape", target: plainRow, defaultPrevented: false }, { open: true, doc: emptyDoc })).toBe("close");
+    expect(resolveLibraryKeyAction({ key: "Escape", target: plainRow, defaultPrevented: false }, { open: false, doc: emptyDoc })).toBeNull();
+
+    // Open menu/popper/alertdialog inside a ShadowRoot (invisible to document.querySelector) must block Escape and Arrow keys
+    for (const overlay of ["[data-radix-popper-content-wrapper]", '[role="alertdialog"]']) {
+      const shadowWithOverlay = {
+        nodeType: 11,
+        querySelector: (selector: string) => (selector.includes(overlay) ? ({} as Element) : null),
+      } as unknown as ShadowRoot;
+      const shadowHost = makeEl([], emptyDoc);
+      const shadowPlainEl = makeEl([], shadowWithOverlay);
+      for (const key of ["Escape", "ArrowDown", "ArrowUp"]) {
+        expect(
+          resolveLibraryKeyAction(
+            { key, target: shadowHost, defaultPrevented: false, composedPath: () => [shadowPlainEl, shadowWithOverlay, shadowHost] },
+            { open: true, rootNode: shadowWithOverlay, doc: emptyDoc },
+          ),
+        ).toBeNull();
+      }
+    }
+    const shadowHost = makeEl([], emptyDoc);
+
+    // Retargeted Shadow DOM events: a closed TxSelect trigger (role=combobox) blocks Arrows (which open it) but allows Escape to close the pane
+    const shadowEmpty = { nodeType: 11, querySelector: () => null } as unknown as ShadowRoot;
+    const closedSelect = makeEl(['[role="combobox"]'], shadowEmpty);
+    expect(
+      resolveLibraryKeyAction(
+        { key: "Escape", target: shadowHost, defaultPrevented: false, composedPath: () => [closedSelect, shadowEmpty, shadowHost] },
+        { open: true, rootNode: shadowEmpty, doc: emptyDoc },
+      ),
+    ).toBe("close");
+    for (const key of ["ArrowDown", "ArrowUp"]) {
+      expect(
+        resolveLibraryKeyAction(
+          { key, target: shadowHost, defaultPrevented: false, composedPath: () => [closedSelect, shadowEmpty, shadowHost] },
+          { open: true, rootNode: shadowEmpty, doc: emptyDoc },
+        ),
+      ).toBeNull();
+    }
+
+    // Open combobox/menu/menuitem*/listbox/option yield on Escape & Arrows
+    for (const role of [
+      '[role="combobox"][aria-expanded="true"]',
+      '[role="menu"]',
+      '[role="menuitem"]',
+      '[role="menuitemcheckbox"]',
+      '[role="menuitemradio"]',
+      '[role="listbox"]',
+      '[role="option"]',
+    ]) {
+      const inner = makeEl([role], shadowEmpty);
+      for (const key of ["Escape", "ArrowDown", "ArrowUp"]) {
+        expect(
+          resolveLibraryKeyAction(
+            { key, target: shadowHost, defaultPrevented: false, composedPath: () => [inner, shadowEmpty, shadowHost] },
+            { open: true, rootNode: shadowEmpty, doc: emptyDoc },
+          ),
+        ).toBeNull();
+      }
+    }
+  });
+
   it("builds read_library_values queries with asOf, date, order, symbols, and cursor", () => {
     expect(
       buildValuesQuery({
@@ -171,7 +249,7 @@ describe("3-Step CSV/Parquet Import Wizard helpers & API dispatch", () => {
     expect(canAdvanceStep2({ ...ret, currency: "" })).toBe(false);
     expect(canAdvanceStep2(ret)).toBe(true);
 
-    const retReq = buildPreviewRequest({ ...ret, filePath: "returns.csv", outsideWorkspace: true });
+    const retReq = buildPreviewRequest({ ...ret, filePath: "returns.csv", marketHint: "US", outsideWorkspace: true });
     expect(retReq).toMatchObject({
       kind: "strategy_returns",
       currency: "USD",
@@ -179,6 +257,20 @@ describe("3-Step CSV/Parquet Import Wizard helpers & API dispatch", () => {
       netOfCost: true,
       outsideWorkspace: true,
     });
+    // strategy_returns never resolves symbols so marketHint is omitted from preview payloads
+    expect(retReq.marketHint).toBeUndefined();
+
+    // Signal preview forwards FX market hint cleanly (crypto uses exchange prefixes on Auto)
+    expect(buildPreviewRequest({ ...sigReady, marketHint: "FX" }).marketHint).toBe("FX");
+
+    // Standard calendar dropdown options use human-readable names (not raw MIC codes) and support custom calendar IDs
+    expect(STANDARD_CALENDARS.map(c => c.id)).toEqual(["XNYS", "XSHG", "XHKG", "XTAI", "24_7", "FX_24_5"]);
+    for (const cal of STANDARD_CALENDARS) {
+      expect(cal.label()).not.toContain(cal.id);
+    }
+    expect(canAdvanceStep2({ ...ret, calendarId: "" })).toBe(false);
+    expect(canAdvanceStep2({ ...ret, calendarId: "XLON" })).toBe(true);
+    expect(buildPreviewRequest({ ...ret, filePath: "returns.csv", calendarId: "XLON" }).calendarId).toBe("XLON");
 
     const preview: ImportPreviewView = {
       previewId: "imp_1",

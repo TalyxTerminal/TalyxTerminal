@@ -127,6 +127,7 @@ _SERVICE_DELEGATES: dict[str, str] = {
     "_fetch_tencent_minute_batch": "_transport",
     "_local_summary": "_transport",
     "_market_instruments": "_transport",
+    "_active_equity_catalog": "_transport",
     "load_cn_boards": "_cn",
     "load_cn_pool": "_cn",
     "_synthesize_cn_industries": "_cn",
@@ -166,11 +167,20 @@ class BoardService:
         self._cn_sector_constituents: dict[str, list[dict[str, Any]]] = _BoundedDict(256)
         self._cn_csi300_snapshot: list[dict[str, Any]] = []
         self._cn_all_snapshot: list[dict[str, Any]] = []
+        self._cn_all_sample_snapshot: list[dict[str, Any]] = []
+        self._cn_all_meta: dict[str, Any] = {}
+        self._cn_all_full_at: float = 0.0
         self._us_top_snapshot: list[dict[str, Any]] = []
         self._us_all_snapshot: list[dict[str, Any]] = []
         self._us_breadth_pcts: list[float] = []
         self._us_breadth_turnover: float | None = None
-        self._hk_snapshot: dict[str, Any] = {"total": 0, "rows": [], "mapGroups": []}
+        self._us_breadth_meta: dict[str, Any] = {}
+        self._hk_all_snapshot: dict[str, Any] = {"total": 0, "rows": [], "mapGroups": []}
+        self._hk_all_full_at: float = 0.0
+        self._hk_snapshot: dict[str, Any] = {
+            "total": 0, "rows": [], "mapGroups": [],
+            "scope": "sample", "sampleSize": 0, "catalogSize": 0, "degradedReason": None,
+        }
         self._tw_snapshot: dict[str, Any] = {
             "total": 0, "rows": [], "mapGroups": [], "snapshotMode": None,
             "tradeDate": None, "settledExchanges": [], "indices": {}, "marketTurnover": None,

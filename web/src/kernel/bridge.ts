@@ -42,6 +42,9 @@ export class BridgeClient implements Remote {
    *  same Host process (same ``bootId``, e.g. OS sleep/resume) resumes sessions and streams smoothly without reload. */
   onHostRestart: () => void = () => location.reload();
   private welcomed = false;
+  /** True on the top-level shell host window: omits the mirrored `ws` envelope claim on global `platform.*`
+   *  RPCs and streams so an externally closed workspace never poisons top-window global calls with `target_gone`. */
+  shellHost = false;
   windowActions: WindowActions = {};
   constructor(readonly kernel: FrontendKernel, readonly url?: string) {
     kernel.remote = this;
@@ -116,6 +119,21 @@ export class BridgeClient implements Remote {
     const pending = this.pending.get(id);
     if (pending) { clearTimeout(pending.timer); pending.removeAbort?.(); this.pending.delete(id); }
   }
+  private shouldAttachWorkspace(envelope: Envelope): boolean {
+    if (!this.shellHost) return true;
+    const cap = typeof envelope.cap === "string" ? envelope.cap : "";
+    if (!cap.startsWith("platform.")) return true;
+    if (envelope.t !== "call") return false;
+    return cap.startsWith("platform.panels.")
+      || cap.startsWith("platform.changes.")
+      || cap === "platform.workspace.save"
+      || cap === "platform.workspace.save_current"
+      || cap === "platform.workspace.rename"
+      || cap === "platform.notifications.send"
+      || cap === "platform.notifications.toast"
+      || cap === "platform.community.check_conflict"
+      || cap === "platform.community.import";
+  }
   private async request(envelope: Envelope, body: Json, options: { signal?: AbortSignal } = {}): Promise<Json> {
     if (this.stopped) throw failure("connection_lost", undefined, undefined, "not_started");
     const deadline = Date.now() + CALL_SECONDS * 1000;
@@ -132,8 +150,9 @@ export class BridgeClient implements Remote {
       options.signal?.addEventListener("abort", abort, { once: true });
       pending.removeAbort = () => options.signal?.removeEventListener("abort", abort);
       this.pending.set(id, pending);
-      // Every call says which workspace this window shows; the Host never has to have heard of the binding first.
-      const ws = this.kernel.workspace.identity.get()?.workspaceId;
+      // Every workspace-scoped call says which workspace this window shows; the Host never has to have heard of the
+      // binding first. Top-window global platform RPCs omit `ws` so closing a workspace never poisons them.
+      const ws = this.shouldAttachWorkspace(envelope) ? this.kernel.workspace.identity.get()?.workspaceId : undefined;
       try { this.send({ ...(ws ? { ws } : {}), ...envelope, id }, body); }
       catch (error) { reject(error); this.retire(id); }
     });

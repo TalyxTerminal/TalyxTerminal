@@ -400,3 +400,115 @@ def test_a_script_winhttp_cannot_evaluate_continues_to_manual(settings):
         settings.update(AutoConfigURL=f"http://127.0.0.1:{port}/rules.pac", ProxyEnable=1, ProxyServer="manual:80")
         assert network.system_route("https://origin.invalid/").proxy == "http://manual:80"
         assert not network.has_unsupported_pac()
+
+
+def test_retire_network_connections_supports_non_weakrefable_transports():
+    """uvloop SSL/TCP transports disallow weakrefs; retiring must still track and close them cleanly."""
+    import gc
+
+    class SlottedTransport:
+        __slots__ = ("closed", "_protocol")
+
+        def __init__(self, protocol=None):
+            self.closed = False
+            self._protocol = protocol
+
+        def get_protocol(self):
+            return self._protocol
+
+        def is_closing(self):
+            return self.closed
+
+        def close(self):
+            self.closed = True
+
+    class WeakrefableProtocol:
+        def __init__(self):
+            self.transport = None
+
+    class FakeConnection:
+        def __init__(self, transport, protocol=None):
+            self.transport = transport
+            self.protocol = protocol
+
+    async def scenario():
+        loop = asyncio.get_running_loop()
+        tracker = network._transports.setdefault(loop, network._TrackedTransports())
+
+        # Case 1: non-weakrefable transport paired with weakref-able protocol (uvloop + aiohttp ResponseHandler).
+        live_proto = WeakrefableProtocol()
+        live_transport = SlottedTransport(live_proto)
+        live_proto.transport = live_transport
+        tracker.add(FakeConnection(live_transport, live_proto))
+
+        # Dropped protocol must be garbage-collected rather than pinned by the tracker.
+        temp_proto = WeakrefableProtocol()
+        temp_transport = SlottedTransport(temp_proto)
+        temp_proto.transport = temp_transport
+        tracker.add(FakeConnection(temp_transport, temp_proto))
+        del temp_proto, temp_transport
+        gc.collect()
+        assert len(tracker._protocols) == 1
+
+        # Case 2: non-weakrefable transport with no protocol falls back to closing-pruned set.
+        stale = SlottedTransport()
+        stale.closed = True
+        active_orphan = SlottedTransport()
+        tracker.add(FakeConnection(stale, None))
+        tracker.add(FakeConnection(active_orphan, None))
+        assert stale not in tracker._strong
+
+        network.retire_network_connections()
+        assert live_transport.closed is True
+        assert active_orphan.closed is True
+
+    asyncio.run(scenario())
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="uvloop is POSIX-only")
+def test_system_client_session_https_works_under_uvloop(tmp_path):
+    """Real uvloop _SSLProtocolTransport connections through SystemConnector must not fail on weakref."""
+    import ssl
+    from datetime import UTC, datetime, timedelta
+
+    import uvloop
+    from aiohttp import web
+    from cryptography import x509
+    from cryptography.hazmat.primitives import hashes, serialization
+    from cryptography.hazmat.primitives.asymmetric import ec
+    from cryptography.x509.oid import NameOID
+
+    cert_path, key_path = tmp_path / "uv.pem", tmp_path / "uv.key"
+    key = ec.generate_private_key(ec.SECP256R1())
+    name = x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, "127.0.0.1")])
+    now = datetime.now(UTC)
+    cert = (x509.CertificateBuilder().subject_name(name).issuer_name(name).public_key(key.public_key())
+            .serial_number(1).not_valid_before(now - timedelta(days=1)).not_valid_after(now + timedelta(days=1))
+            .add_extension(x509.SubjectAlternativeName([x509.IPAddress(network.ip_address("127.0.0.1"))]), False)
+            .add_extension(x509.BasicConstraints(ca=True, path_length=None), True)
+            .sign(key, hashes.SHA256()))
+    cert_path.write_bytes(cert.public_bytes(serialization.Encoding.PEM))
+    key_path.write_bytes(key.private_bytes(serialization.Encoding.PEM, serialization.PrivateFormat.PKCS8,
+                                           serialization.NoEncryption()))
+    server_tls = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+    server_tls.load_cert_chain(cert_path, key_path)
+    client_tls = ssl.create_default_context(cafile=str(cert_path))
+
+    async def scenario():
+        app = web.Application()
+        app.router.add_get("/ping", lambda _req: web.Response(text="pong"))
+        runner = web.AppRunner(app)
+        await runner.setup()
+        try:
+            site = web.TCPSite(runner, "127.0.0.1", 0, ssl_context=server_tls)
+            await site.start()
+            port = runner.addresses[0][1]
+            async with network.system_client_session(ssl=client_tls, route_resolver=lambda _u: network.ProxyRoute()) as client:
+                async with client.get(f"https://127.0.0.1:{port}/ping") as resp:
+                    assert resp.status == 200
+                    assert await resp.text() == "pong"
+            network.retire_network_connections()
+        finally:
+            await runner.cleanup()
+
+    uvloop.run(scenario())

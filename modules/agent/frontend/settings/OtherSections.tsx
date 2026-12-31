@@ -60,7 +60,7 @@ function Search({ settings, client, refresh }: { settings: AgentSettings; client
           {mode === "fixed" && official.map(connection => <option key={connection.id} value={`official:${connection.id}`}>{OFFICIAL_SEARCH[connection.providerId]}{connection.site ? ` · ${connection.name}` : ""}</option>)}
         </TxSelect>
       </TxRow>
-      {source === "tavily" && <TxRow title={t("Tavily API key")} detail={search.credential.mask && search.secretRef === "search.tavily" ? t("A key ending {mask} is saved. Enter a new one to replace it.", { mask: search.credential.mask }) : t("Stored in Windows Credential Manager.")}>
+      {source === "tavily" && <TxRow title={t("Tavily API key")} detail={search.credential.locked ? (search.credential.problem?.message || t("System credential store is locked. Unlock it to use this key.")) : search.credential.mask && search.secretRef === "search.tavily" ? t("A key ending {mask} is saved. Enter a new one to replace it.", { mask: search.credential.mask }) : t("Stored in your system's credential store.")}>
         <div className="agent-settings-inline">
           <TxInput aria-label={t("Tavily API key")} type="password" autoComplete="off" value={key} onChange={event => setKey(event.target.value)} />
           <TxButton size="sm" variant="primary" disabled={actions.busy !== null || (!key.trim() && !tavilyReady)} onClick={() => void apply(mode, "tavily")}>

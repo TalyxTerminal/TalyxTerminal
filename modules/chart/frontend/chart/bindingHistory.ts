@@ -42,7 +42,7 @@ export function focusMatchesChart(
   return true;
 }
 
-export type BackfillRequest = { to: number } | { bars: number; direction?: "backward" | "forward" };
+export type BackfillRequest = { to: number; end?: number } | { bars: number; direction?: "backward" | "forward" };
 
 const historyNotices = new Map<string, string>();
 const historyNoticeListeners = new Set<() => void>();
@@ -151,7 +151,7 @@ export function fetchOlderHistory(host: HistoryHost, range: BackfillRequest): bo
   const seriesId = host.document?.series.seriesId;
   setDataLoading(host.chartId, "history");
   const body = "to" in range
-    ? { to: Math.round(range.to) }
+    ? { to: Math.round(range.to), ...(range.end !== undefined ? { end: Math.round(range.end) } : {}) }
     : { bars: Math.round(range.bars), ...(range.direction ? { direction: range.direction } : {}) };
   post(host.ctx, "/charts/backfill", { chartId: host.chartId, ...body }, { timeoutMs: 60_000 }).then((result: {
     loaded: number;

@@ -1,6 +1,6 @@
 import { t } from "./i18n";
 import { useEffect, useState } from "react";
-import { TxAlert, TxButton, TxDialog, TxField, TxInput, TxSection } from "@talyx/sdk";
+import { isImeComposing, TxAlert, TxButton, TxDialog, TxField, TxInput, TxSection } from "@talyx/sdk";
 import type { WorkspaceActivities } from "./workspaceActivityData";
 import "./WorkspaceShell.css";
 
@@ -82,7 +82,7 @@ export function WorkspaceCloseDialog({
     {mode === "close" && unsaved && <p className="talyx-activity-intro">{t("{name} has unsaved changes. Save before closing?", { name: target?.name ?? t("Untitled workspace") })}</p>}
     {needsName && <TxField label={t("Workspace name")}>
       <TxInput autoFocus value={name} disabled={busy} placeholder={t("Workspace name")} onChange={event => setName(event.target.value)}
-        onKeyDown={event => { if (event.key === "Enter" && !saveDisabled) onSave?.(name.trim()); }} />
+        onKeyDown={event => { if (!isImeComposing(event) && event.key === "Enter" && !saveDisabled) onSave?.(name.trim()); }} />
     </TxField>}
     {exitHasUnsaved && <>
       <p className="talyx-activity-intro">
@@ -97,7 +97,7 @@ export function WorkspaceCloseDialog({
         label={unnamedUnsaved.length === 1 ? t("Workspace name") : t("Name for {name}", { name: ws.name ?? t("Untitled workspace") })}>
         <TxInput autoFocus={index === 0} value={exitNames[ws.workspaceId] ?? ""} disabled={busy} placeholder={t("Workspace name")}
           onChange={event => setExitNames(current => ({ ...current, [ws.workspaceId]: event.target.value }))}
-          onKeyDown={event => { if (event.key === "Enter" && !exitSaveDisabled) onSaveExit?.(trimmedExitNames()); }} />
+          onKeyDown={event => { if (!isImeComposing(event) && event.key === "Enter" && !exitSaveDisabled) onSaveExit?.(trimmedExitNames()); }} />
       </TxField>)}
     </>}
     {workspaces.some(item => item.activities.length > 0) && <WorkspaceActivitySummary mode={mode} workspaces={workspaces} moduleName={moduleName} />}

@@ -3,21 +3,34 @@ import { spawn } from "node:child_process";
 import { EventEmitter } from "node:events";
 import fs from "node:fs";
 import http from "node:http";
+import { createRequire } from "node:module";
 import net from "node:net";
 import os from "node:os";
 import path from "node:path";
 import { after, before, describe, it } from "node:test";
 import type { BrowserWindow } from "electron";
 import { WebSocketServer, type WebSocket } from "ws";
-import { buildHostArgs, buildHostEnv, pickBackendPort, probeRunningHost, stopDevFrontend } from "./backend";
+import {
+  buildHostArgs,
+  buildHostEnv,
+  handleBeforeQuitEvent,
+  NORMAL_QUIT_HOST_TIMEOUT_MS,
+  OS_SHUTDOWN_HOST_TIMEOUT_MS,
+  pickBackendPort,
+  probeRunningHost,
+  resolveNodeExecutable,
+  stopDevFrontend,
+} from "./backend";
 import { BridgeError, HostBridge } from "./bridge";
 import { frontendBuildStamp, invalidateStaleWebCache } from "./cache";
 import { capturePanelFromWindow, cropBox, PanelNotCapturableError, rectsClose, saveCapturePng } from "./capture";
-import { DesktopEffectsController } from "./effects";
+import { deliverDesktopToast, DesktopEffectsController, type DesktopNotificationLike } from "./effects";
 import { buildLoginItemSettings, legacyWindowsRunValueName, shouldStartHiddenAtLaunch } from "./loginItem";
+import { buildApplicationMenuTemplate } from "./menus";
 import { WindowManager } from "./windows";
 import {
   dataRootIdentity,
+  detectMacAppTranslocation,
   isAllowedExternalUrl,
   isLoopbackHttpUrl,
   isSameOrigin,
@@ -26,7 +39,7 @@ import {
   resolveUserDataDir,
   shouldHoldAppMutex,
 } from "./paths";
-import { normalizePickOptions } from "./pickOptions";
+import { buildOpenDialogOptions, buildSaveDialogOptions, normalizePickOptions } from "./pickOptions";
 import {
   computeInsetLeftPx,
   computeTrafficLightPosition,
@@ -36,7 +49,7 @@ import {
   resolveThemeBackground,
   validateZoomFactor,
 } from "./theme";
-import { buildWindowsInstallScript, resolveRelaunchCommand } from "./updateInstall";
+import { buildWindowsInstallScript, isInAppUpdateSupported, resolveRelaunchCommand } from "./updateInstall";
 
 function findRepoRoot(startDir = __dirname): string {
   for (const seed of [startDir, process.cwd()]) {
@@ -288,15 +301,125 @@ describe("Host launch env, args, and update install handoff", () => {
         holdAppMutex: true,
         platform: "darwin",
         nodeExecutable: "/Applications/TALYX.app/Contents/MacOS/TALYX",
-        env: { PATH: "/usr/bin:/bin" },
+        existsSync: (p) => p === "/Applications/TALYX.app/Contents/Frameworks/TALYX Helper.app/Contents/MacOS/TALYX Helper",
+        env: { PATH: "/usr/bin:/bin", TALYX_MAC_IN_APP_UPDATE: "1" },
       });
       assert.equal(macEnv.TALYX_PACKAGED_INSTALL, "1");
+      assert.equal(
+        macEnv.TALYX_NODE_EXECUTABLE,
+        "/Applications/TALYX.app/Contents/Frameworks/TALYX Helper.app/Contents/MacOS/TALYX Helper",
+      );
+      assert.equal(macEnv.TALYX_MAC_IN_APP_UPDATE, undefined);
       assert.equal(macEnv.TALYX_LIBOMP_PATH, path.join("/Applications/TALYX.app/Contents/Resources", "lib", "libomp.dylib"));
       assert.ok(macEnv.DYLD_FALLBACK_LIBRARY_PATH?.startsWith(path.join("/Applications/TALYX.app/Contents/Resources", "lib")));
       assert.equal(macEnv.TALYX_RELEASE_LAUNCHER, undefined);
+
+      // Fallback when Helper binary does not exist or in unpackaged dev mode.
+      assert.equal(
+        resolveNodeExecutable({
+          packaged: true,
+          platform: "darwin",
+          execPath: "/Applications/TALYX.app/Contents/MacOS/TALYX",
+          existsSync: () => false,
+        }),
+        "/Applications/TALYX.app/Contents/MacOS/TALYX",
+      );
+      assert.equal(
+        resolveNodeExecutable({
+          packaged: false,
+          platform: "darwin",
+          execPath: "/repo/desktop/node_modules/electron/dist/Electron.app/Contents/MacOS/Electron",
+          existsSync: () => true,
+        }),
+        "/repo/desktop/node_modules/electron/dist/Electron.app/Contents/MacOS/Electron",
+      );
+      assert.equal(isInAppUpdateSupported("win32"), true);
+      assert.equal(isInAppUpdateSupported("darwin"), false);
     } finally {
       fs.rmSync(tmp, { recursive: true, force: true });
     }
+  });
+
+  it("detects macOS App Translocation and read-only mounted DMG volumes without flagging writable external SSDs", () => {
+    assert.deepEqual(
+      detectMacAppTranslocation({
+        platform: "darwin",
+        packaged: true,
+        execPath: "/private/var/folders/xx/yy/T/AppTranslocation/1234/d/TALYX.app/Contents/MacOS/TALYX",
+      }),
+      { translocated: true, reason: "app_translocation" },
+    );
+
+    const probedDmg: string[] = [];
+    assert.deepEqual(
+      detectMacAppTranslocation({
+        platform: "darwin",
+        packaged: true,
+        execPath: "/Volumes/TALYX 0.5.0/TALYX.app/Contents/MacOS/TALYX",
+        isReadOnlyPath: (target) => {
+          probedDmg.push(target);
+          return true;
+        },
+      }),
+      { translocated: true, reason: "mounted_volume" },
+    );
+    assert.deepEqual(probedDmg, ["/Volumes/TALYX 0.5.0"]);
+
+    const probedDotAppVol: string[] = [];
+    assert.deepEqual(
+      detectMacAppTranslocation({
+        platform: "darwin",
+        packaged: true,
+        execPath: "/Volumes/TALYX.app/TALYX.app/Contents/MacOS/TALYX",
+        isReadOnlyPath: (target) => {
+          probedDotAppVol.push(target);
+          return true;
+        },
+      }),
+      { translocated: true, reason: "mounted_volume" },
+    );
+    assert.deepEqual(probedDotAppVol, ["/Volumes/TALYX.app"]);
+
+    const probedSsd: string[] = [];
+    assert.deepEqual(
+      detectMacAppTranslocation({
+        platform: "darwin",
+        packaged: true,
+        execPath: "/Volumes/MySSD/Applications/TALYX.app/Contents/MacOS/TALYX",
+        installRoot: "/Volumes/MySSD/Applications/TALYX.app/Contents/Resources",
+        isReadOnlyPath: (target) => {
+          probedSsd.push(target);
+          return false;
+        },
+      }),
+      { translocated: false, reason: null },
+    );
+    assert.deepEqual(probedSsd, ["/Volumes/MySSD/Applications", "/Volumes/MySSD/Applications"]);
+
+    let applicationsProbed = false;
+    assert.deepEqual(
+      detectMacAppTranslocation({
+        platform: "darwin",
+        packaged: true,
+        execPath: "/Applications/TALYX.app/Contents/MacOS/TALYX",
+        installRoot: "/Applications/TALYX.app/Contents/Resources",
+        isReadOnlyPath: () => {
+          applicationsProbed = true;
+          return true;
+        },
+      }),
+      { translocated: false, reason: null },
+    );
+    assert.equal(applicationsProbed, false);
+
+    assert.deepEqual(
+      detectMacAppTranslocation({
+        platform: "win32",
+        packaged: true,
+        execPath: "/Volumes/TALYX/TALYX.exe",
+      }),
+      { translocated: false, reason: null },
+    );
   });
 
   it("builds Windows update install helper waiting on installDir and relaunching cleanly", () => {
@@ -486,6 +609,46 @@ describe("capture crop math and path picker validation", () => {
 
     assert.throws(() => normalizePickOptions({ mode: "invalid" }));
     assert.throws(() => normalizePickOptions({ mode: "file", filters: [{ name: "", extensions: ["zip"] }] }));
+    assert.throws(() => normalizePickOptions({ mode: "file", allowPackages: "yes" }));
+
+    // macOS folder dialog includes createDirectory, opt-in allowPackages -> treatPackageAsDirectory, and sheet message.
+    const macFolder = buildOpenDialogOptions(
+      normalizePickOptions({ mode: "folder", title: "Pick terminal folder", allowPackages: true }),
+      "darwin",
+    );
+    assert.deepEqual(macFolder.properties, ["openDirectory", "createDirectory", "treatPackageAsDirectory"]);
+    assert.equal(macFolder.message, "Pick terminal folder");
+
+    const macFileDefault = buildOpenDialogOptions(
+      normalizePickOptions({ mode: "file", title: "Pick archive" }),
+      "darwin",
+    );
+    assert.deepEqual(macFileDefault.properties, ["openFile"]);
+    assert.equal(macFileDefault.message, "Pick archive");
+
+    // Save dialog without initialDir passes bare defaultName so the OS remembers the user's last save folder.
+    const macSaveBare = buildSaveDialogOptions(
+      normalizePickOptions({ mode: "save_file", title: "Export backup", defaultName: "backup.zip" }),
+      "darwin",
+    );
+    assert.equal(macSaveBare.defaultPath, "backup.zip");
+    assert.equal(macSaveBare.message, "Export backup");
+
+    // Save dialog with explicit initialDir joins initialDir + defaultName.
+    const macSaveWithDir = buildSaveDialogOptions(
+      normalizePickOptions({
+        mode: "save_file",
+        title: "Export backup",
+        defaultName: "backup.zip",
+        initialDir: os.tmpdir(),
+      }),
+      "darwin",
+    );
+    assert.equal(macSaveWithDir.defaultPath, path.join(path.resolve(os.tmpdir()), "backup.zip"));
+
+    // Save dialog with neither initialDir nor defaultName omits defaultPath entirely.
+    const saveEmpty = buildSaveDialogOptions(normalizePickOptions({ mode: "save_file" }), "win32");
+    assert.equal("defaultPath" in saveEmpty, false);
   });
 });
 
@@ -791,6 +954,8 @@ interface FakeBrowserWindow {
     hideCount: number;
     showCount: number;
     focusCount: number;
+    fullScreenSetCalls: boolean[];
+    trafficLightCalls: Array<{ x: number; y: number }>;
     loadUrls: string[];
   };
   resolveLoad: () => void;
@@ -814,6 +979,8 @@ function createFakeBrowserWindow(
     hideCount: 0,
     showCount: 0,
     focusCount: 0,
+    fullScreenSetCalls: [] as boolean[],
+    trafficLightCalls: [] as Array<{ x: number; y: number }>,
     loadUrls: [] as string[],
   };
   let zoomFactor = 1;
@@ -869,7 +1036,13 @@ function createFakeBrowserWindow(
     isMaximized: () => state.maximized,
     isFullScreen: () => state.fullScreen,
     setBackgroundColor: () => undefined,
-    setWindowButtonPosition: () => undefined,
+    setWindowButtonPosition: (pos: { x: number; y: number }) => {
+      state.trafficLightCalls.push(pos);
+    },
+    setFullScreen: (flag: boolean) => {
+      state.fullScreenSetCalls.push(flag);
+      state.fullScreen = flag;
+    },
     show: () => {
       state.visible = true;
       state.showCount += 1;
@@ -1059,6 +1232,99 @@ describe("WindowManager behavioral guarantees", () => {
     assert.equal(created.length, 1);
     assert.ok(created[0].wc.sent.some((msg) => msg.channel === "talyx:workspace-requested" && msg.payload === "ws-shared"));
   });
+
+  it("exits macOS fullscreen before hiding the last window, activates app on bringToFront, and syncs traffic lights safely", async () => {
+    let fake!: FakeBrowserWindow;
+    let showAppCalls = 0;
+    const focusAppCalls: Array<unknown> = [];
+    const wm = new WindowManager({
+      uiUrl: "http://127.0.0.1:8000/",
+      installRoot: "/repo",
+      preloadPath: "/repo/desktop/dist/preload.cjs",
+      isQuitting: () => false,
+      onExitWindowReset: () => undefined,
+      platform: "darwin",
+      createBrowserWindow: () => {
+        fake = createFakeBrowserWindow(201);
+        return fake.win;
+      },
+      openExternal: async () => undefined,
+      attachContextMenu: () => undefined,
+      showApp: () => { showAppCalls += 1; },
+      focusApp: (opts) => { focusAppCalls.push(opts); },
+      getFocusedWindow: () => fake.win,
+    });
+
+    const managed = await wm.openWindow("ws-mac");
+    fake.finishLoad();
+
+    // While in fullscreen, zoom changes must NOT call setWindowButtonPosition.
+    fake.state.fullScreen = true;
+    fake.state.trafficLightCalls.length = 0;
+    wm.setWindowZoom(managed.webContentsId, 1.25);
+    assert.equal(fake.state.trafficLightCalls.length, 0);
+
+    // Closing the last fullscreen window on macOS exits fullscreen first, then hides on leave-full-screen.
+    const closeRes = fake.triggerClose();
+    assert.equal(closeRes.prevented, true);
+    assert.deepEqual(fake.state.fullScreenSetCalls, [false]);
+    assert.equal(fake.state.hideCount, 0, "must wait for leave-full-screen before calling win.hide()");
+    fake.events.emit("leave-full-screen");
+    assert.equal(fake.state.hideCount, 1);
+    assert.equal(fake.state.trafficLightCalls.length, 1, "must re-sync traffic lights on leave-full-screen");
+
+    // If bringToFront runs before leave-full-screen completes, pending hide is cancelled and app is activated.
+    fake.state.fullScreen = true;
+    fake.state.fullScreenSetCalls.length = 0;
+    wm.closeFocusedWindow();
+    assert.deepEqual(fake.state.fullScreenSetCalls, [false]);
+    wm.bringToFront(managed);
+    assert.equal(showAppCalls, 1);
+    assert.deepEqual(focusAppCalls, [{ steal: true }]);
+    fake.events.emit("leave-full-screen");
+    assert.equal(fake.state.hideCount, 1, "cancelled hide must not hide re-activated window");
+
+    // Restoring a minimized window re-syncs macOS traffic lights.
+    const beforeRestore = fake.state.trafficLightCalls.length;
+    fake.events.emit("restore");
+    assert.equal(fake.state.trafficLightCalls.length, beforeRestore + 1);
+
+    // Edit-action forwarding delivers talyx:edit-action to the focused managed window.
+    wm.sendEditActionToFocusedWindow("undo");
+    wm.sendEditActionToFocusedWindow("redo");
+    assert.ok(fake.wc.sent.some((m) => m.channel === "talyx:edit-action" && m.payload === "undo"));
+    assert.ok(fake.wc.sent.some((m) => m.channel === "talyx:edit-action" && m.payload === "redo"));
+  });
+
+  it("builds macOS application menu with Cmd+W, Toggle Full Screen, and custom Undo/Redo without native undo/redo roles", () => {
+    const editActions: string[] = [];
+    let closedCount = 0;
+    const template = buildApplicationMenuTemplate({
+      onOpen: () => undefined,
+      onOpenSettings: () => undefined,
+      onQuit: () => undefined,
+      onCloseFocusedWindow: () => { closedCount += 1; },
+      onEditAction: (action) => { editActions.push(action); },
+    });
+
+    const editMenu = template.find((item) => item.label === "Edit");
+    assert.ok(editMenu && Array.isArray(editMenu.submenu));
+    const undoItem = editMenu.submenu.find((item) => item.accelerator === "CmdOrCtrl+Z");
+    const redoItem = editMenu.submenu.find((item) => item.accelerator === "Shift+CmdOrCtrl+Z");
+    assert.ok(undoItem && undoItem.role === undefined && typeof undoItem.click === "function");
+    assert.ok(redoItem && redoItem.role === undefined && typeof redoItem.click === "function");
+    undoItem.click!(undefined as never, undefined as never, undefined as never);
+    redoItem.click!(undefined as never, undefined as never, undefined as never);
+    assert.deepEqual(editActions, ["undo", "redo"]);
+
+    const windowMenu = template.find((item) => item.role === "windowMenu");
+    assert.ok(windowMenu && Array.isArray(windowMenu.submenu));
+    assert.ok(windowMenu.submenu.some((item) => item.role === "togglefullscreen"));
+    const closeItem = windowMenu.submenu.find((item) => item.accelerator === "CmdOrCtrl+W");
+    assert.ok(closeItem && typeof closeItem.click === "function");
+    closeItem.click!(undefined as never, undefined as never, undefined as never);
+    assert.equal(closedCount, 1);
+  });
 });
 
 describe("capturePanelFromWindow concurrency serialization", () => {
@@ -1132,8 +1398,8 @@ describe("capturePanelFromWindow concurrency serialization", () => {
         return val;
       };
 
-      const first = capturePanelFromWindow(fakeWin, "ws-1", "panel-a", tmp);
-      const second = capturePanelFromWindow(fakeWin, "ws-1", "panel-b", tmp);
+      const first = capturePanelFromWindow(fakeWin, "ws-1", "panel-a", tmp, "win32");
+      const second = capturePanelFromWindow(fakeWin, "ws-1", "panel-b", tmp, "win32");
 
       await assert.rejects(first, PanelNotCapturableError);
       const saved = await second;
@@ -1149,6 +1415,130 @@ describe("capturePanelFromWindow concurrency serialization", () => {
       assert.equal(focusable, true);
       assert.equal(visible, false);
       assert.equal(minimized, true);
+    } finally {
+      fs.rmSync(tmp, { recursive: true, force: true });
+    }
+  });
+
+  it("on macOS prefers direct offscreen capturePage while minimized/hidden and waits for minimize before restoring opacity on fallback", async () => {
+    const tmp = makeTempDir("capture-macos-");
+    try {
+      // Case 1: composited hidden/minimized window succeeds via direct capturePage without restore/setOpacity.
+      const directLog: string[] = [];
+      const directWin = {
+        isDestroyed: () => false,
+        isVisible: () => false,
+        isMinimized: () => true,
+        getOpacity: () => 1,
+        isFocusable: () => true,
+        setOpacity: (v: number) => { directLog.push(`opacity:${v}`); },
+        setFocusable: () => undefined,
+        showInactive: () => { directLog.push("showInactive"); },
+        restore: () => { directLog.push("restore"); },
+        minimize: () => { directLog.push("minimize"); },
+        hide: () => { directLog.push("hide"); },
+        webContents: {
+          executeJavaScript: async () => [1000, 600, 0, 48, 400, 348],
+          capturePage: async () => ({
+            isEmpty: () => false,
+            getSize: () => ({ width: 1000, height: 600 }),
+            crop: () => ({ toPNG: () => Buffer.from("mac-direct") }),
+          }),
+        },
+      } as unknown as BrowserWindow;
+
+      const directSaved = await capturePanelFromWindow(directWin, "ws-1", "p-1", tmp, "darwin");
+      assert.equal(directSaved.bytes, 10);
+      assert.deepEqual(directLog, [], "direct offscreen capturePage on macOS must not trigger restore or opacity flicker");
+
+      // Case 2: uncomposited minimized visible window falls back and awaits 'minimize' BEFORE restoring opacity=1.
+      const fallbackLog: string[] = [];
+      const emitter = new EventEmitter();
+      let probeCalls = 0;
+      const fallbackWin = Object.assign(emitter, {
+        isDestroyed: () => false,
+        isVisible: () => true,
+        isMinimized: () => true,
+        getOpacity: () => 1,
+        isFocusable: () => true,
+        setOpacity: (v: number) => { fallbackLog.push(`opacity:${v}`); },
+        setFocusable: () => undefined,
+        showInactive: () => undefined,
+        restore: () => { fallbackLog.push("restore"); },
+        minimize: () => {
+          fallbackLog.push("minimize-call");
+          setTimeout(() => {
+            fallbackLog.push("minimize-done");
+            emitter.emit("minimize");
+          }, 25);
+        },
+        hide: () => undefined,
+        webContents: {
+          executeJavaScript: async (script: string) => (script.includes("requestAnimationFrame") ? true : [1000, 600, 0, 48, 400, 348]),
+          capturePage: async () => {
+            probeCalls += 1;
+            if (probeCalls === 1) {
+              return { isEmpty: () => true, getSize: () => ({ width: 0, height: 0 }) };
+            }
+            return {
+              isEmpty: () => false,
+              getSize: () => ({ width: 1000, height: 600 }),
+              crop: () => ({ toPNG: () => Buffer.from("mac-fallback") }),
+            };
+          },
+        },
+      }) as unknown as BrowserWindow;
+
+      const fallbackSaved = await capturePanelFromWindow(fallbackWin, "ws-1", "p-1", tmp, "darwin");
+      assert.equal(fallbackSaved.bytes, 12);
+      assert.deepEqual(fallbackLog, ["opacity:0", "restore", "minimize-call", "minimize-done", "opacity:1"]);
+
+      // Case 3: uncomposited hidden+minimized window on macOS keeps window hidden without calling minimize() after hide().
+      const hiddenMinLog: string[] = [];
+      const hiddenEmitter = new EventEmitter();
+      let hiddenProbeCalls = 0;
+      const hiddenMinWin = Object.assign(hiddenEmitter, {
+        isDestroyed: () => false,
+        isVisible: () => false,
+        isMinimized: () => true,
+        getOpacity: () => 1,
+        isFocusable: () => true,
+        setOpacity: (v: number) => { hiddenMinLog.push(`opacity:${v}`); },
+        setFocusable: () => undefined,
+        showInactive: () => { hiddenMinLog.push("showInactive"); },
+        restore: () => { hiddenMinLog.push("restore"); },
+        minimize: () => { hiddenMinLog.push("minimize-call"); },
+        hide: () => {
+          hiddenMinLog.push("hide-call");
+          setTimeout(() => {
+            hiddenMinLog.push("hide-done");
+            hiddenEmitter.emit("hide");
+          }, 15);
+        },
+        webContents: {
+          executeJavaScript: async (script: string) => (script.includes("requestAnimationFrame") ? true : [1000, 600, 0, 48, 400, 348]),
+          capturePage: async () => {
+            hiddenProbeCalls += 1;
+            if (hiddenProbeCalls === 1) {
+              return { isEmpty: () => true, getSize: () => ({ width: 0, height: 0 }) };
+            }
+            return {
+              isEmpty: () => false,
+              getSize: () => ({ width: 1000, height: 600 }),
+              crop: () => ({ toPNG: () => Buffer.from("mac-hidden-min") }),
+            };
+          },
+        },
+      }) as unknown as BrowserWindow;
+
+      const hiddenMinSaved = await capturePanelFromWindow(hiddenMinWin, "ws-1", "p-1", tmp, "darwin");
+      assert.equal(hiddenMinSaved.bytes, 14);
+      assert.ok(!hiddenMinLog.includes("minimize-call"), "must not call win.minimize() after win.hide() on macOS");
+      assert.deepEqual(
+        hiddenMinLog.slice(-3),
+        ["hide-call", "hide-done", "opacity:1"],
+        "must await hide before restoring opacity=1",
+      );
     } finally {
       fs.rmSync(tmp, { recursive: true, force: true });
     }
@@ -1227,35 +1617,159 @@ describe("DesktopEffectsController login-item migration ordering", () => {
     await controller.readInitialSettings();
     assert.deepEqual(events, []);
   });
+
+  it("skips login-item registration in unpackaged dev mode and reports async desktop notification failure accurately", async () => {
+    let setCalls = 0;
+    const fakeBridge = {
+      call: async () => ({
+        values: {
+          language: { value: "en" },
+          themePreset: { value: "dark" },
+          themeBackground: { value: null },
+          layoutScale: { value: 100 },
+          launchOnLogin: { value: true },
+          keepAwakeWhileWatching: { value: false },
+        },
+      }),
+      subscribe: async () => () => undefined,
+    } as unknown as HostBridge;
+
+    const devController = new DesktopEffectsController({
+      bridge: fakeBridge,
+      installRoot: findRepoRoot(),
+      dataRoot: "/tmp/talyx-dev",
+      packaged: false,
+      mainScriptPath: "/repo/desktop/dist/main.cjs",
+      onSettingsUpdated: () => undefined,
+      platform: "darwin",
+      execPath: "/repo/desktop/node_modules/electron/dist/Electron.app/Contents/MacOS/Electron",
+      themeApi: { themeSource: "dark" },
+      powerSaveApi: { start: () => 1, stop: () => undefined, isStarted: () => false },
+      loginItemApi: {
+        getLoginItemSettings: () => ({ openAtLogin: false }) as Electron.LoginItemSettings,
+        setLoginItemSettings: () => { setCalls += 1; },
+      },
+    });
+    await devController.readInitialSettings();
+    assert.equal(setCalls, 0, "unpackaged dev mode must never register Electron.app as an OS login item");
+
+    // deliverDesktopToast resolves promptly without stalling 1.2s under Focus Assist / DND,
+    // reports sync throws and sync 'failed' immediately, and logs/untracks async 'failed' without double-settling.
+    const results: Array<{ id: string; ok: boolean; error: string | null }> = [];
+    const untracked: string[] = [];
+    let asyncFailEmitter: EventEmitter | null = null;
+    const makeFakeNotif = (behavior: "dnd" | "sync-fail" | "throw" | "async-fail"): DesktopNotificationLike => {
+      const ee = new EventEmitter();
+      if (behavior === "async-fail") asyncFailEmitter = ee;
+      return Object.assign(ee, {
+        show: () => {
+          if (behavior === "sync-fail") ee.emit("failed", {}, "Permission denied by macOS");
+          else if (behavior === "throw") throw new Error("Toast creation failed");
+        },
+        close: () => undefined,
+      }) as unknown as DesktopNotificationLike;
+    };
+
+    const t0 = Date.now();
+    deliverDesktopToast({
+      payload: { id: "t-dnd", title: "Alert", message: "Body", silent: true },
+      isSupported: () => true,
+      createNotification: () => makeFakeNotif("dnd"),
+      onResult: (id, ok, error) => results.push({ id, ok, error }),
+      onClick: () => undefined,
+      onUntrack: (id) => untracked.push(id),
+    });
+    deliverDesktopToast({
+      payload: { id: "t-sync-fail", title: "Alert", message: "Body", silent: false },
+      isSupported: () => true,
+      createNotification: () => makeFakeNotif("sync-fail"),
+      onResult: (id, ok, error) => results.push({ id, ok, error }),
+      onClick: () => undefined,
+      onUntrack: (id) => untracked.push(id),
+    });
+    deliverDesktopToast({
+      payload: { id: "t-throw", title: "Alert", message: "Body", silent: false },
+      isSupported: () => true,
+      createNotification: () => makeFakeNotif("throw"),
+      onResult: (id, ok, error) => results.push({ id, ok, error }),
+      onClick: () => undefined,
+      onUntrack: (id) => untracked.push(id),
+    });
+    deliverDesktopToast({
+      payload: { id: "t-async-fail", title: "Alert", message: "Body", silent: false },
+      isSupported: () => true,
+      createNotification: () => makeFakeNotif("async-fail"),
+      onResult: (id, ok, error) => results.push({ id, ok, error }),
+      onClick: () => undefined,
+      onUntrack: (id) => untracked.push(id),
+    });
+    const elapsed = Date.now() - t0;
+    assert.ok(elapsed < 100, `deliverDesktopToast must not block waiting for show (took ${elapsed}ms)`);
+
+    // Late async 'failed' untracks cleanly without invoking onResult a second time.
+    asyncFailEmitter!.emit("failed", {}, "Late OS error");
+    assert.deepEqual(untracked, ["t-sync-fail", "t-throw", "t-async-fail"]);
+    assert.deepEqual(results, [
+      { id: "t-dnd", ok: true, error: null },
+      { id: "t-sync-fail", ok: false, error: "Permission denied by macOS" },
+      { id: "t-throw", ok: false, error: "Toast creation failed" },
+      { id: "t-async-fail", ok: true, error: null },
+    ]);
+  });
 });
 
-describe("Windows frameless BrowserWindow drag hit-testing (real Electron)", () => {
-  it("treats parent drag-proxy over an iframe as HTCAPTION while keeping cutouts, resize edge, and dialog overlays clickable", async (t) => {
-    if (process.platform !== "win32") {
-      t.skip("Win32 WM_NCHITTEST probe only runs on Windows");
+describe("48px outer topbar capturePanel zero-offset and native drag hit-testing (real Electron)", () => {
+  it("keeps 48px outer topbar native drag + zero-offset capturePanel over the workspace iframe on Windows and macOS", async (t) => {
+    if (process.platform !== "win32" && process.platform !== "darwin") {
+      t.skip("Desktop BrowserWindow probe only runs on Windows and macOS");
       return;
     }
     const repoRoot = findRepoRoot();
-    const electronExe = path.join(repoRoot, "desktop", "node_modules", "electron", "dist", "electron.exe");
+    const electronExe = process.platform === "darwin"
+      ? path.join(repoRoot, "desktop", "node_modules", "electron", "dist", "Electron.app", "Contents", "MacOS", "Electron")
+      : path.join(repoRoot, "desktop", "node_modules", "electron", "dist", "electron.exe");
     const pythonExe = path.join(repoRoot, ".venv", "Scripts", "python.exe");
-    if (!fs.existsSync(electronExe) || !fs.existsSync(pythonExe)) {
-      t.skip("Local Electron binary or repo Python runtime not installed (e.g. ELECTRON_SKIP_BINARY_DOWNLOAD=1)");
+    if (!fs.existsSync(electronExe)) {
+      t.skip("Local Electron binary not installed (e.g. ELECTRON_SKIP_BINARY_DOWNLOAD=1)");
+      return;
+    }
+    if (process.platform === "win32" && !fs.existsSync(pythonExe)) {
+      t.skip("Repo Python runtime not installed for Win32 WM_NCHITTEST probe");
       return;
     }
 
-    const tmp = makeTempDir("electron-drag-hit-");
+    const tmp = makeTempDir("electron-topbar-capture-");
+    const captureBundlePath = path.join(tmp, "capture.cjs");
+    const desktopRequire = createRequire(path.join(repoRoot, "desktop", "package.json"));
+    const esbuild = desktopRequire("esbuild") as typeof import("esbuild");
+    await esbuild.build({
+      entryPoints: [path.join(repoRoot, "desktop", "src", "capture.ts")],
+      outfile: captureBundlePath,
+      bundle: true,
+      platform: "node",
+      format: "cjs",
+      target: "node22",
+      external: ["electron"],
+      logLevel: "silent",
+    });
+
     const scriptPath = path.join(tmp, "probe.cjs");
     const outPath = path.join(tmp, "result.json");
+    const capturesDir = path.join(tmp, "captures");
     const probeScript = `
 const fs = require("node:fs");
 const http = require("node:http");
 const { execFile } = require("node:child_process");
-const { app, BrowserWindow } = require("electron");
+const { app, BrowserWindow, nativeImage } = require("electron");
+const { capturePanelFromWindow } = require(${JSON.stringify(captureBundlePath)});
 
 const PYTHON = ${JSON.stringify(pythonExe)};
 const OUT = ${JSON.stringify(outPath)};
+const CAPTURES_DIR = ${JSON.stringify(capturesDir)};
+const IS_WIN = process.platform === "win32";
+const IS_MAC = process.platform === "darwin";
 
-function probeRel(hwndNum, relPoints, useClientRect) {
+function probeRelWin32(hwndNum, relPoints, useClientRect) {
   const py = [
     "import ctypes, ctypes.wintypes as wt, json, sys",
     "user32 = ctypes.windll.user32",
@@ -1301,53 +1815,134 @@ function hwndNumber(win) {
   return buf.length === 8 ? Number(buf.readBigUInt64LE(0)) : buf.readUInt32LE(0);
 }
 
+function samplePixel(img, x, y) {
+  const size = img.getSize();
+  const px = Math.max(0, Math.min(size.width - 1, Math.round(x)));
+  const py = Math.max(0, Math.min(size.height - 1, Math.round(y)));
+  const bmp = img.toBitmap();
+  const offset = (py * size.width + px) * 4;
+  // Electron toBitmap() is BGRA on both Windows and macOS.
+  return { r: bmp[offset + 2], g: bmp[offset + 1], b: bmp[offset] };
+}
+
+function makeWindowOptions() {
+  return {
+    width: 1000,
+    height: 700,
+    x: 100,
+    y: 100,
+    show: true,
+    ...(IS_MAC ? { titleBarStyle: "hidden" } : { frame: false }),
+    webPreferences: { sandbox: true, contextIsolation: true },
+  };
+}
+
 app.on("window-all-closed", () => {});
 app.whenReady().then(async () => {
   const srv = http.createServer((req, res) => {
     res.writeHead(200, { "Content-Type": "text/html; charset=utf-8" });
     if (req.url === "/inner") {
-      res.end('<!doctype html><style>html,body{margin:0;height:100%;background:#111}header{height:48px;display:flex;justify-content:space-between}button{width:140px;height:48px}</style><header><button id="tab">Tab</button><button id="close">X</button></header>');
-    } else if (req.url === "/iframe-proxy") {
-      res.end('<!doctype html><style>html,body{margin:0;height:100%}iframe{width:100%;height:100%;border:0;display:block}.bar{position:fixed;top:0;left:0;right:0;height:48px;z-index:40;pointer-events:none;-webkit-app-region:drag}.cut{position:fixed;z-index:41;pointer-events:none;-webkit-app-region:no-drag}</style><div class="bar"></div><div class="cut" style="top:0;left:0;right:0;height:4px"></div><div class="cut" style="top:0;left:0;width:140px;height:48px"></div><div class="cut" style="top:0;right:0;width:140px;height:48px"></div><iframe src="/inner"></iframe>');
-    } else if (req.url === "/iframe-proxy-max") {
-      res.end('<!doctype html><style>html,body{margin:0;height:100%}iframe{width:100%;height:100%;border:0;display:block}.bar{position:fixed;top:0;left:0;right:0;height:48px;z-index:40;pointer-events:none;-webkit-app-region:drag}.cut{position:fixed;z-index:41;pointer-events:none;-webkit-app-region:no-drag}</style><div class="bar"></div><div class="cut" style="top:0;left:0;width:140px;height:48px"></div><div class="cut" style="top:0;right:0;width:140px;height:48px"></div><iframe src="/inner"></iframe>');
+      res.end('<!doctype html><style>html,body{margin:0;height:100%;background:#101014;position:relative}[data-talyx-panel]{position:absolute;left:40px;top:30px;width:240px;height:180px;box-sizing:border-box;background:#f36b21;border:6px solid #00e600}</style><div data-talyx-panel="panel-1"></div>');
+    } else if (req.url === "/outer-topbar") {
+      res.end('<!doctype html><style>html,body{margin:0;height:100%;overflow:hidden}.shell{height:100vh;display:flex;flex-direction:column}header{position:relative;flex:0 0 48px;height:48px;display:flex;justify-content:space-between;background:#16161a;-webkit-app-region:drag}.resize{position:absolute;top:0;left:0;right:0;height:4px;-webkit-app-region:no-drag}button{width:140px;height:48px;border:0;background:#222;color:#fff;-webkit-app-region:no-drag}.frames{flex:1;min-height:0}iframe{width:100%;height:100%;border:0;display:block}</style><div class="shell"><header><span class="resize"></span><button id="tab">Tab</button><button id="close">X</button></header><div class="frames"><iframe data-workspace-id="ws-1" src="/inner"></iframe></div></div>');
+    } else if (req.url === "/outer-topbar-max") {
+      res.end('<!doctype html><style>html,body{margin:0;height:100%;overflow:hidden}.shell{height:100vh;display:flex;flex-direction:column}header{position:relative;flex:0 0 48px;height:48px;display:flex;justify-content:space-between;background:#16161a;-webkit-app-region:drag}button{width:140px;height:48px;border:0;background:#222;color:#fff;-webkit-app-region:no-drag}.frames{flex:1;min-height:0}iframe{width:100%;height:100%;border:0;display:block}</style><div class="shell"><header><button id="tab">Tab</button><button id="close">X</button></header><div class="frames"><iframe data-workspace-id="ws-1" src="/inner"></iframe></div></div>');
     } else if (req.url === "/dialog-overlay") {
-      res.end('<!doctype html><style>html,body{margin:0;height:100%}header{position:sticky;top:0;z-index:40;height:48px;-webkit-app-region:drag}.overlay{position:fixed;inset:0;z-index:50;-webkit-app-region:no-drag}</style><header></header><div class="overlay"></div>');
+      res.end('<!doctype html><style>html,body{margin:0;height:100%}header{position:relative;z-index:40;height:48px;-webkit-app-region:drag}.overlay{position:fixed;inset:0;z-index:50;-webkit-app-region:no-drag}</style><header></header><div class="overlay"></div>');
     }
   });
   await new Promise((r) => srv.listen(0, "127.0.0.1", r));
   const base = "http://127.0.0.1:" + srv.address().port;
   const result = {};
   try {
-    const win1 = new BrowserWindow({ width: 1000, height: 700, x: 100, y: 100, frame: false, show: true, webPreferences: { sandbox: true, contextIsolation: true } });
-    await win1.loadURL(base + "/iframe-proxy");
-    await new Promise((r) => setTimeout(r, 400));
-    result.unmaximized = await probeRel(hwndNumber(win1), [
-      ["topResize", "mid", 2],
-      ["emptyDrag", "mid", 24],
-      ["leftCutout", 70, 24],
-      ["rightCutout", -70, 24],
-      ["body", "mid", 200],
-    ], false);
+    const win1 = new BrowserWindow(makeWindowOptions());
+    await win1.loadURL(base + "/outer-topbar");
+    await win1.webContents.executeJavaScript(\`new Promise((resolve) => {
+      const deadline = Date.now() + 8000;
+      const poll = () => {
+        const frame = document.querySelector("iframe[data-workspace-id='ws-1']");
+        const panel = frame && frame.contentDocument && frame.contentDocument.querySelector("[data-talyx-panel='panel-1']");
+        if (panel && panel.getBoundingClientRect().width > 0) {
+          requestAnimationFrame(() => requestAnimationFrame(() => resolve(true)));
+          return;
+        }
+        if (Date.now() > deadline) { resolve(false); return; }
+        setTimeout(poll, 30);
+      };
+      poll();
+    })\`, false);
+    await new Promise((r) => setTimeout(r, 150));
+
+    result.domLayout = await win1.webContents.executeJavaScript(\`(() => {
+      const header = document.querySelector("header");
+      const iframe = document.querySelector("iframe[data-workspace-id='ws-1']");
+      const regionAt = (x, y) => {
+        const el = document.elementFromPoint(x, y);
+        return el ? getComputedStyle(el).getPropertyValue("-webkit-app-region").trim() : null;
+      };
+      return {
+        proxyCount: document.querySelectorAll(".talyx-iframe-drag-bar, .talyx-iframe-drag-cutout").length,
+        headerRect: header.getBoundingClientRect().toJSON(),
+        iframeRect: iframe.getBoundingClientRect().toJSON(),
+        regions: {
+          emptyDrag: regionAt(innerWidth / 2, 24),
+          leftBtn: regionAt(70, 24),
+          rightBtn: regionAt(innerWidth - 70, 24),
+          iframeBody: regionAt(innerWidth / 2, 200),
+        },
+      };
+    })()\`, false);
+
+    // Real capturePanelFromWindow under the 48px outer topbar must crop exact panel bounds with zero vertical drift.
+    const cap = await capturePanelFromWindow(win1, "ws-1", "panel-1", CAPTURES_DIR);
+    const img = nativeImage.createFromPath(cap.path);
+    const size = img.getSize();
+    result.capture = {
+      width: size.width,
+      height: size.height,
+      topEdge: samplePixel(img, size.width / 2, 2),
+      bottomEdge: samplePixel(img, size.width / 2, size.height - 3),
+      leftEdge: samplePixel(img, 2, size.height / 2),
+      rightEdge: samplePixel(img, size.width - 3, size.height / 2),
+      center: samplePixel(img, size.width / 2, size.height / 2),
+    };
+
+    if (IS_WIN) {
+      result.unmaximized = await probeRelWin32(hwndNumber(win1), [
+        ["topResize", "mid", 2],
+        ["emptyDrag", "mid", 24],
+        ["leftBtn", 70, 24],
+        ["rightBtn", -70, 24],
+        ["body", "mid", 200],
+      ], false);
+    }
     win1.destroy();
 
-    const win2 = new BrowserWindow({ width: 1000, height: 700, x: 100, y: 100, frame: false, show: true, webPreferences: { sandbox: true, contextIsolation: true } });
-    await win2.loadURL(base + "/iframe-proxy-max");
-    win2.maximize();
-    await new Promise((r) => setTimeout(r, 400));
-    result.maximized = await probeRel(hwndNumber(win2), [
-      ["topEdgeDrag", "mid", 0],
-      ["midDrag", "mid", 24],
-      ["closeCorner", -2, 0],
-    ], true);
-    win2.destroy();
+    if (IS_WIN) {
+      const win2 = new BrowserWindow(makeWindowOptions());
+      await win2.loadURL(base + "/outer-topbar-max");
+      win2.maximize();
+      await new Promise((r) => setTimeout(r, 400));
+      result.maximized = await probeRelWin32(hwndNumber(win2), [
+        ["topEdgeDrag", "mid", 0],
+        ["midDrag", "mid", 24],
+        ["closeCorner", -2, 0],
+      ], true);
+      win2.destroy();
+    }
 
-    const win3 = new BrowserWindow({ width: 1000, height: 700, x: 100, y: 100, frame: false, show: true, webPreferences: { sandbox: true, contextIsolation: true } });
+    const win3 = new BrowserWindow(makeWindowOptions());
     await win3.loadURL(base + "/dialog-overlay");
     await new Promise((r) => setTimeout(r, 400));
-    result.dialogOverlay = await probeRel(hwndNumber(win3), [
-      ["overTopBar", "mid", 24],
-    ], false);
+    result.dialogRegion = await win3.webContents.executeJavaScript(\`(() => {
+      const el = document.elementFromPoint(innerWidth / 2, 24);
+      return el ? getComputedStyle(el).getPropertyValue("-webkit-app-region").trim() : null;
+    })()\`, false);
+    if (IS_WIN) {
+      result.dialogOverlay = await probeRelWin32(hwndNumber(win3), [
+        ["overTopBar", "mid", 24],
+      ], false);
+    }
     win3.destroy();
   } catch (err) {
     result.error = err && err.stack ? err.stack : String(err);
@@ -1366,7 +1961,7 @@ app.whenReady().then(async () => {
         const child = spawn(electronExe, [scriptPath], { cwd: tmp, env, stdio: "ignore" });
         const timer = setTimeout(() => {
           child.kill("SIGKILL");
-          reject(new Error("Electron WM_NCHITTEST probe timed out"));
+          reject(new Error("Electron 48px topbar probe timed out"));
         }, 30_000);
         child.once("error", (err) => {
           clearTimeout(timer);
@@ -1381,23 +1976,93 @@ app.whenReady().then(async () => {
 
       const result = JSON.parse(fs.readFileSync(outPath, "utf8")) as {
         error?: string;
-        unmaximized: Record<string, number>;
-        maximized: Record<string, number>;
-        dialogOverlay: Record<string, number>;
+        domLayout: {
+          proxyCount: number;
+          headerRect: { top: number; height: number };
+          iframeRect: { top: number; height: number };
+          regions: Record<string, string>;
+        };
+        capture: {
+          width: number;
+          height: number;
+          topEdge: { r: number; g: number; b: number };
+          bottomEdge: { r: number; g: number; b: number };
+          leftEdge: { r: number; g: number; b: number };
+          rightEdge: { r: number; g: number; b: number };
+          center: { r: number; g: number; b: number };
+        };
+        dialogRegion: string;
+        unmaximized?: Record<string, number>;
+        maximized?: Record<string, number>;
+        dialogOverlay?: Record<string, number>;
       };
       assert.equal(result.error, undefined, result.error);
-      // Win32 WM_NCHITTEST constants: HTCLIENT=1, HTCAPTION=2, HTTOP=12.
-      assert.equal(result.unmaximized.topResize, 12);
-      assert.equal(result.unmaximized.emptyDrag, 2);
-      assert.equal(result.unmaximized.leftCutout, 1);
-      assert.equal(result.unmaximized.rightCutout, 1);
-      assert.equal(result.unmaximized.body, 1);
-      assert.equal(result.maximized.topEdgeDrag, 2);
-      assert.equal(result.maximized.midDrag, 2);
-      assert.equal(result.maximized.closeCorner, 1);
-      assert.equal(result.dialogOverlay.overTopBar, 1);
+      assert.equal(result.domLayout.proxyCount, 0);
+      assert.ok(Math.abs(result.domLayout.headerRect.top) < 0.5, `unexpected header top: ${result.domLayout.headerRect.top}`);
+      assert.ok(Math.abs(result.domLayout.headerRect.height - 48) < 0.5, `unexpected header height: ${result.domLayout.headerRect.height}`);
+      assert.ok(Math.abs(result.domLayout.iframeRect.top - 48) < 0.5, `unexpected iframe top: ${result.domLayout.iframeRect.top}`);
+      assert.equal(result.domLayout.regions.emptyDrag, "drag");
+      assert.equal(result.domLayout.regions.leftBtn, "no-drag");
+      assert.equal(result.domLayout.regions.rightBtn, "no-drag");
+      assert.notEqual(result.domLayout.regions.iframeBody, "drag");
+      assert.equal(result.dialogRegion, "no-drag");
+
+      // Zero-offset panel capture verification (exact 4:3 aspect ratio, green #00e600 border on all 4 edges, orange #f36b21 center).
+      assert.ok(result.capture.width >= 120 && result.capture.height >= 90, `unexpected capture size ${result.capture.width}x${result.capture.height}`);
+      const aspect = result.capture.width / result.capture.height;
+      assert.ok(Math.abs(aspect - 240 / 180) < 0.03, `unexpected capture aspect ratio ${aspect} (${result.capture.width}x${result.capture.height})`);
+      const isGreen = (c: { r: number; g: number; b: number }) => c.g >= 180 && c.r <= 60 && c.b <= 60;
+      const isOrange = (c: { r: number; g: number; b: number }) => c.r >= 200 && c.g >= 70 && c.g <= 150 && c.b <= 70;
+      assert.ok(isGreen(result.capture.topEdge), `topEdge not green: ${JSON.stringify(result.capture.topEdge)}`);
+      assert.ok(isGreen(result.capture.bottomEdge), `bottomEdge not green: ${JSON.stringify(result.capture.bottomEdge)}`);
+      assert.ok(isGreen(result.capture.leftEdge), `leftEdge not green: ${JSON.stringify(result.capture.leftEdge)}`);
+      assert.ok(isGreen(result.capture.rightEdge), `rightEdge not green: ${JSON.stringify(result.capture.rightEdge)}`);
+      assert.ok(isOrange(result.capture.center), `center not orange: ${JSON.stringify(result.capture.center)}`);
+
+      if (process.platform === "win32") {
+        // Win32 WM_NCHITTEST constants: HTCLIENT=1, HTCAPTION=2, HTTOP=12.
+        assert.equal(result.unmaximized!.topResize, 12);
+        assert.equal(result.unmaximized!.emptyDrag, 2);
+        assert.equal(result.unmaximized!.leftBtn, 1);
+        assert.equal(result.unmaximized!.rightBtn, 1);
+        assert.equal(result.unmaximized!.body, 1);
+        assert.equal(result.maximized!.topEdgeDrag, 2);
+        assert.equal(result.maximized!.midDrag, 2);
+        assert.equal(result.maximized!.closeCorner, 1);
+        assert.equal(result.dialogOverlay!.overTopBar, 1);
+      }
     } finally {
       fs.rmSync(tmp, { recursive: true, force: true });
     }
+  });
+});
+
+describe("before-quit guard during shutdownPromise and bounded OS shutdown Host timeout", () => {
+  it("keeps preventing default before-quit while shutdownPromise is running and bounds OS shutdown stopHost to 8s", () => {
+    assert.equal(NORMAL_QUIT_HOST_TIMEOUT_MS, 90_000);
+    assert.equal(OS_SHUTDOWN_HOST_TIMEOUT_MS, 8_000);
+
+    // 1. First before-quit prevents default and invokes requestExit.
+    let prevented = 0;
+    let requestExitCalls = 0;
+    const outcome1 = handleBeforeQuitEvent(
+      { preventDefault: () => { prevented += 1; } },
+      { quitting: false, shutdownInProgress: false },
+      () => { requestExitCalls += 1; },
+    );
+    assert.equal(outcome1, "started_exit");
+    assert.equal(prevented, 1);
+    assert.equal(requestExitCalls, 1);
+
+    // 2. Second before-quit while shutdownPromise is still stopping Host MUST keep preventing default
+    //    and MUST NOT re-enter requestExit.
+    const outcome2 = handleBeforeQuitEvent(
+      { preventDefault: () => { prevented += 1; } },
+      { quitting: true, shutdownInProgress: true },
+      () => { requestExitCalls += 1; },
+    );
+    assert.equal(outcome2, "prevented_shutdown");
+    assert.equal(prevented, 2);
+    assert.equal(requestExitCalls, 1);
   });
 });

@@ -636,10 +636,10 @@ def test_watchlist_precious_metric_sets_exact_fx_decimals_and_sunday_1m_walkback
                         }
                     return None
 
-            spark, prev = await board._global._precious_spark_from_1m(_FakeDuk(), "EURUSD", sunday_ns, None)
+            spark = await board._global._precious_spark_from_1m(_FakeDuk(), "EURUSD", sunday_ns)
             assert len(spark) == 2
+            assert spark[0] == pytest.approx(1.08123)
             assert spark[-1] == pytest.approx(1.08456)
-            assert prev == pytest.approx(1.08123)
             assert fri_date in called_dates
         finally:
             await market.close()

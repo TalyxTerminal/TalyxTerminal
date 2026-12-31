@@ -18,6 +18,7 @@ import contextlib
 import hashlib
 import importlib.metadata
 import json
+import os
 import re
 import shutil
 import subprocess
@@ -82,7 +83,8 @@ def jsonc(text: str) -> dict:
 
 def host_environment_info() -> dict:
     """Descriptor for the host Python 3.13 ``.venv``."""
-    exe = Path(sys.executable).resolve()
+    # Preserve the .venv/bin/python symlink path on POSIX; .resolve() would dereference it to the base interpreter.
+    exe = Path(os.path.abspath(sys.executable))
     env_root = exe.parent.parent if exe.parent.name.casefold() in {"scripts", "bin"} else exe.parent
     ver = f"{sys.version_info.major}.{sys.version_info.minor}.{sys.version_info.micro}"
     return {

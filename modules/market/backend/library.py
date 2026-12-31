@@ -96,14 +96,16 @@ def series_rows(market, value: dict) -> list[dict]:
             if query not in haystack:
                 continue
         first, last = int(pointer["first"]), int(pointer["last"])
-        # Match Panel._detail's end bound (last + 1) and exclude active unavailable spans
-        # (e.g. today's unarchived exchange window) so unpublishable ranges are not counted as repairable gaps.
+        # Match Panel._detail's end bound (last + 1), include provisionalSpans (e.g. today's
+        # provisional 1m bars before archive settle), and exclude active unavailable spans
+        # so unpublishable/provisional ranges are not counted as repairable gaps.
+        provisional = pointer.get("provisionalSpans") or ()
         waiting = [
             [int(a), int(b), "unavailable"]
             for a, b, retry, _prob in (pointer.get("unavailable") or ())
             if int(retry) > now
         ]
-        held = sorted([*pointer["spans"], *waiting]) if waiting else pointer["spans"]
+        held = sorted([*pointer["spans"], *provisional, *waiting]) if (provisional or waiting) else pointer["spans"]
         gaps = Spans.missing(held, first, last + 1)
         if record.get("active") is False or record.get("delistedAt") or record.get("retiredAt"):
             status = "delisted"

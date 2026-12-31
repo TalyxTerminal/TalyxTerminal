@@ -1,20 +1,15 @@
 import path from "node:path";
 import { dialog, type BrowserWindow } from "electron";
-import { buildDefaultPath, normalizePickOptions } from "./pickOptions";
+import { buildOpenDialogOptions, buildSaveDialogOptions, normalizePickOptions } from "./pickOptions";
 
 export { normalizePickOptions, type NormalizedPickOptions, type PickMode } from "./pickOptions";
 
 /** Open a native file, folder, or save-file dialog on Windows or macOS. */
 export async function pickPath(rawOptions: unknown, owner?: BrowserWindow): Promise<string | null> {
   const options = normalizePickOptions(rawOptions);
-  const defaultPath = buildDefaultPath(options);
 
   if (options.mode === "save_file") {
-    const dialogOpts: Electron.SaveDialogOptions = {
-      ...(options.title ? { title: options.title } : {}),
-      ...(defaultPath ? { defaultPath } : {}),
-      ...(options.filters.length > 0 ? { filters: options.filters } : {}),
-    };
+    const dialogOpts = buildSaveDialogOptions(options, process.platform);
     const result = owner
       ? await dialog.showSaveDialog(owner, dialogOpts)
       : await dialog.showSaveDialog(dialogOpts);
@@ -26,12 +21,7 @@ export async function pickPath(rawOptions: unknown, owner?: BrowserWindow): Prom
     return chosen;
   }
 
-  const openOpts: Electron.OpenDialogOptions = {
-    properties: [options.mode === "folder" ? "openDirectory" : "openFile"],
-    ...(options.title ? { title: options.title } : {}),
-    ...(defaultPath ? { defaultPath } : {}),
-    ...(options.mode === "file" && options.filters.length > 0 ? { filters: options.filters } : {}),
-  };
+  const openOpts = buildOpenDialogOptions(options, process.platform);
   const result = owner
     ? await dialog.showOpenDialog(owner, openOpts)
     : await dialog.showOpenDialog(openOpts);

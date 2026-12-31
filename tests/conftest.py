@@ -153,11 +153,36 @@ def _memory_secrets_on_darwin(secrets_mod):
     secrets_mod._default_secret_store = lambda _data_root: secrets_mod.MemorySecrets()
 
 
+def _pyne_import_hook_yield_to_extensions(hook_mod):
+    """Prevent PyneImportHook from hijacking C-extension modules (such as pyzmq's `_zmq.abi3.so` / `_zmq.pyd`)
+    when a package ships a fallback `.py` stub beside the compiled binary in the same directory."""
+    import importlib.machinery
+
+    cls = getattr(hook_mod, "PyneImportHook", None)
+    if cls is None or getattr(cls, "_talyx_ext_guarded", False):
+        return
+    orig = cls.find_spec
+
+    def _safe_find_spec(self, fullname, path, target=None):
+        entries = sys.path if path is None else path
+        leaf = fullname.rsplit(".", 1)[-1]
+        for entry in entries:
+            base = Path("." if entry == "" else entry)
+            for suffix in importlib.machinery.EXTENSION_SUFFIXES:
+                if (base / f"{leaf}{suffix}").exists():
+                    return None
+        return orig(self, fullname, path, target)
+
+    cls.find_spec = _safe_find_spec
+    cls._talyx_ext_guarded = True
+
+
 _GUARDS = {
     "host.secrets": _memory_secrets_on_darwin,
     "host.workspaces": _no_recycle_bin,
     "modules.market.backend.network": _offline_market,
     "modules.agent.backend.providers.service": _offline_model_info,
+    "pynecore.core.import_hook": _pyne_import_hook_yield_to_extensions,
 }
 
 

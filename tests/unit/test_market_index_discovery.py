@@ -2,8 +2,6 @@
 
 import asyncio
 
-import pytest
-
 from modules.market.backend.app import Market
 from modules.market.backend.common import MarketError
 from modules.market.backend.identity import IdentityStore
@@ -147,8 +145,9 @@ def test_transient_price_verification_error_can_be_retried_immediately(tmp_path,
 
         try:
             monkeypatch.setattr(source, "has_prices", unavailable)
-            with pytest.raises(MarketError, match="price service timed out"):
-                await market.public.get({"symbols": ["^GSPC"]})
+            failed = (await market.public.get({"symbols": ["^GSPC"]}))["items"][0]
+            assert failed["status"] == "unavailable"
+            assert "price service timed out" in failed["problem"]["message"]
             monkeypatch.setattr(source, "has_prices", prices)
             assert (await market.public.get({"symbols": ["^GSPC"]}))["items"][0]["status"] == "found"
         finally:

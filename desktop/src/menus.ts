@@ -1,11 +1,18 @@
 import path from "node:path";
-import { Menu, Tray, nativeImage, type BrowserWindow, type MenuItemConstructorOptions } from "electron";
+import type { BrowserWindow, MenuItemConstructorOptions, Tray } from "electron";
 import { t } from "./i18n";
+
+function loadElectron(): typeof import("electron") {
+  // Lazy require keeps buildApplicationMenuTemplate unit-testable under plain Node.
+  return require("electron") as typeof import("electron");
+}
 
 export interface MenuHandlers {
   onOpen: () => void;
   onOpenSettings: () => void;
   onQuit: () => void;
+  onCloseFocusedWindow?: () => void;
+  onEditAction?: (action: "undo" | "redo") => void;
 }
 
 export function trayIconPath(installRoot: string, platform: NodeJS.Platform = process.platform): string {
@@ -16,12 +23,13 @@ export function trayIconPath(installRoot: string, platform: NodeJS.Platform = pr
 }
 
 export function createDesktopTray(installRoot: string, handlers: MenuHandlers): Tray {
+  const { Tray: ElectronTray, nativeImage } = loadElectron();
   const iconFile = trayIconPath(installRoot, process.platform);
   const icon = nativeImage.createFromPath(iconFile);
   if (process.platform === "darwin") {
     icon.setTemplateImage(true);
   }
-  const tray = new Tray(icon);
+  const tray = new ElectronTray(icon);
   tray.setToolTip("TALYX");
   updateTrayMenu(tray, handlers);
   if (process.platform === "win32") {
@@ -33,6 +41,7 @@ export function createDesktopTray(installRoot: string, handlers: MenuHandlers): 
 
 export function updateTrayMenu(tray: Tray | null, handlers: MenuHandlers): void {
   if (!tray || tray.isDestroyed()) return;
+  const { Menu } = loadElectron();
   const menu = Menu.buildFromTemplate([
     { label: t("Open TALYX"), click: () => handlers.onOpen() },
     { type: "separator" },
@@ -41,13 +50,20 @@ export function updateTrayMenu(tray: Tray | null, handlers: MenuHandlers): void 
   tray.setContextMenu(menu);
 }
 
-/** Configure the minimal standard macOS application menu (or hide menu bar on Windows). */
-export function syncApplicationMenu(handlers: MenuHandlers): void {
-  if (process.platform !== "darwin") {
-    Menu.setApplicationMenu(null);
-    return;
-  }
-  const template: MenuItemConstructorOptions[] = [
+/** Build the minimal standard macOS application menu template (pure builder for cross-platform unit tests). */
+export function buildApplicationMenuTemplate(handlers: MenuHandlers): MenuItemConstructorOptions[] {
+  const dispatchEdit = (action: "undo" | "redo", browserWindow?: Electron.BaseWindow): void => {
+    if (handlers.onEditAction) {
+      handlers.onEditAction(action);
+      return;
+    }
+    const candidate = browserWindow as BrowserWindow | undefined;
+    if (candidate && "webContents" in candidate && !candidate.isDestroyed()) {
+      candidate.webContents.send("talyx:edit-action", action);
+    }
+  };
+
+  return [
     {
       label: "TALYX",
       submenu: [
@@ -73,8 +89,16 @@ export function syncApplicationMenu(handlers: MenuHandlers): void {
     {
       label: t("Edit"),
       submenu: [
-        { role: "undo", label: t("Undo") },
-        { role: "redo", label: t("Redo") },
+        {
+          label: t("Undo"),
+          accelerator: "CmdOrCtrl+Z",
+          click: (_item, browserWindow) => dispatchEdit("undo", browserWindow),
+        },
+        {
+          label: t("Redo"),
+          accelerator: "Shift+CmdOrCtrl+Z",
+          click: (_item, browserWindow) => dispatchEdit("redo", browserWindow),
+        },
         { type: "separator" },
         { role: "cut", label: t("Cut") },
         { role: "copy", label: t("Copy") },
@@ -88,16 +112,33 @@ export function syncApplicationMenu(handlers: MenuHandlers): void {
       submenu: [
         { role: "minimize", label: t("Minimize") },
         { role: "zoom", label: t("Zoom") },
+        { role: "togglefullscreen", label: t("Toggle Full Screen") },
+        { type: "separator" },
+        {
+          label: t("Close Window"),
+          accelerator: "CmdOrCtrl+W",
+          click: () => handlers.onCloseFocusedWindow?.(),
+        },
         { type: "separator" },
         { role: "front", label: t("Bring All to Front") },
       ],
     },
   ];
-  Menu.setApplicationMenu(Menu.buildFromTemplate(template));
+}
+
+/** Configure the minimal standard macOS application menu (or hide menu bar on Windows). */
+export function syncApplicationMenu(handlers: MenuHandlers): void {
+  const { Menu } = loadElectron();
+  if (process.platform !== "darwin") {
+    Menu.setApplicationMenu(null);
+    return;
+  }
+  Menu.setApplicationMenu(Menu.buildFromTemplate(buildApplicationMenuTemplate(handlers)));
 }
 
 /** Attach localized native Cut/Copy/Paste/Select All context menu for editable fields and text selections. */
 export function attachEditableContextMenu(win: BrowserWindow): void {
+  const { Menu } = loadElectron();
   win.webContents.on("context-menu", (_event, params) => {
     if (win.isDestroyed()) return;
     if (params.isEditable) {

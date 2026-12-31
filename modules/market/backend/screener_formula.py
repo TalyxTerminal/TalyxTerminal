@@ -71,9 +71,24 @@ SCRIPT_SIGNATURE_HINT = (
 # ── condition-to-formula translation ─────────────────────────────────────────
 
 
+_COND_OP_ALIASES: dict[str, str] = {
+    "gt": ">",
+    "gte": ">=",
+    "ge": ">=",
+    "lt": "<",
+    "lte": "<=",
+    "le": "<=",
+    "eq": "==",
+    "ne": "!=",
+    "neq": "!=",
+    "not_in": "not in",
+}
+
+
 def condition_to_formula(cond: dict[str, Any]) -> str:
     """Translate a structured condition dict into an executable formula snippet."""
-    op = str(cond.get("op") or "").strip().lower()
+    raw_op = str(cond.get("op") or "").strip().lower()
+    op = _COND_OP_ALIASES.get(raw_op, raw_op)
     field = str(cond.get("field") or "").strip()
     if op == "expr":
         return field

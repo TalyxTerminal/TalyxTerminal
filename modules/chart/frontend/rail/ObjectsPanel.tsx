@@ -4,7 +4,7 @@ import { t } from "../i18n";
    Object tree: each pane's series, indicators and drawings, with show/hide, lock and remove. Data window: the values of
    the bar under the pointer (the newest bar otherwise) for the symbol and every indicator. */
 import { useState } from "react";
-import { TxIconButton, TxTabs, type ModuleContext } from "@talyx/sdk";
+import { TxEmpty, TxIconButton, TxTabs, type ModuleContext } from "@talyx/sdk";
 import { commit, focusChart, isDrawingEffectivelyHidden, removeComparison, selectDrawing, shownZone, useStore, type ChartEntry, type PanelUi } from "../store";
 import { overlayTool } from "../drawings/registry";
 import { formatCompact, formatPrice, formatValue, shownFormat } from "../engine/precision";
@@ -38,7 +38,9 @@ export function ObjectsPanel({ ctx, panelId }: { ctx: ModuleContext; panelId: st
   const ui = useStore(state => state.ui[panelId]);
   return <div className="chart-rail-panel">
     <div className="chart-rail-head"><TxTabs value={tab} onChange={setTab} label={t("Objects")} options={[{ value: "tree", label: t("Object tree") }, { value: "data", label: t("Data window") }]} /></div>
-    {entry?.chart && (tab === "tree" ? <ObjectTree ctx={ctx} chartId={chartId!} entry={entry} ui={ui} multiChart={multiChart} /> : <DataWindow entry={entry} />)}
+    {entry?.chart
+      ? (tab === "tree" ? <ObjectTree ctx={ctx} chartId={chartId!} entry={entry} ui={ui} multiChart={multiChart} /> : <DataWindow entry={entry} />)
+      : <TxEmpty title={t("No symbol selected")} />}
   </div>;
 }
 

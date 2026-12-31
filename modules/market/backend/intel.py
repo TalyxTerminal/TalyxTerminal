@@ -11,6 +11,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import time
+from collections.abc import Sequence
 from typing import Any
 
 from talyx_sdk.i18n import language as active_language
@@ -150,6 +151,17 @@ class IntelService:
         self._refreshed_at: dict[str, float] = {}
         self._refresh_tasks: dict[str, asyncio.Task] = {}
         self._wscn_backfilled_spans: list[tuple[int, int]] = []
+
+    def is_refreshing(self, *, keys: Sequence[str] = (), prefixes: Sequence[str] = ()) -> bool:
+        """True if any background refresh task matching ``keys`` or ``prefixes`` is currently in flight."""
+        key_set = set(keys)
+        prefix_tuple = tuple(prefixes)
+        for key, task in list(self._refresh_tasks.items()):
+            if task.done():
+                continue
+            if key in key_set or (prefix_tuple and key.startswith(prefix_tuple)):
+                return True
+        return False
 
     def close(self) -> None:
         for task in list(self._refresh_tasks.values()):

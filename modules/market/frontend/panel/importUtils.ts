@@ -265,5 +265,5 @@ export function isUnsupportedPickerError(error: unknown): boolean {
   const code = "code" in error ? String((error as { code: unknown }).code) : "";
   if (code === "unsupported") return true;
   const message = "message" in error ? String((error as { message: unknown }).message).toLowerCase() : "";
-  return message.includes("unsupported") || message.includes("desktop");
+  return message.includes("unsupported") || message.includes("desktop app");
 }

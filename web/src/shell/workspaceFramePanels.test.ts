@@ -177,13 +177,18 @@ describe("notification panel navigation reuse", () => {
     expect(shell.activate).toHaveBeenCalledWith(p2);
   });
 
-  it("dispatches talyx:settings-close when navigating from a notification", async () => {
-    const dispatched: string[] = [];
+  it("posts close-settings to the top window when navigating from a notification", async () => {
+    const posted: unknown[] = [];
     const originalWindow = (globalThis as { window?: unknown }).window;
+    const originalLocation = (globalThis as { location?: unknown }).location;
+    vi.stubGlobal("location", { origin: "http://127.0.0.1", href: "http://127.0.0.1/?workspaceFrame=1&workspaceId=w1" });
     (globalThis as { window?: unknown }).window = {
-      dispatchEvent: (event: Event) => {
-        dispatched.push(event.type);
-        return true;
+      addEventListener: vi.fn(),
+      removeEventListener: vi.fn(),
+      parent: {
+        postMessage: (msg: unknown) => {
+          posted.push(msg);
+        },
       },
     };
     try {
@@ -194,11 +199,13 @@ describe("notification panel navigation reuse", () => {
         shell,
       };
       await navigateNotificationPanel(kernel, { workspaceId: "w1", panel: "chart.main", state: { objectId: "chart:c1" } }, "w1");
-      expect(dispatched).toEqual(["talyx:settings-close"]);
+      expect(posted).toContainEqual(expect.objectContaining({ command: { kind: "close-settings" } }));
       expect(shell.activate).toHaveBeenCalledWith({ panelId: "p1", mountId: "m1" });
     } finally {
       if (originalWindow === undefined) delete (globalThis as { window?: unknown }).window;
       else (globalThis as { window?: unknown }).window = originalWindow;
+      if (originalLocation === undefined) delete (globalThis as { location?: unknown }).location;
+      else (globalThis as { location?: unknown }).location = originalLocation;
     }
   });
 
@@ -276,5 +283,44 @@ describe("notification panel navigation reuse", () => {
     await expect(answerFrameRequest({ showToast: errToast }, deps)).resolves.toBe(false);
     expect(openTarget).not.toHaveBeenCalled();
     expect(showToast).toHaveBeenCalledWith(errToast);
+  });
+
+  it("handles save-user, rename, toggle-auto-save, and addModuleKind top-bar frame requests", async () => {
+    const saveUser = vi.fn(async () => undefined);
+    const rename = vi.fn(async () => undefined);
+    const toggleAutoSave = vi.fn(async () => undefined);
+    const addModuleKind = vi.fn();
+    const deps = {
+      workspaceId: "w1",
+      current: () => null,
+      prepareLeave: () => [],
+      navigate: vi.fn(async () => undefined),
+      save: vi.fn(async () => undefined),
+      saveUser,
+      rename,
+      toggleAutoSave,
+      addModuleKind,
+    };
+
+    await expect(answerFrameRequest({ workspaceAction: "save-user", name: "Macro Desk" }, deps)).resolves.toBe(false);
+    expect(saveUser).toHaveBeenCalledWith("Macro Desk");
+
+    await expect(answerFrameRequest({ workspaceAction: "rename", name: "FX Desk" }, deps)).resolves.toBe(false);
+    expect(rename).toHaveBeenCalledWith("FX Desk");
+
+    await expect(answerFrameRequest({ workspaceAction: "toggle-auto-save" }, deps)).resolves.toBe(false);
+    expect(toggleAutoSave).toHaveBeenCalledTimes(1);
+
+    await expect(answerFrameRequest({ addModuleKind: "module:chart" }, deps)).resolves.toBe(false);
+    expect(addModuleKind).toHaveBeenCalledWith("module:chart");
+
+    const openPanel = vi.fn(async () => undefined);
+    await expect(
+      answerFrameRequest(
+        { openPanel: { type: "market.main", state: { tab: "sources" } } },
+        { ...deps, openPanel },
+      ),
+    ).resolves.toBe(false);
+    expect(openPanel).toHaveBeenCalledWith({ type: "market.main", state: { tab: "sources" } });
   });
 });

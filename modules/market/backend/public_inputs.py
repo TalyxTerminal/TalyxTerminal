@@ -1,8 +1,8 @@
 """Market action inputs. Provider and stream protocols use the low-level types in models."""
 
-from typing import Annotated, Literal, Self
+from typing import Annotated, Any, Literal, Self
 
-from pydantic import Field, model_validator
+from pydantic import ConfigDict, Field, field_validator, model_validator
 from talyx_sdk.declare import Model
 from talyx_sdk.i18n import t
 
@@ -404,7 +404,7 @@ class ChangeDownload(Model):
 
 
 class Downloads(Model):
-    operation: ListDownloads | ChangeDownload
+    operation: Annotated[ListDownloads | ChangeDownload, Field(discriminator="op")]
 
 
 # ── watchlists & saved screens ──────────────────────────────────────────────
@@ -472,7 +472,10 @@ class WatchlistMigrate(Model):
 
 
 class WriteWatchlist(Model):
-    operation: WatchlistCreate | WatchlistUpdate | WatchlistDelete | WatchlistMigrate
+    operation: Annotated[
+        WatchlistCreate | WatchlistUpdate | WatchlistDelete | WatchlistMigrate,
+        Field(discriminator="op"),
+    ]
 
 
 class ReadScreen(Model):
@@ -482,8 +485,47 @@ class ReadScreen(Model):
     limit: Annotated[int | None, Field(ge=1, le=200)] = None
 
 
+_CONDITION_OP_ALIASES: dict[str, str] = {
+    "gt": ">",
+    "gte": ">=",
+    "ge": ">=",
+    "lt": "<",
+    "lte": "<=",
+    "le": "<=",
+    "eq": "==",
+    "ne": "!=",
+    "neq": "!=",
+    "not_in": "not in",
+}
+
+ScreenConditionOp = Literal[
+    ">", ">=", "<", "<=", "==", "!=",
+    "gt", "gte", "lt", "lte", "eq", "ne",
+    "between", "in", "not in", "expr",
+]
+
+
+class ScreenCondition(Model):
+    model_config = ConfigDict(extra="ignore", allow_inf_nan=False, use_attribute_docstrings=True)
+
+    field: Annotated[str, Field(min_length=1, max_length=256)]
+    op: ScreenConditionOp
+    rhs: Any = None
+    lo: Any = None
+    hi: Any = None
+    label: str | None = None
+
+    @field_validator("op", mode="before")
+    @classmethod
+    def _normalize_op(cls, value: Any) -> Any:
+        if isinstance(value, str):
+            low = value.strip().lower()
+            return _CONDITION_OP_ALIASES.get(low, low)
+        return value
+
+
 class ScreenScopeInput(Model):
-    kind: Literal["market", "watchlist", "instruments"] | None = None
+    kind: Literal["market", "watchlist", "instruments", "symbols"] | None = None
     market: str | None = None
     universe: str | None = None
     pool: str | None = None
@@ -511,7 +553,7 @@ class RunScreen(Page):
     presetId: Annotated[str | None, Field(min_length=1)] = None
     scope: ScreenScopeInput | None = None
     timeframe: m.Timeframe = "1d"
-    conditions: list[dict] | None = None
+    conditions: list[ScreenCondition] | None = None
     """Structured filter predicates on supported fields (price/volume, order flow: buyVolume/sellVolume/delta, 37 canonical equity metrics, CN margin, crypto: market_cap/funding_8h/oi/fdv)."""
     formula: str | None = None
     """Vectorized expression supporting technical indicators (sma, ema, rsi, macd, atr, bbands, etc.) and fields: open, high, low, close, volume, turnover, pct, buyVolume, sellVolume, delta, market_cap, pe_ttm, pb_mrq, roe_ttm, revenue_ttm, fdv, financing_net_buy, funding_8h, oi."""
@@ -553,7 +595,7 @@ class ScreenSave(Model):
     mode: Literal["conditions", "formula", "draft"] = "formula"
     scope: ScreenScopeInput
     timeframe: m.Timeframe = "1d"
-    conditions: list[dict] | None = None
+    conditions: list[ScreenCondition] | None = None
     formula: str | None = None
     sortBy: Annotated[str | None, Field(min_length=1, max_length=64)] = None
     sortDir: Literal["asc", "desc"] | None = None
@@ -584,7 +626,7 @@ class ScreenMigrateRecord(Model):
     mode: Literal["conditions", "formula", "script", "draft"] = "formula"
     scope: dict
     timeframe: m.Timeframe = "1d"
-    conditions: list[dict] | None = None
+    conditions: list[ScreenCondition] | None = None
     formula: str | None = None
     script: str | None = None
     sortBy: Annotated[str | None, Field(min_length=1, max_length=64)] = None
@@ -650,4 +692,7 @@ class CommunityImportInput(Model):
 
 
 class WriteScreen(Model):
-    operation: ScreenSave | ScreenSaveScript | ScreenMigrate | ScreenDelete
+    operation: Annotated[
+        ScreenSave | ScreenSaveScript | ScreenMigrate | ScreenDelete,
+        Field(discriminator="op"),
+    ]

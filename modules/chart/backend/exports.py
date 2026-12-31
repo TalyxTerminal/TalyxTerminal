@@ -20,6 +20,7 @@ import pyarrow as pa
 import pyarrow.parquet as pq
 from talyx_sdk import ContractError
 from talyx_sdk.i18n import t
+from talyx_sdk.platform_files import is_os_metadata_name
 
 from .flows import ChartFlow
 from .pine.indicators import ALERT_CONDITION
@@ -110,10 +111,14 @@ def publish_file(folder: Path, name: str, data: bytes) -> dict:
     folder.mkdir(parents=True, exist_ok=True)
     cutoff = time.time() - 86400
     for old in folder.iterdir():
+        if is_os_metadata_name(old.name):
+            continue
         try:
+            if not old.is_file():
+                continue
             if old.stat().st_mtime < cutoff:
                 old.unlink(missing_ok=True)
-        except FileNotFoundError:  # another export swept it
+        except OSError:  # another export swept it, or an open/inaccessible file blocked deletion
             continue
     path = folder / f"{uuid.uuid4().hex}-{name}"
     try:

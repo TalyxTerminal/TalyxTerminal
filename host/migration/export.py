@@ -23,6 +23,7 @@ from talyx_sdk.migration import (
     is_symlink_or_junction,
     safe_tree_size,
 )
+from talyx_sdk.platform_files import is_os_metadata_name
 
 from ..module_packages import rmtree_with_retry
 from ..updates import current_version
@@ -59,9 +60,11 @@ def split_workspace_folder_bytes(folder: Path, light_patterns: tuple[str, ...]) 
         current = Path(dirpath)
         dirnames[:] = [
             name for name in dirnames
-            if name not in SKIP_DIR_NAMES and not is_symlink_or_junction(current / name)
+            if name not in SKIP_DIR_NAMES and not is_os_metadata_name(name) and not is_symlink_or_junction(current / name)
         ]
         for filename in filenames:
+            if is_os_metadata_name(filename):
+                continue
             item = current / filename
             if is_symlink_or_junction(item):
                 continue
@@ -90,9 +93,11 @@ def copy_workspace_split(
         current = Path(dirpath)
         dirnames[:] = [
             name for name in sorted(dirnames)
-            if name not in SKIP_DIR_NAMES and not is_symlink_or_junction(current / name)
+            if name not in SKIP_DIR_NAMES and not is_os_metadata_name(name) and not is_symlink_or_junction(current / name)
         ]
         for filename in sorted(filenames):
+            if is_os_metadata_name(filename):
+                continue
             item = current / filename
             if is_symlink_or_junction(item):
                 continue

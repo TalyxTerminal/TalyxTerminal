@@ -185,4 +185,88 @@ describe("workspaceAutoSave", () => {
 
     for (const eff of effects) eff.cleanup?.();
   });
+
+  it("toggleAutoSave rolls back and rejects cleanly without triggering duplicate error callbacks when onSettingError is omitted", async () => {
+    const internals = (React as unknown as {
+      __SECRET_INTERNALS_DO_NOT_USE_OR_YOU_WILL_BE_FIRED: {
+        ReactCurrentDispatcher: { current: unknown };
+      };
+    }).__SECRET_INTERNALS_DO_NOT_USE_OR_YOU_WILL_BE_FIRED;
+
+    const states: unknown[] = [];
+    const refs: Array<{ current: unknown }> = [];
+    const callbacks: Array<{ fn: unknown; deps: unknown[] | undefined }> = [];
+    const effects: Array<{ create: () => void | (() => void); deps: unknown[] | undefined; cleanup?: void | (() => void) }> = [];
+    let latestReturn!: ReturnType<typeof useWorkspaceAutoSave>;
+
+    const depsChanged = (prev: unknown[] | undefined, next: unknown[] | undefined) =>
+      !prev || !next || prev.length !== next.length || prev.some((v, i) => !Object.is(v, next[i]));
+
+    const runRender = () => {
+      let stateIdx = 0;
+      let refIdx = 0;
+      let cbIdx = 0;
+      let effectIdx = 0;
+      const pendingEffects: Array<{ idx: number; create: () => void | (() => void); deps: unknown[] | undefined; run: boolean }> = [];
+      const prevDispatcher = internals.ReactCurrentDispatcher.current;
+      internals.ReactCurrentDispatcher.current = {
+        useState: (initial: unknown) => {
+          const i = stateIdx++;
+          if (i >= states.length) states.push(typeof initial === "function" ? (initial as () => unknown)() : initial);
+          const setState = (next: unknown) => {
+            const value = typeof next === "function" ? (next as (prev: unknown) => unknown)(states[i]) : next;
+            if (!Object.is(states[i], value)) {
+              states[i] = value;
+              runRender();
+            }
+          };
+          return [states[i], setState];
+        },
+        useRef: (initial: unknown) => {
+          const i = refIdx++;
+          if (i >= refs.length) refs.push({ current: initial });
+          return refs[i];
+        },
+        useCallback: (fn: unknown, deps?: unknown[]) => {
+          const i = cbIdx++;
+          if (i >= callbacks.length || depsChanged(callbacks[i].deps, deps)) {
+            callbacks[i] = { fn, deps };
+          }
+          return callbacks[i].fn;
+        },
+        useEffect: (create: () => void | (() => void), deps?: unknown[]) => {
+          const i = effectIdx++;
+          const run = i >= effects.length || depsChanged(effects[i].deps, deps);
+          pendingEffects.push({ idx: i, create, deps, run });
+        },
+      };
+      try {
+        latestReturn = useWorkspaceAutoSave({
+          workspace: null,
+          saving: false,
+          blocked: false,
+          onSaveSilent: vi.fn(async () => undefined),
+          onSaveError: vi.fn(),
+        });
+      } finally {
+        internals.ReactCurrentDispatcher.current = prevDispatcher;
+      }
+      for (const eff of pendingEffects) {
+        if (!eff.run) continue;
+        effects[eff.idx]?.cleanup?.();
+        effects[eff.idx] = { create: eff.create, deps: eff.deps, cleanup: eff.create() };
+      }
+    };
+
+    mockPlatform["settings.read"].mockResolvedValueOnce({ values: { autoSaveWorkspaces: { value: false } } });
+    mockPlatform["settings.write"].mockRejectedValueOnce(new Error("permission denied"));
+
+    runRender();
+    await Promise.resolve();
+    expect(latestReturn.autoSave).toBe(false);
+
+    await expect(latestReturn.toggleAutoSave()).rejects.toThrow("permission denied");
+    expect(latestReturn.autoSave).toBe(false);
+    for (const eff of effects) eff.cleanup?.();
+  });
 });

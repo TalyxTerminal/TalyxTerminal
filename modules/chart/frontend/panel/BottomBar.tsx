@@ -45,15 +45,29 @@ export function resolveRangeTimeframe(
   return requestedTimeframe;
 }
 
-export function BottomBar({ ctx, panelId, chartId, view }: { ctx: ModuleContext; panelId: string; chartId: string; view(): ChartView | null }) {
-  const document = useStore(state => state.charts[chartId]?.chart?.document);
-  const exchangeZone = useStore(state => state.charts[chartId]?.exchangeZone) ?? "UTC";
-  const zone = useStore(state => shownZone(state.charts[chartId]));
-  const auto = useStore(state => state.charts[chartId]?.autoScale);
+export function BottomBar({ ctx, panelId, chartId, view, empty = false }: { ctx: ModuleContext; panelId: string; chartId: string; view(): ChartView | null; empty?: boolean }) {
+  const document = useStore(state => (chartId ? state.charts[chartId]?.chart?.document : undefined));
+  const exchangeZone = useStore(state => (chartId ? state.charts[chartId]?.exchangeZone : undefined)) ?? "UTC";
+  const zone = useStore(state => (chartId ? shownZone(state.charts[chartId]) : "UTC"));
+  const auto = useStore(state => (chartId ? state.charts[chartId]?.autoScale : undefined));
   const [now, setNow] = useState(Date.now());
   useEffect(() => { const timer = setInterval(() => setNow(Date.now()), 1000); return () => clearInterval(timer); }, []);
-  if (!document) return <div className="chart-bar-wrap chart-bottombar-wrap"><div className="chart-bottombar" /></div>;
   const local = Intl.DateTimeFormat().resolvedOptions().timeZone;
+  if (empty) {
+    return <ScrollableBar wrapClassName="chart-bottombar-wrap" className="chart-bottombar">
+      {RANGES.map(item => <TxButton key={item.label} variant="tool" size="sm" disabled>{item.label}</TxButton>)}
+      <span className="chart-tb-divider" />
+      <TxButton variant="tool" size="sm" aria-label={t("Go to date")} disabled><TxIcon name="calendar" /></TxButton>
+      <span className="chart-tb-divider" />
+      <BottomTabs ctx={ctx} panelId={panelId} />
+      <span className="chart-tb-spacer" />
+      <TxButton variant="tool" size="sm" className="chart-clock" disabled>{clockText(local, now, true)} ({zoneLabel(local, now)})</TxButton>
+      <TxButton variant="tool" size="sm" disabled>%</TxButton>
+      <TxButton variant="tool" size="sm" disabled>{t("log")}</TxButton>
+      <TxButton variant="tool" size="sm" disabled>{t("auto")}</TxButton>
+    </ScrollableBar>;
+  }
+  if (!document) return <div className="chart-bar-wrap chart-bottombar-wrap"><div className="chart-bottombar" /></div>;
   const chosen = document.display.timeZone ?? "exchange";
   const setZone = (timeZone: string) => {
     void commit(ctx, chartId, [{ type: "display.update", patch: { timeZone } }]);

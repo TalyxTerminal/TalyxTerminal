@@ -2,7 +2,7 @@ import { t } from "../i18n";
 /* TradingView's template menu, for indicator, chart-settings and drawing templates: save what is on screen under a name,
    apply one, remove one. Templates are global (every workspace has them; the workspace stream brings changes). */
 import { useState } from "react";
-import { TxButton, TxDialog, TxInput, TxMenu, type ModuleContext, type TxMenuItem } from "@talyx/sdk";
+import { isImeComposing, TxButton, TxDialog, TxInput, TxMenu, type ModuleContext, type TxMenuItem } from "@talyx/sdk";
 import { ChartGlyph } from "../chart/icons";
 import { post } from "../api";
 import { chartAction, useStore } from "../store";
@@ -40,7 +40,7 @@ export function TemplateMenu({ ctx, chartId, kind, matches = () => true, content
       footer={<><span className="chart-tb-spacer" /><TxButton size="sm" onClick={() => setNaming(null)}>{t("Cancel")}</TxButton>
         <TxButton size="sm" variant="primary" disabled={!naming.trim()} onClick={save}>{t("Save")}</TxButton></>}>
       <TxInput aria-label={t("Template name")} placeholder={t("Template name")} autoFocus value={naming} onChange={event => setNaming(event.target.value)}
-        onKeyDown={event => { if (event.key === "Enter" && naming.trim()) save(); }} />
+        onKeyDown={event => { if (!isImeComposing(event) && event.key === "Enter" && naming.trim()) save(); }} />
     </TxDialog>}
   </>;
 }

@@ -28,6 +28,7 @@ import subprocess
 import sys
 import tarfile
 import tempfile
+import time
 import tomllib
 import urllib.request
 import zipfile
@@ -784,6 +785,24 @@ def patch_lightgbm_rpath(
     return lgbm_dylib
 
 
+def deduplicate_bundled_libomp(resources_dir: Path) -> list[Path]:
+    """Replace duplicate wheel-bundled ``libomp.dylib`` copies (such as ``sklearn/.dylibs/libomp.dylib``) with
+    relative symlinks to ``Contents/Resources/lib/libomp.dylib`` so macOS loads a single OpenMP runtime."""
+    canonical = (resources_dir / "lib/libomp.dylib").resolve()
+    if not canonical.is_file():
+        raise FileNotFoundError(f"Canonical bundled libomp.dylib missing at {canonical}")
+    replaced: list[Path] = []
+    for site in _site_packages_dirs(resources_dir):
+        for candidate in sorted(site.rglob("libomp.dylib")):
+            if candidate.is_symlink() or not candidate.is_file():
+                continue
+            rel_target = os.path.relpath(canonical, candidate.parent.resolve()).replace("\\", "/")
+            candidate.unlink()
+            os.symlink(rel_target, candidate)
+            replaced.append(candidate)
+    return replaced
+
+
 def stage_resources(resources_dir: Path, work: Path, *, commit: str) -> dict:
     """Populate ``TALYX.app/Contents/Resources/`` with source, Python 3.13, ``.venv``, Rust engine, frontend, desktop, and libomp."""
     resources_dir.mkdir(parents=True, exist_ok=True)
@@ -879,18 +898,33 @@ def _find_managed_python_root() -> Path | None:
     return exe.parent.parent if exe.parent.name == "bin" else exe.parent
 
 
-def _load_python_record_hashes(resources_dir: Path, pinned_urls: set[str]) -> dict[Path, str]:
-    """Return ``resolved_path -> urlsafe_b64_sha256`` for registry/pinned wheels in ``resources_dir/.venv``."""
+def _load_python_record_hashes(resources_dir: Path, pinned_urls: set[str]) -> dict[Path, set[str]]:
+    """Return ``resolved_path -> {urlsafe_b64_sha256, ...}`` for registry, hash-locked local, and pinned wheels."""
     lock_file = resources_dir / "uv.lock"
     registry: set[tuple[str, str]] = set()
     if lock_file.is_file():
         lock = tomllib.loads(lock_file.read_text(encoding="utf-8"))
-        registry = {
-            (re.sub(r"[-_.]+", "-", p["name"]).lower(), p["version"])
-            for p in lock.get("package", [])
-            if "registry" in p.get("source", {})
-        }
-    record_hashes: dict[Path, str] = {}
+        resources_resolved = resources_dir.resolve()
+        for p in lock.get("package", []):
+            src = p.get("source", {})
+            key = (re.sub(r"[-_.]+", "-", p["name"]).lower(), p["version"])
+            if "registry" in src:
+                registry.add(key)
+            elif isinstance(src.get("path"), str) and src["path"].endswith(".whl"):
+                whl_path = (resources_dir / src["path"]).resolve()
+                expected_hashes = {
+                    str(w.get("hash") or "").removeprefix("sha256:").lower()
+                    for w in p.get("wheels") or []
+                    if str(w.get("hash") or "").startswith("sha256:")
+                }
+                if (
+                    whl_path.is_file()
+                    and whl_path.is_relative_to(resources_resolved)
+                    and expected_hashes
+                    and file_hash(whl_path) in expected_hashes
+                ):
+                    registry.add(key)
+    record_hashes: dict[Path, set[str]] = {}
     for site in _site_packages_dirs(resources_dir):
         for dist in site.glob("*.dist-info"):
             meta_file = dist / "METADATA"
@@ -910,7 +944,7 @@ def _load_python_record_hashes(resources_dir: Path, pinned_urls: set[str]) -> di
                 continue
             for row in csv.reader(record_file.read_text(encoding="utf-8").splitlines()):
                 if len(row) >= 2 and row[1].startswith("sha256="):
-                    record_hashes[(site / row[0]).resolve()] = row[1][7:]
+                    record_hashes.setdefault((site / row[0]).resolve(), set()).add(row[1][7:])
     return record_hashes
 
 
@@ -969,7 +1003,7 @@ def _fallback_public_bundle_scan(
     generated_set = set(generated or ())
     managed_checked = False
     managed_root: Path | None = managed_python
-    record_hashes: dict[Path, str] | None = None
+    record_hashes: dict[Path, set[str]] | None = None
     electron_hashes: dict[str, str] | None = None
 
     def is_verified_upstream_for_runner(entry: Path, rel: str, data: bytes) -> bool:
@@ -1010,10 +1044,10 @@ def _fallback_public_bundle_scan(
         if entry_resolved.is_relative_to(resources_resolved / ".venv"):
             if record_hashes is None:
                 record_hashes = _load_python_record_hashes(resources_dir, {UV_WHEEL.split("#", 1)[0]})
-            expected_b64 = record_hashes.get(entry_resolved)
-            if expected_b64 is not None:
+            expected_b64s = record_hashes.get(entry_resolved)
+            if expected_b64s is not None:
                 actual_b64 = base64.urlsafe_b64encode(hashlib.sha256(data).digest()).rstrip(b"=").decode("ascii")
-                if actual_b64 == expected_b64:
+                if actual_b64 in expected_b64s:
                     return True
         return False
 
@@ -1200,10 +1234,16 @@ def create_dmg(app_bundle: Path, out_dmg: Path, work: Path) -> Path:
     os.symlink("/Applications", dmg_stage / "Applications")
 
     out_dmg.parent.mkdir(parents=True, exist_ok=True)
+    rw_dmg = work / f".{out_dmg.name}.rw.dmg"
     tmp_dmg = work / f".{out_dmg.name}.tmp.dmg"
-    if tmp_dmg.exists():
-        tmp_dmg.unlink()
-    run(
+    for candidate in (rw_dmg, tmp_dmg):
+        if candidate.exists():
+            candidate.unlink()
+
+    # Step 1: build an uncompressed read-write image first with retry on macOS
+    # Spotlight/XProtect "Resource busy" unmount races during `hdiutil create -srcfolder`.
+    retry_delays = (5, 15, 30)
+    create_cmd = [
         "hdiutil",
         "create",
         "-volname",
@@ -1212,9 +1252,48 @@ def create_dmg(app_bundle: Path, out_dmg: Path, work: Path) -> Path:
         str(dmg_stage),
         "-ov",
         "-format",
-        "UDZO",
-        str(tmp_dmg),
-    )
+        "UDRW",
+        str(rw_dmg),
+    ]
+    for attempt in range(len(retry_delays) + 1):
+        if rw_dmg.exists():
+            rw_dmg.unlink()
+        proc = subprocess.run(create_cmd, text=True, capture_output=True)
+        if proc.returncode == 0:
+            break
+        combined = f"{proc.stdout or ''}\n{proc.stderr or ''}"
+        if "Resource busy" in combined and attempt < len(retry_delays):
+            delay = retry_delays[attempt]
+            print(
+                f"hdiutil create hit 'Resource busy' (attempt {attempt + 1}/{len(retry_delays) + 1}); "
+                f"retrying in {delay}s...",
+                flush=True,
+            )
+            time.sleep(delay)
+            continue
+        if proc.stdout:
+            print(proc.stdout, end="", flush=True)
+        if proc.stderr:
+            print(proc.stderr, end="", file=sys.stderr, flush=True)
+        raise subprocess.CalledProcessError(proc.returncode, create_cmd, output=proc.stdout, stderr=proc.stderr)
+
+    # Step 2: convert the unmounted RW image to ULMO (macOS 10.15+ native LZMA DMG).
+    # Converting an unmounted file never mounts a volume, avoiding Spotlight races during LZMA compression,
+    # and does not modify or compile anything inside TALYX.app.
+    try:
+        run(
+            "hdiutil",
+            "convert",
+            str(rw_dmg),
+            "-ov",
+            "-format",
+            "ULMO",
+            "-o",
+            str(tmp_dmg),
+        )
+    finally:
+        if rw_dmg.exists():
+            rw_dmg.unlink()
     shutil.move(str(tmp_dmg), str(out_dmg))
     return out_dmg
 
@@ -1257,6 +1336,7 @@ def build(work: Path, out: Path) -> Path:
         raise SystemExit("macOS payload verification failed:\n" + "\n".join(findings))
 
     patch_lightgbm_rpath(resources_dir)
+    deduplicate_bundled_libomp(resources_dir)
     ad_hoc_sign(app_bundle)
     smoke_check_bundle(app_bundle)
 

@@ -40,7 +40,7 @@ def preload_macos_libomp(
     platform_name: str | None = None,
     loader: Callable[..., object] | None = None,
 ) -> str | None:
-    """On macOS, preload bundled ``libomp.dylib`` with ``RTLD_GLOBAL`` when configured."""
+    """On macOS, preload bundled ``TALYX_LIBOMP_PATH`` with ``RTLD_GLOBAL`` before importing ML libraries."""
     if (platform_name or sys.platform) != "darwin":
         return None
     libomp_path = (os.environ.get(LIBOMP_PATH_ENV, "") if raw is None else raw).strip()

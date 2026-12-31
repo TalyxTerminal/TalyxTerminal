@@ -1,6 +1,6 @@
 import { t } from "../i18n";
 import { useEffect, useRef, useState, useSyncExternalStore } from "react";
-import { TxAlert, TxButton, TxDetails, TxDialog, TxIcon, TxIconButton, TxMenu, TxSheet, TxSplit, TxToolbarDivider, type ModuleContext, type TxMenuItem } from "@talyx/sdk";
+import { TxAlert, TxButton, TxDetails, TxDialog, TxIcon, TxIconButton, TxMenu, TxSheet, TxSplit, TxToolbarDivider, isMacPlatform, type ModuleContext, type TxMenuItem } from "@talyx/sdk";
 import type { PortalTemplate } from "../../public/ts/types";
 import { documents, type CheckpointReference, type DocumentSource } from "../documents/service";
 import { CompareDialog, type CompareRequest } from "../documents/Compare";
@@ -218,9 +218,9 @@ export function DeveloperWorkbench({
         </TxSplit>
       </>
     )}
-    <TxDialog open={!!removing} onOpenChange={open => { if (!open && !removingBusy) setRemoving(null); }} title={t("Remove project")} footer={<><TxButton disabled={removingBusy} onClick={() => setRemoving(null)}>{t("Cancel")}</TxButton><TxButton disabled={removingBusy} onClick={() => void confirmRemove("forget")}>{t("Remove from list")}</TxButton><TxButton variant="primary" disabled={removingBusy || removing?.status !== "available"} onClick={() => void confirmRemove("trash")}>{t("Move to Recycle Bin")}</TxButton></>}>
+    <TxDialog open={!!removing} onOpenChange={open => { if (!open && !removingBusy) setRemoving(null); }} title={t("Remove project")} footer={<><TxButton disabled={removingBusy} onClick={() => setRemoving(null)}>{t("Cancel")}</TxButton><TxButton disabled={removingBusy} onClick={() => void confirmRemove("forget")}>{t("Remove from list")}</TxButton><TxButton variant="primary" disabled={removingBusy || removing?.status !== "available"} onClick={() => void confirmRemove("trash")}>{isMacPlatform() ? t("Move to Trash") : t("Move to Recycle Bin")}</TxButton></>}>
       <p title={removing?.root}>{removing?.name}</p>
-      <p>{t("Remove from list keeps the files. Move to Recycle Bin removes the whole project folder.")}</p>
+      <p>{isMacPlatform() ? t("Remove from list keeps the files. Move to Trash removes the whole project folder.") : t("Remove from list keeps the files. Move to Recycle Bin removes the whole project folder.")}</p>
       {removeError && <TxAlert title={t("Project was not removed")}>{removeError}</TxAlert>}
     </TxDialog>
     {dialog && (

@@ -1,6 +1,6 @@
 import { t } from "../i18n";
 import { useEffect, useState } from "react";
-import { TxAlert, TxButton, TxDialog, TxDisclosure, TxField, TxInput, TxSelect, translator, type ModuleContext } from "@talyx/sdk";
+import { TxAlert, TxButton, TxDialog, TxDisclosure, TxField, TxInput, TxSelect, isMacPlatform, translator, type ModuleContext } from "@talyx/sdk";
 import { createClient, type PortalTemplate } from "../../public/ts/types";
 import { documents } from "../documents/service";
 import { message } from "./errors";
@@ -36,7 +36,7 @@ export function ProjectDialog({
   const [selectedTemplate, setSelectedTemplate] = useState<string>(
     initialTemplate ? templateValue(initialTemplate) : "developer::panel_module",
   );
-  const [pickerSupported, setPickerSupported] = useState(true);
+  const [pickerSupported, setPickerSupported] = useState(() => ctx.platform.files.canPickPath);
   const [error, setError] = useState<string | null>(null);
   const [working, setWorking] = useState(false);
 
@@ -120,7 +120,7 @@ export function ProjectDialog({
     {mode === "open" && (
       <TxField label={t("Location")}>
         <div className="developer-path-input-row">
-          <TxInput aria-label={t("Location")} autoFocus placeholder={t("D:\\Projects\\folder")} value={directory} disabled={working} onChange={event => setDirectory(event.target.value)} />
+          <TxInput aria-label={t("Location")} autoFocus placeholder={isMacPlatform() ? t("~/Projects/folder") : t("D:\\Projects\\folder")} value={directory} disabled={working} onChange={event => setDirectory(event.target.value)} />
           {pickerSupported && (
             <TxButton disabled={working} onClick={() => void browseFolder()}>{t("Browse…")}</TxButton>
           )}

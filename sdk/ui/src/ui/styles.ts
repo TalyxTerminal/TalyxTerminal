@@ -168,14 +168,16 @@ const baseCss = `
 .tx-multiselect-chevron { transform: rotate(90deg); }
 .tx-multiselect-options { flex: 1 1 auto; min-height: 0; display: flex; flex-direction: column; gap: var(--tx-space-1-half); max-height: calc(var(--tx-control) * 8); overflow-y: auto; overflow-x: hidden; padding: var(--tx-space-2); }
 .tx-select {
-  color-scheme: var(--tx-color-scheme, dark);
-  appearance: none; padding-right: var(--tx-space-6); cursor: pointer;
-  background-image: var(--tx-select-arrow);
-  background-position: right var(--tx-space-1-half) center;
-  background-size: 12px;
-  background-repeat: no-repeat;
+  display: inline-flex; align-items: center; justify-content: space-between; gap: var(--tx-space-1-half);
+  padding: 0 var(--tx-space-2); text-align: left; cursor: pointer; overflow: hidden;
 }
-.tx-select option, .tx-select optgroup { color: var(--tx-text); background: var(--tx-raised); }
+.tx-select[data-state="open"] { border-color: var(--tx-ember-40); background-color: var(--tx-field-focus); }
+.tx-select[data-readonly] { background-color: transparent; border-style: dashed; border-color: var(--tx-line-2); cursor: default; }
+.tx-select[data-readonly]:hover { border-color: var(--tx-line-2); }
+.tx-select-label { flex: 1 1 auto; min-width: 0; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
+.tx-select-chevron { flex: none; width: 12px; height: 12px; color: var(--tx-text-3); transition: transform var(--tx-fast) var(--tx-ease), color var(--tx-fast) var(--tx-ease); }
+.tx-select:hover .tx-select-chevron, .tx-select[data-state="open"] .tx-select-chevron { color: var(--tx-text-2); }
+.tx-select[data-state="open"] .tx-select-chevron { transform: rotate(180deg); }
 /* A bounded number on a rail (TxSlider): the rail is 4px, the thumb a round 14px ringed in ember that grows under the
    pointer. The input itself is control height so the whole row can be grabbed. The fill width comes from
    --tx-slider-fill, set by TxSlider from value. */
@@ -401,6 +403,16 @@ button.tx-tag:hover { background: var(--tx-hover); color: var(--tx-text); }
 .tx-menu-item[data-disabled] svg { color: var(--tx-text-4); }
 .tx-menu-sep { height: var(--tx-hairline); background: var(--tx-white-07); margin: var(--tx-space-1) var(--tx-space-half); }
 .tx-menu-label { padding: var(--tx-space-1-half) var(--tx-space-2) var(--tx-space-3-quarter); color: var(--tx-text-3); font-size: var(--tx-size-xs); }
+.tx-select-menu {
+  min-width: min(var(--radix-select-trigger-width, var(--tx-menu-width)), var(--radix-select-content-available-width, 100%));
+  max-width: min(max(calc(var(--tx-menu-width) * 1.8), var(--radix-select-trigger-width, 0px)), var(--radix-select-content-available-width, calc((100vw / var(--tx-ui-scale, 1)) - var(--tx-space-4))));
+  max-height: min(calc(var(--tx-control) * 10 + var(--tx-space-2)), var(--radix-select-content-available-height, calc(var(--tx-control) * 10 + var(--tx-space-2))));
+  overflow: hidden;
+  transform-origin: var(--radix-select-content-transform-origin, center);
+}
+.tx-select-viewport { flex: 1 1 auto; min-height: 0; overflow-y: auto; overflow-x: hidden; }
+.tx-select-menu .tx-menu-item[data-state="checked"] { background: var(--tx-white-04); font-weight: var(--tx-weight-medium); }
+.tx-select-menu .tx-menu-item[data-highlighted], .tx-select-menu .tx-menu-item[data-force~="hover"] { background: var(--tx-white-07); }
 
 .tx-tip {
   padding: var(--tx-space-1) var(--tx-space-2); border-radius: var(--tx-radius-sm); font-size: var(--tx-size-xs); line-height: var(--tx-leading); color: var(--tx-text); z-index: 53; max-width: 320px;

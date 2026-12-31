@@ -22,6 +22,7 @@ from uuid import uuid4
 import yaml
 from talyx_sdk.errors import ContractError
 from talyx_sdk.i18n import read_dictionary, t
+from talyx_sdk.platform_files import is_os_metadata_name
 
 from .files import write_json
 
@@ -299,7 +300,10 @@ class Catalog:
                 continue
             for directory in sorted(
                 path for path in root.iterdir()
-                if path.is_dir() and not path.name.startswith(".") and (path / MANIFEST).exists()
+                if path.is_dir()
+                and not path.name.startswith(".")
+                and not is_os_metadata_name(path.name)
+                and (path / MANIFEST).exists()
             ):
                 manifest = None
                 try:
@@ -462,14 +466,23 @@ class Catalog:
         staging.mkdir(parents=True)
         try:
             if source.is_dir():
-                shutil.copytree(source, staging, dirs_exist_ok=True,
-                                ignore=shutil.ignore_patterns("__pycache__", "node_modules", ".git"))
+                shutil.copytree(
+                    source,
+                    staging,
+                    dirs_exist_ok=True,
+                    ignore=lambda _d, names: {
+                        n for n in names if n in {"__pycache__", "node_modules", ".git"} or is_os_metadata_name(n)
+                    },
+                )
             elif zipfile.is_zipfile(source):
                 from .module_packages import extract_safe_zip
                 extract_safe_zip(source, staging)
             else:
                 raise ContractError("invalid_input", t("{source} is neither a folder nor a zip file", source=source))
-            roots = [path for path in staging.iterdir() if (path / MANIFEST).exists()]
+            roots = [
+                path for path in staging.iterdir()
+                if path.is_dir() and not path.name.startswith(".") and not is_os_metadata_name(path.name) and (path / MANIFEST).exists()
+            ]
             root = staging if (staging / MANIFEST).exists() else roots[0] if len(roots) == 1 else None
             if root is None:
                 raise ContractError("invalid_module", t("The package has no talyx.module.json"))

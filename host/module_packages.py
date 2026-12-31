@@ -26,6 +26,7 @@ from talyx_sdk import network
 from talyx_sdk.atomic import write_json_atomic
 from talyx_sdk.errors import ContractError
 from talyx_sdk.i18n import t
+from talyx_sdk.platform_files import is_os_metadata_name
 
 from . import catalog as catalog_module
 from .zip_safety import WINDOWS_RESERVED_NAMES as WINDOWS_RESERVED_NAMES
@@ -145,8 +146,20 @@ def rmtree_with_retry(
 
 
 def _validate_zip_member_path(member: str, destination: Path) -> Path:
-    _, target = validate_zip_member_path(member, destination, error_code="invalid_module")
+    _, target = validate_zip_member_path(member, destination, error_code="invalid_module", target_platform="win32")
     return target
+
+
+def _is_metadata_archive_path(rel_posix: str) -> bool:
+    return any(is_os_metadata_name(segment) for segment in rel_posix.split("/"))
+
+
+def _ignore_package_entries(_directory: str, names: list[str]) -> set[str]:
+    excluded = {"__pycache__", "node_modules", ".git", ".venv", ".pytest_cache"}
+    return {
+        name for name in names
+        if name in excluded or name.endswith(".pyc") or is_os_metadata_name(name)
+    }
 
 
 def extract_safe_zip(archive_path: Path, destination: Path) -> None:
@@ -171,8 +184,10 @@ def extract_safe_zip(archive_path: Path, destination: Path) -> None:
             max_files=MAX_ZIP_FILES,
             error_code="invalid_module",
             too_many_files_message=t("The archive contains too many files (maximum {limit})", limit=MAX_ZIP_FILES),
+            target_platform="win32",
         )
-        declared_total = sum(max(0, info.file_size) for info, _, _ in validated if not info.is_dir())
+        filtered = [entry for entry in validated if not _is_metadata_archive_path(entry[1])]
+        declared_total = sum(max(0, info.file_size) for info, _, _ in filtered if not info.is_dir())
         if declared_total > MAX_UNZIPPED_BYTES:
             raise ContractError(
                 "invalid_module",
@@ -180,7 +195,7 @@ def extract_safe_zip(archive_path: Path, destination: Path) -> None:
             )
         written = 0
         try:
-            for info, _, target in validated:
+            for info, _, target in filtered:
                 if info.is_dir():
                     target.mkdir(parents=True, exist_ok=True)
                     continue
@@ -203,7 +218,10 @@ def _locate_module_root(unpack_dir: Path) -> Path:
         return unpack_dir
     roots = [
         path for path in unpack_dir.iterdir()
-        if path.is_dir() and not path.name.startswith(".") and (path / catalog_module.MANIFEST).is_file()
+        if path.is_dir()
+        and not path.name.startswith(".")
+        and not is_os_metadata_name(path.name)
+        and (path / catalog_module.MANIFEST).is_file()
     ]
     if len(roots) == 1:
         return roots[0]
@@ -306,7 +324,7 @@ def stage_to_two_layer(
                 source_path,
                 unpack_dir,
                 dirs_exist_ok=True,
-                ignore=shutil.ignore_patterns("__pycache__", "*.pyc", "node_modules", ".git", ".venv", ".pytest_cache"),
+                ignore=_ignore_package_entries,
             )
         elif source_path.is_file():
             extract_safe_zip(source_path, unpack_dir)

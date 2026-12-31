@@ -1,6 +1,6 @@
 import { t } from "../i18n";
 import { useCallback, useEffect, useLayoutEffect, useRef, useState, type ReactNode } from "react";
-import { TxButton, TxDialog, useTxToast, type ModuleContext } from "@talyx/sdk";
+import { TxButton, TxDialog, shouldYieldEscapeToOverlayOrInput, useTxToast, type ModuleContext } from "@talyx/sdk";
 import type { ItemActions } from "../chat/Items";
 import { AgentClient } from "../data/client";
 import type { AgentMemory } from "../data/types";
@@ -23,12 +23,27 @@ import { useBotSync } from "./useBotSync";
 
 const NEW_DRAFT: Draft = { name: "", look: { shape: "circle", tint: "blue" } };
 
+/** Decide whether Escape should close the full-height narrow Bot details view, piercing Shadow DOM and yielding to overlays/inputs. */
+export function shouldCloseNarrowBotRailOnEscape(
+  event: Pick<KeyboardEvent, "key" | "target" | "defaultPrevented"> & { composedPath?: () => EventTarget[]; isComposing?: boolean; keyCode?: number },
+  options: { open: boolean; narrow: boolean; deleting: boolean; rootNode?: Node | null; doc?: ParentNode | null },
+): boolean {
+  if (!options.open || !options.narrow || options.deleting) return false;
+  if (event.key !== "Escape") return false;
+  return !shouldYieldEscapeToOverlayOrInput(
+    event,
+    options.rootNode,
+    options.doc !== undefined ? { doc: options.doc } : undefined,
+  );
+}
+
 export function BotPanel({ ctx, mode, initialLine }: { ctx: ModuleContext; mode?: ReactNode; initialLine?: string }) {
   const toast = useTxToast();
   const [library, setLibrary] = useState<BotLibrary>({ skills: [], knowledge: [], channels: [] });
   const [view, setView] = useState<BotView>({ kind: "new-bot" });
   const [client] = useState(() => new AgentClient(ctx));
   const [rail, setRail] = useState<{ open: boolean; page: RailPage }>({ open: false, page: { kind: "overview" } });
+  const [narrowRail, setNarrowRail] = useState(false);
   const [search, setSearch] = useState("");
   const [showHidden, setShowHidden] = useState(false);
   const [draft, setDraft] = useState<Draft>(NEW_DRAFT);
@@ -106,14 +121,39 @@ export function BotPanel({ ctx, mode, initialLine }: { ctx: ModuleContext; mode?
   };
   const wide = () => (root.current?.clientWidth ?? 0) > 1000;
 
-  useLayoutEffect(() => setRail(value => ({ ...value, open: wide() })), []);
+  useLayoutEffect(() => {
+    const isWide = wide();
+    setNarrowRail(!isWide);
+    setRail(value => ({ ...value, open: isWide }));
+  }, []);
   // Narrowing past the rail's room closes it: it never covers the chat on its own
   useEffect(() => {
     let was = wide();
-    const observer = new ResizeObserver(() => { const now = wide(); if (was && !now) setRail(value => ({ ...value, open: false })); was = now; });
+    setNarrowRail(!was);
+    const observer = new ResizeObserver(() => {
+      const now = wide();
+      setNarrowRail(!now);
+      if (was && !now) setRail(value => ({ ...value, open: false }));
+      was = now;
+    });
     observer.observe(root.current!);
     return () => observer.disconnect();
   }, []);
+  // Pressing Escape closes the full-height details view in narrow mode.
+  useEffect(() => {
+    if (!rail.open || !narrowRail) return;
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (!shouldCloseNarrowBotRailOnEscape(event, {
+        open: rail.open,
+        narrow: narrowRail,
+        deleting: deleting !== null,
+        rootNode: root.current?.getRootNode(),
+      })) return;
+      setRail(value => ({ ...value, open: false }));
+    };
+    document.addEventListener("keydown", onKeyDown);
+    return () => document.removeEventListener("keydown", onKeyDown);
+  }, [rail.open, narrowRail, deleting]);
 
   const changeBot = (id: string, change: Partial<Bot>) => {
     const previous = byId.get(id);
@@ -154,6 +194,7 @@ export function BotPanel({ ctx, mode, initialLine }: { ctx: ModuleContext; mode?
   const openExperience = (botId: string, file: "lessons" | "ledger") => {
     setExpEditing(false);
     setExpView({ botId, file });
+    if (!wide()) setRail(value => ({ ...value, open: false }));
     void loadExperience(botId).catch(fail);
   };
   const saveExperience = (botId: string, file: "lessons" | "ledger", content: string) => {
@@ -328,8 +369,14 @@ export function BotPanel({ ctx, mode, initialLine }: { ctx: ModuleContext; mode?
             memories: id => memories(id).catch(reason => { fail(reason); return null; }),
             editMemory: (note, body, remove = false) => client.memoryEdit(note.id, note.revision, body, remove).then(() => undefined, reason => { fail(reason); }),
             openExperience,
-          }}><Rail page={rail.page} bot={bot} group={group} bots={byId} onPage={page => setRail({ open: true, page })}
-            onBot={changeBot} onGroup={changeGroup} onPrefill={text => setPrefill(value => ({ text, n: (value?.n ?? 0) + 1 }))} /></RailContext.Provider>}
+          }}><Rail page={rail.page} bot={bot} group={group} bots={byId} narrow={narrowRail}
+            onClose={() => setRail(value => ({ ...value, open: false }))}
+            onPage={page => setRail({ open: true, page })}
+            onBot={changeBot} onGroup={changeGroup}
+            onPrefill={text => {
+              setPrefill(value => ({ text, n: (value?.n ?? 0) + 1 }));
+              if (!wide()) setRail(value => ({ ...value, open: false }));
+            }} /></RailContext.Provider>}
         </div>
       </>}
     </div>

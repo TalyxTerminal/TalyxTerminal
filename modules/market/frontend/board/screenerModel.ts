@@ -10,6 +10,10 @@ import type { BoardInstrument, MarketCode } from "./types";
 export type SavedScreenSummary = Extract<ContractTypes["read_screen"]["output"], { view: "list" }>["screens"][number];
 export type ScreenOutput = Extract<ContractTypes["screen"]["output"], { rows: unknown[] }>;
 export type MissingHistory = NonNullable<ScreenOutput["missingHistory"]>;
+export type ScreenConditionWire = NonNullable<ContractTypes["screen"]["input"]["conditions"]>[number];
+const VALID_SCREEN_OPS = new Set<string>([
+  ">", ">=", "<", "<=", "==", "!=", "gt", "gte", "lt", "lte", "eq", "ne", "between", "in", "not in", "expr",
+]);
 
 export interface CondRow {
   field: string;
@@ -458,8 +462,8 @@ export function isIncompleteInput(val: unknown): boolean {
   return false;
 }
 
-export function serializeConditions(rows: CondRow[]): CondRow[] {
-  const out: CondRow[] = [];
+export function serializeConditions(rows: (CondRow | ScreenConditionWire)[]): ScreenConditionWire[] {
+  const out: ScreenConditionWire[] = [];
   for (const row of rows) {
     if (row.op === "expr") {
       if (row.field.trim()) out.push({ field: row.field.trim(), op: "expr" });
@@ -471,7 +475,8 @@ export function serializeConditions(rows: CondRow[]): CondRow[] {
       continue;
     }
     if (isIncompleteInput(row.rhs)) continue;
-    out.push({ field: row.field, op: row.op, rhs: parseCondScalar(row.rhs) });
+    const op = VALID_SCREEN_OPS.has(row.op) ? (row.op as ScreenConditionWire["op"]) : ">";
+    out.push({ field: row.field, op, rhs: parseCondScalar(row.rhs) });
   }
   return out;
 }
@@ -649,7 +654,7 @@ export function shouldApplyCatalogDefinition(params: {
 export function buildScreenRequestPayload(params: {
   mode: ScreenMode;
   scope: Record<string, unknown>;
-  conditions: CondRow[];
+  conditions: (CondRow | ScreenConditionWire)[];
   formula: string;
   script: string;
   groupBy: string | null;

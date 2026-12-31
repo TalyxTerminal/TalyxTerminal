@@ -8,7 +8,6 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
-import ssl
 import time
 from decimal import Decimal, InvalidOperation
 
@@ -17,6 +16,7 @@ from talyx_sdk.network import (
     NetworkConfigurationError,
     NetworkRouteChanged,
     await_network_route,
+    create_system_ssl_context,
     proxy_fingerprint,
     system_route,
 )
@@ -64,7 +64,8 @@ class ExchangeRates:
         route = await asyncio.to_thread(system_route, SOURCE)
 
         async def fetch():
-            async with httpx2.AsyncClient(proxy=transport_proxy_url(route), trust_env=False, verify=ssl.create_default_context(), timeout=30) as client:
+            tls = await asyncio.to_thread(create_system_ssl_context)
+            async with httpx2.AsyncClient(proxy=transport_proxy_url(route), trust_env=False, verify=tls, timeout=30) as client:
                 response = await client.get(SOURCE)
                 response.raise_for_status()
                 return response.json()

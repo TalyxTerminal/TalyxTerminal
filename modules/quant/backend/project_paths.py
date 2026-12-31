@@ -6,6 +6,7 @@ from urllib.parse import unquote, urlparse
 
 from talyx_sdk import ContractError
 from talyx_sdk.i18n import t
+from talyx_sdk.platform_files import is_os_metadata_name
 
 MODULE = Path(__file__).resolve().parents[1]
 REPO_ROOT = next((parent for parent in Path(__file__).resolve().parents if (parent / "vocabulary").is_dir()), MODULE.parents[1])
@@ -51,13 +52,14 @@ def source_identity(root):
 
     result = {}
     for folder, children, files in root.walk(on_error=unreadable):
-        children[:] = [name for name in children if name not in EXCLUDED]
-        for name in (*children, *files):
+        children[:] = [name for name in children if name not in EXCLUDED and not is_os_metadata_name(name)]
+        visible_files = [name for name in files if not is_os_metadata_name(name)]
+        for name in (*children, *visible_files):
             path = folder / name
             if path.is_symlink() or path.is_junction():
                 raise ContractError("invalid_input", t("Runtime project snapshots do not follow symbolic links"),
                                     {"path": str(path)})
-        for name in files:
+        for name in visible_files:
             if name.endswith(".pyc"):
                 continue
             path = folder / name

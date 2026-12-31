@@ -1247,6 +1247,46 @@
     "$ref": "#/$defs/SecretValue"
    }
   },
+  "secrets.recover": {
+   "description": "Retry unlocking the system credential store or reset an unreadable local secret vault, then reload affected modules.",
+   "effects": [
+    "read",
+    "delete"
+   ],
+   "effectBranches": {
+    "path": "action",
+    "branches": {
+     "retry": {
+      "effects": [
+       "read"
+      ]
+     },
+     "reset": {
+      "effects": [
+       "delete"
+      ]
+     }
+    }
+   },
+   "callers": [
+    "user"
+   ],
+   "task": false,
+   "input": {
+    "$ref": "#/$defs/SecretStoreRecoverInput"
+   },
+   "output": {
+    "$ref": "#/$defs/SecretStoreRecoverResult"
+   },
+   "examples": [
+    {
+     "action": "retry"
+    },
+    {
+     "action": "reset"
+    }
+   ]
+  },
   "secrets.set": {
    "description": "Store (or with null, delete) one of the calling module's secrets.",
    "effects": [
@@ -1262,6 +1302,22 @@
    "output": {
     "$ref": "#/$defs/Empty"
    }
+  },
+  "secrets.status": {
+   "description": "Whether the system credential store is currently readable, and any recovery problem.",
+   "effects": [
+    "read"
+   ],
+   "task": false,
+   "input": {
+    "$ref": "#/$defs/Empty"
+   },
+   "output": {
+    "$ref": "#/$defs/SecretStoreStatus"
+   },
+   "examples": [
+    {}
+   ]
   },
   "settings.read": {
    "description": "Settings as they apply in a workspace (its own value, else the global one, else the default), or the global\nones with workspaceId \"global\".",
@@ -8503,6 +8559,110 @@
     "key"
    ],
    "title": "SecretKey",
+   "type": "object"
+  },
+  "SecretStoreProblem": {
+   "additionalProperties": false,
+   "properties": {
+    "code": {
+     "title": "Code",
+     "type": "string"
+    },
+    "message": {
+     "title": "Message",
+     "type": "string"
+    },
+    "recoverable": {
+     "default": true,
+     "title": "Recoverable",
+     "type": "boolean"
+    }
+   },
+   "required": [
+    "code",
+    "message"
+   ],
+   "title": "SecretStoreProblem",
+   "type": "object"
+  },
+  "SecretStoreRecoverInput": {
+   "additionalProperties": false,
+   "properties": {
+    "action": {
+     "enum": [
+      "retry",
+      "reset"
+     ],
+     "title": "Action",
+     "type": "string"
+    }
+   },
+   "required": [
+    "action"
+   ],
+   "title": "SecretStoreRecoverInput",
+   "type": "object"
+  },
+  "SecretStoreRecoverResult": {
+   "additionalProperties": false,
+   "properties": {
+    "healthy": {
+     "title": "Healthy",
+     "type": "boolean"
+    },
+    "problem": {
+     "anyOf": [
+      {
+       "$ref": "#/$defs/SecretStoreProblem"
+      },
+      {
+       "type": "null"
+      }
+     ],
+     "default": null
+    },
+    "reloadedModules": {
+     "items": {
+      "type": "string"
+     },
+     "title": "Reloadedmodules",
+     "type": "array"
+    }
+   },
+   "required": [
+    "healthy"
+   ],
+   "title": "SecretStoreRecoverResult",
+   "type": "object"
+  },
+  "SecretStoreStatus": {
+   "additionalProperties": false,
+   "properties": {
+    "healthy": {
+     "title": "Healthy",
+     "type": "boolean"
+    },
+    "problem": {
+     "anyOf": [
+      {
+       "$ref": "#/$defs/SecretStoreProblem"
+      },
+      {
+       "type": "null"
+      }
+     ],
+     "default": null
+    },
+    "canReset": {
+     "default": false,
+     "title": "Canreset",
+     "type": "boolean"
+    }
+   },
+   "required": [
+    "healthy"
+   ],
+   "title": "SecretStoreStatus",
    "type": "object"
   },
   "SecretValue": {

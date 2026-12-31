@@ -36,8 +36,8 @@ export function RightRail({ ctx, panelId }: { ctx: ModuleContext; panelId: strin
   const activeChartId = useStore(state => state.layouts[panelId]?.active);
   const instrumentId = useStore(state => activeChartId ? state.charts[activeChartId]?.chart?.document.instrument.instrumentId : undefined);
   const caps = useInstrumentCapabilities(ctx, instrumentId);
-  const domDisabled = caps.loaded && !caps.liveOrderBook;
-  const domTip = domDisabled ? t("No live order book for this instrument") : t("DOM ladder");
+  const domDisabled = !activeChartId || (caps.loaded && !caps.liveOrderBook);
+  const domTip = !activeChartId ? t("DOM ladder") : domDisabled ? t("No live order book for this instrument") : t("DOM ladder");
   return <div className="chart-rail" role="toolbar" aria-label={t("Side panels")} aria-orientation="vertical">
     {panels.map(item => <TxTooltip key={item.id} label={item.label}>
       <TxIconButton variant="tool" icon={item.icon} label={item.label} aria-pressed={panel === item.id}

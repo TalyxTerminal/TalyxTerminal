@@ -3,12 +3,15 @@
 from __future__ import annotations
 
 import asyncio
+from datetime import UTC, datetime, timedelta
 from typing import Any
+from zoneinfo import ZoneInfo
 
 import numpy as np
 from talyx_sdk.i18n import t
 
-from ..common import DAY_NS, iso_of_ns, now_ns
+from .. import calendars
+from ..common import DAY_NS, NS, iso_of_ns, now_ns
 from ..routing import in_worker
 from ..screener import OFFICIAL_PRESETS
 from ..sp500_constituents import SP500_DUAL_CLASS_PRIMARY, sp500_gics_sector
@@ -185,11 +188,14 @@ class BoardOverviewService:
         benchmarks = self._build_benchmarks(
             market, bench_defs, live_tc, live_tc_min, live_tw_mis, crypto_venue, crypto_mtype
         )
-        items, mover_pool, map_groups, cap_map_groups, oi_map_groups, pcts, total_to = self._build_market_items(
+        items, mover_pool, map_groups, cap_map_groups, oi_map_groups, pcts, total_to, breadth_meta = self._build_market_items(
             market, bench_defs, cg_bundle, crypto_venue, crypto_mtype
         )
         breadth = compute_breadth_buckets(pcts, ten_pct_limits=(market in ("a-shares", "tw")))
         breadth["turnover"] = total_to if (total_to is not None and total_to > 0) else None
+        breadth["scope"] = breadth_meta.get("scope", "full")
+        breadth["sampleSize"] = int(breadth_meta.get("sampleSize", breadth.get("total", 0)))
+        breadth["degradedReason"] = breadth_meta.get("degradedReason")
         extra, errors = self._build_market_extra(
             market,
             items,
@@ -205,7 +211,16 @@ class BoardOverviewService:
         with_px = [it for it in mover_pool if it.get("last") is not None]
         gainers = sorted([x for x in with_px if (x.get("pct") or 0.0) > 0], key=lambda x: -(x.get("pct") or -9999))[:12]
         losers = sorted([x for x in with_px if (x.get("pct") or 0.0) < 0], key=lambda x: (x.get("pct") or 9999))[:12]
-        active = sorted(with_px, key=lambda x: -(x.get("turnover") or 0.0))[:12]
+        turnover_available = any((x.get("turnover") or 0.0) > 0 for x in with_px)
+        if market == "us":
+            extra["turnoverAvailable"] = turnover_available
+            active = (
+                sorted([x for x in with_px if (x.get("turnover") or 0.0) > 0], key=lambda x: -(x.get("turnover") or 0.0))[:12]
+                if turnover_available
+                else []
+            )
+        else:
+            active = sorted(with_px, key=lambda x: -(x.get("turnover") or 0.0))[:12]
 
         return {
             "market": market,
@@ -377,13 +392,21 @@ class BoardOverviewService:
         list[dict[str, Any]],
         list[float],
         float | None,
+        dict[str, Any],
     ]:
         b = self.board
-        if market == "hk" and b._hk_snapshot["rows"]:
-            items = b._hk_snapshot["rows"]
+        if market == "hk" and (b._hk_all_snapshot.get("rows") or b._hk_snapshot.get("rows")):
+            src_hk = b._hk_all_snapshot if b._hk_all_snapshot.get("rows") else b._hk_snapshot
+            items = src_hk["rows"]
             mover_pool = filter_liquid_hk_movers(items) or items
             pcts = [r["pct"] for r in items if r.get("pct") is not None]
-            return items, mover_pool, b._hk_snapshot["mapGroups"], [], [], pcts, sum(r.get("turnover") or 0.0 for r in items)
+            scope = str(src_hk.get("scope") or ("full" if b._hk_all_snapshot.get("rows") else "sample"))
+            meta = {
+                "scope": scope,
+                "sampleSize": int(src_hk.get("sampleSize") or len(pcts)),
+                "degradedReason": src_hk.get("degradedReason") if scope == "sample" else None,
+            }
+            return items, mover_pool, src_hk["mapGroups"], [], [], pcts, sum(r.get("turnover") or 0.0 for r in items), meta
         if market == "tw" and b._tw_snapshot["rows"]:
             items = b._tw_snapshot["rows"]
             mover_pool = filter_liquid_tw_movers(items) or items
@@ -395,22 +418,58 @@ class BoardOverviewService:
                 {**g, "name": t(g["name"]) if g.get("name") else g.get("name")}
                 for g in b._tw_snapshot["mapGroups"]
             ]
-            return items, mover_pool, map_groups, [], [], pcts, total_to
-        if market == "a-shares" and b._cn_csi300_snapshot:
-            items = [{**r, "instrumentId": r.get("instrumentId") or b.market.identity.find_code("CN", r["code"])} for r in b._cn_csi300_snapshot]
+            meta = {"scope": "full", "sampleSize": len(pcts), "degradedReason": None}
+            return items, mover_pool, map_groups, [], [], pcts, total_to, meta
+        if market == "a-shares" and (b._cn_csi300_snapshot or b._cn_all_snapshot or b._cn_all_sample_snapshot):
+            map_src = b._cn_csi300_snapshot or b._cn_all_snapshot or b._cn_all_sample_snapshot
+            items = [
+                {
+                    **r,
+                    "symbol": r.get("symbol") or r["code"],
+                    "instrumentId": r.get("instrumentId") or b.market.identity.find_code("CN", r["code"]),
+                }
+                for r in map_src
+            ]
             map_groups = _build_map_groups(items, weight_key="turnover", market=market, is_crypto=False)
-            breadth_src = b._cn_all_snapshot or items
+            if b._cn_all_snapshot:
+                breadth_src = b._cn_all_snapshot
+                scope = str(b._cn_all_meta.get("scope") or "full")
+                degraded_reason = b._cn_all_meta.get("degradedReason") if scope == "sample" else None
+            else:
+                breadth_src = b._cn_all_sample_snapshot or items
+                scope = "sample"
+                degraded_reason = (
+                    b._cn_all_meta.get("degradedReason")
+                    or b._localized_error("cn_all")
+                    or t("Full-market snapshot unavailable; showing core sample ({n} stocks)", n=len(breadth_src))
+                )
             pcts = [r["pct"] for r in breadth_src if r.get("pct") is not None]
-            return items, items, map_groups, [], [], pcts, sum(r.get("turnover") or 0.0 for r in breadth_src)
+            meta = {"scope": scope, "sampleSize": len(pcts), "degradedReason": degraded_reason}
+            return items, items, map_groups, [], [], pcts, sum(r.get("turnover") or 0.0 for r in breadth_src), meta
         if market == "us" and (b._us_all_snapshot or b._us_top_snapshot):
             us_items, us_pool, us_map, us_cap, us_pcts, us_to = self._build_us_live_items()
-            return us_items, us_pool, us_map, us_cap, [], us_pcts, us_to
+            us_scope = str(b._us_breadth_meta.get("scope") or "full")
+            meta = {
+                "scope": us_scope,
+                "sampleSize": len(us_pcts),
+                "degradedReason": b._us_breadth_meta.get("degradedReason") if us_scope == "sample" else None,
+            }
+            return us_items, us_pool, us_map, us_cap, [], us_pcts, us_to, meta
         if market == "crypto" and b._crypto_snapshots.get((crypto_venue, crypto_mtype)):
-            return self._build_crypto_live_items(cg_bundle, crypto_venue, crypto_mtype)
+            cr_items, cr_pool, cr_map, cr_cap, cr_oi, cr_pcts, cr_to = self._build_crypto_live_items(
+                cg_bundle, crypto_venue, crypto_mtype
+            )
+            meta = {"scope": "full", "sampleSize": len(cr_pcts), "degradedReason": None}
+            return cr_items, cr_pool, cr_map, cr_cap, cr_oi, cr_pcts, cr_to, meta
         fb_items, fb_pool, fb_map, fb_cap, fb_pcts, fb_to = self._build_local_fallback_items(
             market, bench_defs, cg_bundle, crypto_venue, crypto_mtype
         )
-        return fb_items, fb_pool, fb_map, fb_cap, [], fb_pcts, fb_to
+        meta = {
+            "scope": "sample",
+            "sampleSize": len(fb_pcts),
+            "degradedReason": t("Live snapshot unavailable; showing local cache"),
+        }
+        return fb_items, fb_pool, fb_map, fb_cap, [], fb_pcts, fb_to, meta
 
     def _build_us_live_items(
         self,
@@ -644,17 +703,35 @@ class BoardOverviewService:
                 for k in ("limit_up", "broken", "limit_down", "yesterday_limit_up")
             }
             extra["marginTop"] = b._cn_margin_top(items)
-            for k_err in ("cn_boards", "cn_pools", "cn_csi300", "cn_margin"):
+            for k_err in ("cn_boards", "cn_pools", "cn_csi300", "cn_all", "cn_margin"):
                 if (msg := b._localized_error(k_err)):
                     errors[k_err] = msg
         elif market == "us":
             now = now_ns()
-            extra["earnings"] = b.market.intel.store.query(
-                kinds=["earnings"], start_ns=now - DAY_NS, end_ns=now + 3 * DAY_NS, limit=40
+            end_ns = self._us_earnings_window_end_ns(now)
+            earnings = b.market.intel.store.query(
+                kinds=["earnings"], start_ns=now - DAY_NS, end_ns=end_ns, limit=40
             )
+            extra["earnings"] = earnings
             for k_err in ("us_top", "us_breadth"):
                 if (msg := b._localized_error(k_err)):
                     errors[k_err] = msg
+            intel_errs = b.market.intel.errors()
+            earn_errs = {k: v for k, v in intel_errs.items() if k == "nasdaq_earnings" or k.startswith("nasdaq_earnings:")}
+            errors.update(earn_errs)
+            if earn_errs and "nasdaq_earnings" not in errors:
+                errors["nasdaq_earnings"] = next(iter(earn_errs.values()))
+            in_flight_earn = b.market.intel.is_refreshing(
+                keys=("nasdaq_earnings",), prefixes=("nasdaq_earnings:",)
+            )
+            if earnings:
+                extra["earningsState"] = "ready"
+            elif in_flight_earn:
+                extra["earningsState"] = "loading"
+            elif earn_errs:
+                extra["earningsState"] = "error"
+            else:
+                extra["earningsState"] = "ready"
         elif market == "hk":
             if (msg_hk := b._localized_error("hk_snapshot")):
                 errors["hk_snapshot"] = msg_hk
@@ -717,6 +794,21 @@ class BoardOverviewService:
         user_watchlists = [{"id": wl["id"], "name": wl["name"], "section": t("My watchlists")} for wl in b.market.watchlists.all()]
         return [*presets, *user_screens, *user_watchlists]
 
+    @staticmethod
+    def _us_earnings_window_end_ns(now: int, *, trading_days: int = 3) -> int:
+        """Return end timestamp covering the next ``trading_days`` XNYS sessions (spanning weekends/holidays)."""
+        ny_today = datetime.fromtimestamp(now / NS, tz=UTC).astimezone(ZoneInfo("America/New_York")).date()
+        try:
+            sess = calendars.sessions("XNYS", ny_today, ny_today + timedelta(days=12)).get("sessions") or []
+            upcoming = [int(s["close"]) for s in sess if int(s["close"]) > now]
+            if upcoming:
+                idx = min(len(upcoming) - 1, max(0, trading_days - 1))
+                # Include after-hours earnings (16:30+ NY) on that final trading session.
+                return upcoming[idx] + 6 * 3600 * NS
+        except (ValueError, KeyError, RuntimeError):
+            pass
+        return now + 5 * DAY_NS
+
     async def market_breadth(self, market: str = "a-shares", *, force: bool = False) -> dict[str, Any]:
         mkt_norm = {"CN": "a-shares", "US": "us", "HK": "hk", "TW": "tw", "CR": "crypto"}.get(market.upper(), market.lower())
         ov = await self.board.overview({"market": mkt_norm, "force": force}, None)
@@ -724,5 +816,9 @@ class BoardOverviewService:
         return {
             "market": mkt_norm, "marketOpen": ov.get("marketOpen"),
             "total": br.get("total", 0), "up": br.get("up", 0), "flat": br.get("flat", 0), "down": br.get("down", 0),
-            "turnover": br.get("turnover", 0.0), "refreshedAt": ov.get("refreshedAt"),
+            "turnover": br.get("turnover", 0.0),
+            "scope": br.get("scope", "full"),
+            "sampleSize": br.get("sampleSize", br.get("total", 0)),
+            "degradedReason": br.get("degradedReason"),
+            "refreshedAt": ov.get("refreshedAt"),
         }

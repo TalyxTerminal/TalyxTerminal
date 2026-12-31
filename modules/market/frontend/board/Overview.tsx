@@ -266,7 +266,9 @@ export function Overview({ start, keys, go, refreshNonce = 0, onSelectScreen, on
         <TxButton size="sm" variant="quiet" onClick={() => load(true)}><span>{t("Retry")}</span></TxButton>
       </div>}
       <LeftColumn bench={benchmarks} chartH={140} current={current} onCurrent={setCurrent}
-        breadthTotal={breadth.total} onSaveBenchmarks={saveBenchmarks} loading={loading}
+        breadthTotal={breadth.total} breadthScope={breadth.scope}
+        breadthSampleSize={breadth.sampleSize} breadthDegradedReason={breadth.degradedReason || errorsMap.cn_all}
+        onSaveBenchmarks={saveBenchmarks} loading={loading}
         chart={<BalanceChart values={marginSeries} />}
         detail={picked && <Detail place="inplace" r={picked} w={384} onClose={() => setPicked(null)} />}
         top={<>
@@ -276,9 +278,17 @@ export function Overview({ start, keys, go, refreshNonce = 0, onSelectScreen, on
         </>}
         dist={breadth.buckets.length ? { buckets: breadth.buckets, edges: breadth.edges, ends: [t("Limit dn"), t("Limit up")], flat: t("Flat") } : undefined}>
         <div className="mkb-line" data-foot="">
-          <span title={t("Total A-shares session turnover")}>{t("Turnover (A-shares)")} <span className="mkb-num">{breadth.turnover != null && breadth.turnover > 0 ? `¥${compact(breadth.turnover)}` : "—"}</span></span>
-          {breadth.turnoverVsYesterday != null && (
-            <span>{t("vs yesterday at this time")} <span className={`mkb-num ${dir(breadth.turnoverVsYesterday)}`}>{pct(breadth.turnoverVsYesterday, 1)}</span></span>
+          {breadth.scope === "sample" ? (
+            <span title={breadth.degradedReason || errorsMap.cn_all || undefined}>
+              {t("Sample turnover")} <span className="mkb-num">{breadth.turnover != null && breadth.turnover > 0 ? `¥${compact(breadth.turnover)}` : "—"}</span>
+            </span>
+          ) : (
+            <>
+              <span title={t("Total A-shares session turnover")}>{t("Turnover (A-shares)")} <span className="mkb-num">{breadth.turnover != null && breadth.turnover > 0 ? `¥${compact(breadth.turnover)}` : "—"}</span></span>
+              {breadth.turnoverVsYesterday != null && (
+                <span>{t("vs yesterday at this time")} <span className={`mkb-num ${dir(breadth.turnoverVsYesterday)}`}>{pct(breadth.turnoverVsYesterday, 1)}</span></span>
+              )}
+            </>
           )}
         </div>
         <div className="mkb-line mkb-bal" data-foot="" data-on={current < 0 ? "" : undefined} role="button" tabIndex={0}

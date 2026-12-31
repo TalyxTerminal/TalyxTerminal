@@ -1888,3 +1888,193 @@ def test_review1_composite_keys_delete_move_actions_est_fx_and_board_scaling(tmp
             await market.close()
 
     _run(scenario())
+
+
+def test_raw_financial_metric_short_name_resolution_and_ambiguity_guard(tmp_path: Path):
+    async def scenario():
+        market = Market(None, tmp_path / "mkt_raw_short", sources=[])
+        try:
+            aapl_id = _register_equity(market, "US", "AAPL", "Apple", "USD", "XNYS")
+            amb_id = _register_equity(market, "US", "AMBG", "Ambiguous Corp", "USD", "XNYS")
+            cn_bs_id = _register_equity(market, "CN", "600519.SH", "Moutai", "CNY", "XSHG")
+            cn_em_id = _register_equity(market, "CN", "601398.SH", "ICBC", "CNY", "XSHG")
+
+            p_end = str(ns_of_date("2025-03-31"))
+            k_at = str(ns_of_date("2025-04-28"))
+
+            market.research.write_financials(
+                aapl_id,
+                {
+                    "source": "sec",
+                    "pointInTime": True,
+                    "filingDateMode": "strict",
+                    "canonicalVersion": CANONICAL_VERSION,
+                    "rows": [
+                        {"metric": "roe_ttm", "periodEnd": p_end, "periodKind": "TTM", "value": "0.35", "unit": "ratio", "knownAt": k_at, "scope": "standard"},
+                        {"metric": "raw:sec:us-gaap:DeferredRevenue", "periodEnd": p_end, "periodKind": "MRQ", "value": "8500000000", "unit": "USD", "currency": "USD", "knownAt": k_at, "scope": "raw"},
+                    ],
+                },
+                source="sec",
+            )
+            market.research.write_financials(
+                amb_id,
+                {
+                    "source": "sec",
+                    "pointInTime": True,
+                    "filingDateMode": "strict",
+                    "canonicalVersion": CANONICAL_VERSION,
+                    "rows": [
+                        {"metric": "raw:sec:us-gaap:DeferredRevenue", "periodEnd": p_end, "periodKind": "MRQ", "value": "100", "unit": "USD", "currency": "USD", "knownAt": k_at, "scope": "raw"},
+                        {"metric": "raw:sec:ifrs-full:DeferredRevenue", "periodEnd": p_end, "periodKind": "MRQ", "value": "200", "unit": "USD", "currency": "USD", "knownAt": k_at, "scope": "raw"},
+                    ],
+                },
+                source="sec",
+            )
+            market.research.write_financials(
+                cn_bs_id,
+                {
+                    "source": "baostock",
+                    "pointInTime": True,
+                    "filingDateMode": "strict",
+                    "canonicalVersion": CANONICAL_VERSION,
+                    "rows": [
+                        {"metric": "roe_ttm", "periodEnd": p_end, "periodKind": "TTM", "value": "0.28", "unit": "ratio", "knownAt": k_at, "scope": "standard"},
+                        {"metric": "raw:baostock:profit:netProfit", "periodEnd": p_end, "periodKind": "FQ", "value": "21500000000", "unit": "CNY", "currency": "CNY", "knownAt": k_at, "scope": "raw"},
+                    ],
+                },
+                source="baostock",
+            )
+            # Bank without standard current_ratio, but with raw:eastmoney:NETPROFIT & raw:eastmoney:CURRENT_RATIO
+            market.research.write_financials(
+                cn_em_id,
+                {
+                    "source": "eastmoney",
+                    "pointInTime": False,
+                    "statutoryLag": True,
+                    "filingDateMode": "statutory_lag",
+                    "canonicalVersion": CANONICAL_VERSION,
+                    "rows": [
+                        {"metric": "roe_ttm", "periodEnd": p_end, "periodKind": "TTM", "value": "0.11", "unit": "ratio", "knownAt": k_at, "scope": "standard"},
+                        {"metric": "raw:eastmoney:NETPROFIT", "periodEnd": p_end, "periodKind": "FQ", "value": "90000000000", "unit": "CNY", "currency": "CNY", "knownAt": k_at, "scope": "raw"},
+                        {"metric": "raw:eastmoney:CURRENT_RATIO", "periodEnd": p_end, "periodKind": "MRQ", "value": "1.2", "unit": "ratio", "knownAt": k_at, "scope": "raw"},
+                    ],
+                },
+                source="eastmoney",
+            )
+
+            # (a) US short name DeferredRevenue auto-widens scope and resolves to raw:sec:us-gaap:DeferredRevenue
+            res_us = _rows_as_dicts(
+                await market.public.research({
+                    "data": "financials",
+                    "symbols": ["US:AAPL"],
+                    "metrics": ["DeferredRevenue"],
+                    "fill": "none",
+                })
+            )
+            assert len(res_us) == 1
+            assert res_us[0]["metric"] == "raw:sec:us-gaap:DeferredRevenue"
+            assert float(res_us[0]["value"]) == pytest.approx(8500000000.0)
+
+            # Taxonomy-qualified suffix & full raw:... exact match both work
+            res_tax = _rows_as_dicts(
+                await market.public.research({
+                    "data": "financials",
+                    "symbols": ["US:AAPL"],
+                    "metrics": ["us-gaap:DeferredRevenue"],
+                    "fill": "none",
+                })
+            )
+            assert [r["metric"] for r in res_tax] == ["raw:sec:us-gaap:DeferredRevenue"]
+
+            res_full = _rows_as_dicts(
+                await market.public.research({
+                    "data": "financials",
+                    "symbols": ["US:AAPL"],
+                    "metrics": ["raw:sec:us-gaap:DeferredRevenue"],
+                    "fill": "none",
+                })
+            )
+            assert [r["metric"] for r in res_full] == ["raw:sec:us-gaap:DeferredRevenue"]
+
+            # Standard-only query stays standard without loading raw rows
+            res_std = _rows_as_dicts(
+                await market.public.research({
+                    "data": "financials",
+                    "symbols": ["US:AAPL"],
+                    "metrics": ["roe_ttm"],
+                    "fill": "none",
+                })
+            )
+            assert [r["metric"] for r in res_std] == ["roe_ttm"]
+
+            # (b) CN real raw short name netProfit resolves on BaoStock (exact-case) and Eastmoney (case-insensitive)
+            res_cn_bs = _rows_as_dicts(
+                await market.public.research({
+                    "data": "financials",
+                    "symbols": ["CN:600519.SH"],
+                    "metrics": ["netProfit"],
+                    "fill": "none",
+                })
+            )
+            assert len(res_cn_bs) == 1
+            assert res_cn_bs[0]["metric"] == "raw:baostock:profit:netProfit"
+            assert float(res_cn_bs[0]["value"]) == pytest.approx(21500000000.0)
+
+            # Missing standard metric (current_ratio on a bank) MUST NOT leak raw:eastmoney:CURRENT_RATIO under scope="all"
+            res_cn_em = _rows_as_dicts(
+                await market.public.research({
+                    "data": "financials",
+                    "symbols": ["CN:601398.SH"],
+                    "scope": "all",
+                    "pitMode": "statutory_lag",
+                    "metrics": ["roe_ttm", "current_ratio", "netProfit"],
+                    "fill": "none",
+                })
+            )
+            assert sorted(r["metric"] for r in res_cn_em) == ["raw:eastmoney:NETPROFIT", "roe_ttm"]
+
+            # (d) Ambiguous bare short name raises explicit MarketError("ambiguous", ...) listing matching full metrics
+            with pytest.raises(ContractError) as amb_exc:
+                await market.public.research({
+                    "data": "financials",
+                    "symbols": ["US:AMBG"],
+                    "metrics": ["DeferredRevenue"],
+                    "fill": "none",
+                })
+            assert amb_exc.value.code == "ambiguous"
+            assert "raw:sec:us-gaap:DeferredRevenue" in amb_exc.value.message
+            assert "raw:sec:ifrs-full:DeferredRevenue" in amb_exc.value.message
+
+            # Disambiguating with taxonomy suffix resolves cleanly
+            res_disamb = _rows_as_dicts(
+                await market.public.research({
+                    "data": "financials",
+                    "symbols": ["US:AMBG"],
+                    "metrics": ["ifrs-full:DeferredRevenue"],
+                    "fill": "none",
+                })
+            )
+            assert [r["metric"] for r in res_disamb] == ["raw:sec:ifrs-full:DeferredRevenue"]
+            assert float(res_disamb[0]["value"]) == pytest.approx(200.0)
+
+            # Parquet handoff with implicit scope + bare short raw metric records scope='all' in talyx.research.meta
+            import json as _json
+
+            import pyarrow.parquet as _pq
+
+            file_resp = await market.public.research({
+                "data": "financials",
+                "symbols": ["US:AAPL"],
+                "metrics": ["DeferredRevenue"],
+                "format": "file",
+                "fill": "none",
+            })
+            schema = _pq.read_schema(file_resp["file"]["path"])
+            meta = _json.loads((schema.metadata or {})[b"talyx.research.meta"].decode("utf-8"))
+            assert meta["scope"] == "all"
+            tbl = _pq.read_table(file_resp["file"]["path"])
+            assert tbl.column("metric").to_pylist() == ["raw:sec:us-gaap:DeferredRevenue"]
+        finally:
+            await market.close()
+
+    _run(scenario())

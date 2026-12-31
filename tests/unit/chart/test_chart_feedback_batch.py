@@ -95,7 +95,8 @@ def test_f4a_deep_history_replay_jump_never_leaks_live_future_bars(tmp_path):
     future bars are never emitted on the stream before the truncated replay=True snapshot."""
     async def main():
         step_ms = 3_600_000
-        history = _make_tf_bars(400, step_ms)
+        # > DEFAULT_WINDOW (10,000) so index 100 remains strictly outside the settled live feed.
+        history = _make_tf_bars(10_400, step_ms)
         market = MultiTfMarket({(BTC["instrumentId"], "1h"): (history, step_ms)})
         app = ChartApp(market, tmp_path / "data", tmp_path / "indicators")
         try:
@@ -103,13 +104,13 @@ def test_f4a_deep_history_replay_jump_never_leaks_live_future_bars(tmp_path):
             reader = Reader(await app.chart_stream("w1", chart_id))
             await reader.until(lambda item: item["type"] == "document")
             session = await market.session(BTC["instrumentId"])
-            # Initial live window only contains the latest 40 bars (indices 360..399), with hasMoreBefore=True.
-            session.replace(history[360:], has_more_before=True)
+            # Initial live window only contains the latest 40 bars, with hasMoreBefore=True.
+            session.replace(history[-40:], has_more_before=True)
             initial = await reader.until(lambda item: item["type"] == "bars" and item["op"] == "replace")
             assert initial["replay"] is False
-            assert initial["time"][0] == history[360]["time"]
+            assert initial["time"][0] == history[-40]["time"]
 
-            # Jump deep into history (bar index 100 — well before bar 360).
+            # Jump deep into history (bar index 100 — well before live window start).
             target_at = history[100]["time"]
             before_idx = len(reader.items)
             result = await app.start_replay("w1", ReplayStart(chartId=chart_id, at=target_at))
@@ -581,8 +582,9 @@ def test_f4a_stop_replay_keeps_historical_window_until_jump_latest_and_suppresse
     _replay_transitioning is active."""
     async def main():
         step_ms = 3_600_000
-        # 7,500 bars so jump_to(index 100) leaves has_more_after=True (true deep-history HISTORICAL_WINDOW).
-        history = _make_tf_bars(7_500, step_ms)
+        # > DEFAULT_WINDOW (10,000) so index 100 stays strictly outside the live feed,
+        # and jump_to(index 100) leaves has_more_after=True.
+        history = _make_tf_bars(11_500, step_ms)
         market = MultiTfMarket({(BTC["instrumentId"], "1h"): (history, step_ms)})
         app = ChartApp(market, tmp_path / "data", tmp_path / "indicators")
         try:

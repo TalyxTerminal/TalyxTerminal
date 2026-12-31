@@ -9,6 +9,7 @@ import contextlib
 import ctypes
 import hashlib
 import json
+import logging
 import os
 import re
 import secrets
@@ -23,6 +24,8 @@ from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 from talyx_sdk.errors import ContractError
 from talyx_sdk.i18n import t
 
+log = logging.getLogger("talyx.secrets")
+
 MAX_BYTES = 2560
 NOT_FOUND = 1168
 MIN_REDACT_SECRET_LEN = 6
@@ -32,7 +35,9 @@ _MASTER_KEY_BYTES = 32
 _MASTER_KEY_HEX_RE = re.compile(r"^[0-9a-f]{64}$")
 _SECURITY_BIN = "/usr/bin/security"
 _SECURITY_TIMEOUT_SECONDS = 15.0
+_ERR_SEC_INTERACTION_NOT_ALLOWED = 36
 _ERR_SEC_ITEM_NOT_FOUND = 44
+_ERR_SEC_NO_SUCH_KEYCHAIN = 50
 
 _AUTH_HEADER_RE = re.compile(
     r"(Authorization[\"']?\s*:\s*[\"']?(?:Bearer|Basic|Token)\s+)[^\s'\",;}{]+",
@@ -95,6 +100,8 @@ def redact_text(text: str, secret_values: Iterable[str] = ()) -> str:
 class MemorySecrets:
     """For tests and platforms without a system credential store: kept in memory only."""
 
+    can_reset = True
+
     def __init__(self):
         self.values: dict[str, str] = {}
 
@@ -107,8 +114,19 @@ class MemorySecrets:
         else:
             self.values[target] = value
 
+    def clear_cache(self) -> None:
+        return None
+
+    def check_health(self) -> None:
+        return None
+
+    def reset(self) -> None:
+        self.values.clear()
+
 
 class CredentialSecrets:
+    can_reset = False
+
     def __init__(self):
         from ctypes import wintypes
 
@@ -154,6 +172,15 @@ class CredentialSecrets:
         if not self.api.CredWriteW(ctypes.byref(item), 0):
             raise ContractError("secret_store_failed", t("The system credential store could not store the key"))
 
+    def clear_cache(self) -> None:
+        return None
+
+    def check_health(self) -> None:
+        self.read("TALYX/__health_probe__")
+
+    def reset(self) -> None:
+        return None
+
 
 class KeychainVaultSecrets:
     """macOS encrypted secret vault backed by one 32-byte master key in the login keychain.
@@ -162,6 +189,8 @@ class KeychainVaultSecrets:
     OSStatus exit codes); writes use ``/usr/bin/security -i`` over stdin so the master key never appears in
     process argv. All module secrets are encrypted with AES-256-GCM in ``<dataDir>/platform/secrets.enc``.
     """
+
+    can_reset = True
 
     def __init__(
         self,
@@ -198,12 +227,74 @@ class KeychainVaultSecrets:
         )
         if result.returncode == _ERR_SEC_ITEM_NOT_FOUND:
             return None
+        if result.returncode == _ERR_SEC_NO_SUCH_KEYCHAIN:
+            raise ContractError(
+                "secret_store_failed",
+                t("The macOS login keychain could not be found. Unlock or recreate your login keychain, then retry."),
+            )
+        if result.returncode == _ERR_SEC_INTERACTION_NOT_ALLOWED:
+            raise ContractError(
+                "secret_store_failed",
+                t("The macOS login keychain is locked or access was denied. Unlock it in Keychain Access, then retry."),
+            )
         if result.returncode != 0:
             raise ContractError("secret_store_failed", error_msg)
         raw_hex = (result.stdout or "").strip()
         if not _MASTER_KEY_HEX_RE.fullmatch(raw_hex):
             raise ContractError("secret_store_failed", error_msg)
         return bytes.fromhex(raw_hex)
+
+    def _delete_master_key_from_keychain(self) -> None:
+        try:
+            result = self._runner(
+                [_SECURITY_BIN, "delete-generic-password", "-s", self.service, "-a", self.user_name],
+                "",
+            )
+        except (OSError, subprocess.TimeoutExpired) as exc:
+            log.warning("Could not delete old keychain master key %s during reset: %s", self.service, exc)
+            return
+        if result.returncode not in (0, _ERR_SEC_ITEM_NOT_FOUND, _ERR_SEC_NO_SUCH_KEYCHAIN):
+            log.warning(
+                "Keychain delete-generic-password for %s returned exit code %s during reset",
+                self.service,
+                result.returncode,
+            )
+
+    def clear_cache(self) -> None:
+        with self._lock:
+            self._master_key = None
+
+    def check_health(self) -> None:
+        with self._lock:
+            self._master_key = None
+            key = self._read_master_key_from_keychain()
+            if not self.vault_path.exists():
+                if key is not None:
+                    self._master_key = key
+                return
+            if key is None:
+                raise ContractError("secret_store_failed", t("The system credential store could not be read"))
+            self._master_key = key
+            self._load_entries(key)
+
+    def reset(self) -> None:
+        with self._lock:
+            self._master_key = None
+            try:
+                self.vault_path.unlink(missing_ok=True)
+                parent = self.vault_path.parent
+                if parent.is_dir():
+                    for sidecar in parent.glob(".secrets.enc.*.tmp"):
+                        with contextlib.suppress(OSError):
+                            sidecar.unlink(missing_ok=True)
+                    with contextlib.suppress(OSError):
+                        (parent / "secrets.enc.tmp").unlink(missing_ok=True)
+            except OSError as exc:
+                raise ContractError(
+                    "secret_store_failed",
+                    t("The system credential store could not delete the key"),
+                ) from exc
+            self._delete_master_key_from_keychain()
 
     def _store_master_key_in_keychain(self, key: bytes) -> bytes:
         error_msg = t("The system credential store could not store the key")
@@ -340,8 +431,9 @@ def _default_secret_store(data_root: Path):
 
 class Secrets:
     def __init__(self, data_root: Path, store=None):
-        self.prefix = "TALYX/" + _data_root_hash12(data_root)
-        self.store = store if store is not None else _default_secret_store(data_root)
+        self.data_root = data_root.resolve()
+        self.prefix = "TALYX/" + _data_root_hash12(self.data_root)
+        self.store = store if store is not None else _default_secret_store(self.data_root)
         self._lock = threading.Lock()
         self._known: dict[str, dict[str, str]] = {}
 
@@ -365,6 +457,33 @@ class Secrets:
                 if len(value) >= min_length
             ]
         return sorted(set(values), key=len, reverse=True)
+
+    @property
+    def can_reset(self) -> bool:
+        return bool(getattr(self.store, "can_reset", False))
+
+    def clear_cache(self) -> None:
+        clear = getattr(self.store, "clear_cache", None)
+        if callable(clear):
+            clear()
+
+    def probe(self) -> None:
+        checker = getattr(self.store, "check_health", None)
+        if callable(checker):
+            checker()
+            return
+        self.store.read(self.target("platform", "__health_probe__"))
+
+    def reset(self) -> None:
+        with self._lock:
+            self._known.clear()
+        resetter = getattr(self.store, "reset", None)
+        if callable(resetter):
+            resetter()
+            return
+        vault_path = self.data_root / "platform" / "secrets.enc"
+        with contextlib.suppress(OSError):
+            vault_path.unlink(missing_ok=True)
 
     def read(self, module: str, key: str) -> str | None:
         value = self.store.read(self.target(module, key))

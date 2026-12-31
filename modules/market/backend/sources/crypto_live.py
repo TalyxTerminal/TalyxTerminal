@@ -598,28 +598,37 @@ def funding_row(value: dict) -> dict:
 def open_interest_values(value: dict, instrument: dict) -> tuple[float | None, float | None]:
     """(base units, quote value) of one CCXT open interest record.
 
-    - Linear contracts: ``openInterestAmount * contractSize`` is base units; ``openInterestValue`` is quote USD.
+    - Linear contracts: ``openInterestAmount * contractSize`` is base units (or explicit positive
+      ``openInterestBase`` from OKX ``oiCcy``); ``openInterestValue`` is quote USD.
     - Inverse contracts (e.g. Binance Coin-M): Binance reports contracts in ``openInterestAmount`` (``* contractSize``
       = quote USD) and base coin (e.g. BTC) in ``openInterestValue``; other venues report quote USD in
-      ``openInterestValue`` and optionally base in ``baseVolume``.
+      ``openInterestValue`` and optionally explicit positive base coin in ``openInterestBase`` (never 24h ``baseVolume``).
     """
     amount, size = value.get("openInterestAmount"), instrument.get("contractSize")
     orientation = instrument.get("contractOrientation")
     venue = str(instrument.get("venueId") or "").lower()
+    raw_oi_base = value.get("openInterestBase")
+    explicit_base: float | None = None
+    if raw_oi_base is not None:
+        parsed_base = float(raw_oi_base)
+        if parsed_base > 0.0:
+            explicit_base = parsed_base
     if orientation == "inverse":
         if venue == "binance":
             raw_val = value.get("openInterestValue")
-            base = float(raw_val) if raw_val is not None else None
+            base = float(raw_val) if raw_val is not None else explicit_base
             quote = float(amount) * float(size) if amount is not None and size is not None else None
             return base, quote
-        raw_base = value.get("baseVolume")
-        base = float(raw_base) if raw_base is not None else None
+        base = explicit_base
         raw_quote = value.get("openInterestValue")
         quote = float(raw_quote) if raw_quote is not None else (
             float(amount) * float(size) if amount is not None and size is not None else None
         )
         return base, quote
-    base = float(amount) * float(size) if amount is not None and size is not None and orientation == "linear" else None
+    if explicit_base is not None:
+        base = explicit_base
+    else:
+        base = float(amount) * float(size) if amount is not None and size is not None and orientation == "linear" else None
     quote = value.get("openInterestValue")
     return base, None if quote is None else float(quote)
 
@@ -712,22 +721,31 @@ class TradeStreamHub:
         self._hub.broadcast(key, item)
 
     async def _pump(self, key: tuple[str, str, str], instrument: dict[str, Any]) -> None:
+        from .crypto import ensure_ccxt_pro
+
         source_id, environment, symbol = key
-        client = self.source.pro_client(source_id, environment)
+        await ensure_ccxt_pro()
+        use_pro = getattr(self.source, "_use_pro_client", None)
+        client_cm = (
+            use_pro(source_id, environment)
+            if callable(use_pro)
+            else contextlib.nullcontext(self.source.pro_client(source_id, environment))
+        )
         announced = False
         try:
-            while self._hub.has_key(key):
-                try:
-                    batch = await client.watch_trades(symbol)
-                except StopAsyncIteration:
-                    break
-                if not announced:
-                    announced = True
-                    self._subscribed.add(key)
-                    self._broadcast(key, {"type": "subscribed", "mode": "live"})
-                if batch:
-                    rows = [trade_row(item, instrument) for item in batch]
-                    self._broadcast(key, {"type": "trades", "rows": rows})
+            with client_cm as client:
+                while self._hub.has_key(key):
+                    try:
+                        batch = await client.watch_trades(symbol)
+                    except StopAsyncIteration:
+                        break
+                    if not announced:
+                        announced = True
+                        self._subscribed.add(key)
+                        self._broadcast(key, {"type": "subscribed", "mode": "live"})
+                    if batch:
+                        rows = [trade_row(item, instrument) for item in batch]
+                        self._broadcast(key, {"type": "trades", "rows": rows})
         except asyncio.CancelledError:
             raise
         except MarketError as exc:

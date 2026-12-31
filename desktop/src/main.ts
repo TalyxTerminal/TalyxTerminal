@@ -13,9 +13,13 @@ import {
 } from "electron";
 import type { DesktopExitRequest, PathPickOptions } from "../../web/src/kernel/desktop";
 import {
+  handleBeforeQuitEvent,
   hasCompleteWebDist,
+  NORMAL_QUIT_HOST_TIMEOUT_MS,
+  OS_SHUTDOWN_HOST_TIMEOUT_MS,
   pickBackendPort,
   probeRunningHost,
+  resolveNodeExecutable,
   spawnDevFrontend,
   spawnHost,
   stopDevFrontend,
@@ -25,11 +29,12 @@ import {
 import { HostBridge, type DesktopToastPayload } from "./bridge";
 import { invalidateStaleWebCache } from "./cache";
 import { capturePanelFromWindow, PanelNotCapturableError } from "./capture";
-import { DesktopEffectsController } from "./effects";
+import { deliverDesktopToast, DesktopEffectsController, type DesktopNotificationLike } from "./effects";
 import { t } from "./i18n";
 import { shouldStartHiddenAtLaunch } from "./loginItem";
 import { attachEditableContextMenu, createDesktopTray, syncApplicationMenu, updateTrayMenu } from "./menus";
 import {
+  detectMacAppTranslocation,
   isAllowedExternalUrl,
   isLoopbackHttpUrl,
   isPackagedInstall,
@@ -41,7 +46,7 @@ import {
   shouldHoldAppMutex,
 } from "./paths";
 import { pickPath } from "./picker";
-import { startUpdateInstall } from "./updateInstall";
+import { isInAppUpdateSupported, startUpdateInstall } from "./updateInstall";
 import { WindowManager, type ManagedWindow } from "./windows";
 
 const APP_USER_MODEL_ID = "TALYX.Desktop";
@@ -126,7 +131,13 @@ async function runDesktopApp(): Promise<void> {
   let earlySecondInstanceWorkspaceId: string | null = null;
   let shutdownPromise: Promise<void> | null = null;
 
-  const activeNotifications = new Map<string, Notification>();
+  const activeNotifications = new Map<string, DesktopNotificationLike>();
+  const appTranslocation = detectMacAppTranslocation({
+    platform: process.platform,
+    packaged,
+    execPath: process.execPath,
+    installRoot,
+  });
 
   const menuHandlers = {
     onOpen: () => {
@@ -138,6 +149,12 @@ async function runDesktopApp(): Promise<void> {
       if (windowManager) {
         void windowManager.openSettingsInFrontWindow();
       }
+    },
+    onCloseFocusedWindow: () => {
+      windowManager?.closeFocusedWindow();
+    },
+    onEditAction: (action: "undo" | "redo") => {
+      windowManager?.sendEditActionToFocusedWindow(action);
     },
     onQuit: () => {
       void requestExit();
@@ -197,7 +214,7 @@ async function runDesktopApp(): Promise<void> {
   async function requestExit(): Promise<void> {
     if (quitting || previewingExit) return;
     const readyWindows = windowManager ? windowManager.all().filter((item) => item.ready) : [];
-    if (readyWindows.length > 0 && !readyWindows.some((item) => item.listeningExit)) {
+    if (readyWindows.length === 0 || !readyWindows.some((item) => item.listeningExit)) {
       pendingExit = null;
       await confirmedExit();
       return;
@@ -219,35 +236,43 @@ async function runDesktopApp(): Promise<void> {
         const candidates = windowManager.all().filter((item) => item.ready && item.listeningExit);
         target = candidates[candidates.length - 1] ?? null;
       }
-      if (target) {
-        const payload = deliverPendingExitTo(target);
-        if (payload) {
-          target.window.webContents.send("talyx:exit-requested", payload);
-        }
+      if (!target) {
+        pendingExit = null;
+        await confirmedExit();
+        return;
+      }
+      const payload = deliverPendingExitTo(target);
+      if (payload) {
+        target.window.webContents.send("talyx:exit-requested", payload);
+      } else {
+        pendingExit = null;
+        await confirmedExit();
       }
     } catch (error) {
       console.error("Failed to prepare exit preview:", error);
       // If Host is unreachable and cannot produce a preview, shut down cleanly instead of trapping the user.
+      pendingExit = null;
       await confirmedExit();
     } finally {
       previewingExit = false;
     }
   }
 
-  async function confirmedExit(): Promise<void> {
+  async function confirmedExit(options?: { hostTimeoutMs?: number }): Promise<void> {
     if (shutdownPromise) {
       await shutdownPromise;
       return;
     }
     quitting = true;
+    const hostTimeoutMs = options?.hostTimeoutMs ?? NORMAL_QUIT_HOST_TIMEOUT_MS;
     shutdownPromise = (async () => {
       let exitCode = 0;
       if (tray && !tray.isDestroyed()) {
         tray.destroy();
       }
       tray = null;
-      for (const notif of activeNotifications.values()) {
-        notif.close();
+      for (const notification of activeNotifications.values()) {
+        notification.close();
       }
       activeNotifications.clear();
       if (effects) {
@@ -262,7 +287,7 @@ async function runDesktopApp(): Promise<void> {
         bridge = null;
       }
       if (hostChild) {
-        const hostCode = await stopHost(hostChild, 90_000, process.platform);
+        const hostCode = await stopHost(hostChild, hostTimeoutMs, process.platform);
         if (hostCode !== 0) {
           console.warn(`Backend exited with non-zero code ${hostCode} during desktop quit`);
           exitCode = 1;
@@ -307,41 +332,36 @@ async function runDesktopApp(): Promise<void> {
   }
 
   function handleDesktopToast(payload: DesktopToastPayload): void {
-    if (!Notification.isSupported()) {
-      bridge?.sendToastResult(payload.id, false, "OS desktop notifications are not supported");
-      return;
-    }
-    try {
-      const iconPath =
-        process.platform === "win32"
-          ? path.join(installRoot, "desktop", "assets", "talyx.ico")
-          : undefined;
-      const notification = new Notification({
-        title: payload.title,
-        body: payload.message,
-        silent: payload.silent,
-        ...(iconPath && fs.existsSync(iconPath) ? { icon: iconPath } : {}),
-      });
-      activeNotifications.set(payload.id, notification);
-      notification.on("click", () => {
+    const iconPath =
+      process.platform === "win32"
+        ? path.join(installRoot, "desktop", "assets", "talyx.ico")
+        : undefined;
+    deliverDesktopToast({
+      payload,
+      isSupported: () => Notification.isSupported(),
+      createNotification: () =>
+        new Notification({
+          title: payload.title,
+          body: payload.message,
+          silent: payload.silent,
+          ...(iconPath && fs.existsSync(iconPath) ? { icon: iconPath } : {}),
+        }),
+      onResult: (id, ok, error) => {
+        bridge?.sendToastResult(id, ok, error);
+      },
+      onClick: (id) => {
         if (windowManager) {
           void windowManager.openInterface();
         }
-        bridge?.sendToastClicked(payload.id);
-      });
-      notification.on("close", () => {
-        activeNotifications.delete(payload.id);
-      });
-      notification.on("failed", (_event, errorText) => {
-        activeNotifications.delete(payload.id);
-        console.warn(`Desktop notification ${payload.id} failed:`, errorText);
-      });
-      notification.show();
-      bridge?.sendToastResult(payload.id, true, null);
-    } catch (error) {
-      const message = error instanceof Error ? error.message : String(error);
-      bridge?.sendToastResult(payload.id, false, message);
-    }
+        bridge?.sendToastClicked(id);
+      },
+      onTrack: (id, notification) => {
+        activeNotifications.set(id, notification);
+      },
+      onUntrack: (id) => {
+        activeNotifications.delete(id);
+      },
+    });
   }
 
   app.on("second-instance", (_event, argv, _workingDirectory, additionalData) => {
@@ -368,9 +388,11 @@ async function runDesktopApp(): Promise<void> {
   });
 
   app.on("before-quit", (event) => {
-    if (quitting) return;
-    event.preventDefault();
-    void requestExit();
+    handleBeforeQuitEvent(
+      event,
+      { quitting, shutdownInProgress: shutdownPromise !== null },
+      () => { void requestExit(); },
+    );
   });
 
   app.on("window-all-closed", () => {
@@ -381,6 +403,14 @@ async function runDesktopApp(): Promise<void> {
 
   powerMonitor.on("resume", () => {
     bridge?.sendPowerResume();
+  });
+
+  // Never block macOS/Windows OS shutdown, restart, or logout with an interactive exit confirmation dialog,
+  // and bound Host teardown to 8s so the OS does not force-terminate TALYX mid-shutdown.
+  powerMonitor.on("shutdown", () => {
+    pendingExit = null;
+    pendingUpdate = null;
+    void confirmedExit({ hostTimeoutMs: OS_SHUTDOWN_HOST_TIMEOUT_MS });
   });
 
   // Resolve Host & UI endpoints: attach to existing Host or spawn a managed Host.
@@ -435,7 +465,11 @@ async function runDesktopApp(): Promise<void> {
         dataRoot,
         installRoot,
       }),
-      nodeExecutable: process.execPath,
+      nodeExecutable: resolveNodeExecutable({
+        packaged,
+        platform: process.platform,
+        execPath: process.execPath,
+      }),
     });
     hostChild = spawned.child;
     hostChild.once("exit", (code) => {
@@ -598,6 +632,23 @@ async function runDesktopApp(): Promise<void> {
     return pickPath((options ?? {}) as PathPickOptions, managed.window);
   });
 
+  ipcMain.handle("talyx:native-edit", (event, action: unknown) => {
+    const managed = assertTrustedSender(event);
+    if (action !== "undo" && action !== "redo") {
+      throw new Error("Edit action must be 'undo' or 'redo'");
+    }
+    if (action === "undo") {
+      managed.window.webContents.undo();
+    } else {
+      managed.window.webContents.redo();
+    }
+  });
+
+  ipcMain.handle("talyx:app-translocation", (event) => {
+    assertTrustedSender(event);
+    return appTranslocation;
+  });
+
   ipcMain.handle("talyx:request-exit", (event) => {
     assertTrustedSender(event);
     void requestExit();
@@ -605,7 +656,7 @@ async function runDesktopApp(): Promise<void> {
 
   ipcMain.handle("talyx:install-update", async (event) => {
     assertTrustedSender(event);
-    if (process.platform !== "win32") {
+    if (!isInAppUpdateSupported(process.platform)) {
       throw new Error("In-app update installation is only supported on Windows");
     }
     if (quitting || previewingExit) {

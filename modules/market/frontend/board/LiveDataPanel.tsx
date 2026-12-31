@@ -70,7 +70,8 @@ export function LiveDataPanel({
   const [recordings, setRecordings] = useState<RecordingRow[]>([]);
   const [autoUpdate, setAutoUpdate] = useState(true);
   const [loaded, setLoaded] = useState(false);
-  const [loadError, setLoadError] = useState<string | null>(null);
+  const [libraryError, setLibraryError] = useState<string | null>(null);
+  const [sourcesError, setSourcesError] = useState<string | null>(null);
   const [actionError, setActionError] = useState<string | null>(null);
   const [visited, setVisited] = useState<VisitedDataTabs>(() => initialVisitedTabs(view));
   useEffect(() => {
@@ -105,7 +106,7 @@ export function LiveDataPanel({
     refreshInFlightRef.current = true;
     const seq = ++refreshReqIdRef.current;
     try {
-      const [libRes, jobsRes, srcRes, recRes, autoRes] = await Promise.all([
+      const [libRes, jobsRes, srcRes, recRes, autoRes] = await Promise.allSettled([
         panelCall<Library>(ctx, "library"),
         panelCall<{ jobs: JobRow[] }>(ctx, "jobs"),
         panelCall<{ sources: LiveSourceRow[] }>(ctx, "sources"),
@@ -113,18 +114,29 @@ export function LiveDataPanel({
         panelCall<{ autoUpdate: boolean }>(ctx, "auto_update"),
       ]);
       if (!mounted.current || refreshReqIdRef.current !== seq) return;
-      const nextSources = srcRes.sources ?? [];
-      setLibrary(libRes);
-      setJobs(jobsRes.jobs ?? []);
-      setSources(nextSources);
-      setRecordings(recRes.recordings ?? []);
-      setAutoUpdate(autoRes.autoUpdate !== false);
-      setLoadError(null);
-      setLoaded(true);
-      onFailedChange?.(hasBrokenEnabledSource(nextSources));
-    } catch (err) {
-      if (!mounted.current || refreshReqIdRef.current !== seq) return;
-      setLoadError(errorText(err));
+      if (libRes.status === "fulfilled") {
+        setLibrary(libRes.value);
+        setLibraryError(null);
+      } else {
+        setLibraryError(errorText(libRes.reason));
+      }
+      if (jobsRes.status === "fulfilled") {
+        setJobs(jobsRes.value.jobs ?? []);
+      }
+      if (srcRes.status === "fulfilled") {
+        const nextSources = srcRes.value.sources ?? [];
+        setSources(nextSources);
+        setSourcesError(null);
+        onFailedChange?.(hasBrokenEnabledSource(nextSources));
+      } else {
+        setSourcesError(errorText(srcRes.reason));
+      }
+      if (recRes.status === "fulfilled") {
+        setRecordings(recRes.value.recordings ?? []);
+      }
+      if (autoRes.status === "fulfilled") {
+        setAutoUpdate(autoRes.value.autoUpdate !== false);
+      }
       setLoaded(true);
     } finally {
       if (refreshReqIdRef.current === seq) {
@@ -259,7 +271,7 @@ export function LiveDataPanel({
     <div className="mkb-dp-wrap" ref={wrapRef}>
       {dataTabVisibility(visited, view, "library").mounted && (
         <div className="mkb-dp-tab" hidden={dataTabVisibility(visited, view, "library").hidden}>
-          <DataLibraryTab library={library} loaded={loaded} loadError={loadError} jobs={jobs} recordings={recordings}
+          <DataLibraryTab library={library} loaded={loaded} loadError={libraryError} jobs={jobs} recordings={recordings}
             sources={sources} autoUpdate={autoUpdate} narrow={narrow} active={dataTabVisibility(visited, view, "library").active}
             onOpenGet={() => go({ area: "data", data: "get" })} onRefresh={() => void refresh(false)}
             onExport={ds => void openExport(ds)} onUpdateAll={() => void runUpdateAll()} busyUpdate={busyUpdate}
@@ -268,7 +280,7 @@ export function LiveDataPanel({
       )}
       {dataTabVisibility(visited, view, "sources").mounted && (
         <div className="mkb-dp-tab" hidden={dataTabVisibility(visited, view, "sources").hidden}>
-          <DataSourcesTab sources={sources} loaded={loaded} loadError={loadError} initialSourceId={initialSourceId}
+          <DataSourcesTab sources={sources} loaded={loaded} loadError={sourcesError} initialSourceId={initialSourceId}
             narrow={narrow} compact={compact} active={dataTabVisibility(visited, view, "sources").active}
             onRefresh={() => void refresh(false)} onEscapeRef={childEscapeRef} />
         </div>

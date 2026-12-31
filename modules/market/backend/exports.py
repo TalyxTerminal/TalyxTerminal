@@ -252,14 +252,22 @@ class Exports:
     async def export(self, value: dict, *, workspace_id: str | None = None, progress=None) -> dict:
         destination = value.get("destination")
         parent = await self.market.folder(destination["folder"], workspace_id) if destination else self.staging
-        parent.mkdir(parents=True, exist_ok=True)
-        with TemporaryDirectory(prefix=".market-export-", dir=parent) as staging:
-            result = await self._write(value, Path(staging), workspace_id, progress)
-            if destination:
-                for file in result["files"]:
-                    staged = Path(file["path"])
-                    file["path"] = str(staged.replace(parent / staged.name))
-            return result
+        try:
+            parent.mkdir(parents=True, exist_ok=True)
+            with TemporaryDirectory(prefix=".market-export-", dir=parent) as staging:
+                result = await self._write(value, Path(staging), workspace_id, progress)
+                if destination:
+                    for file in result["files"]:
+                        staged = Path(file["path"])
+                        file["path"] = str(staged.replace(parent / staged.name))
+                return result
+        except PermissionError as exc:
+            raise MarketError("permission_denied", t("Permission denied writing to {folder}", folder=parent)) from exc
+        except OSError as exc:
+            raise MarketError(
+                "invalid_file",
+                t("Could not write export to {folder}: {err}", folder=parent, err=exc.strerror or str(exc)),
+            ) from exc
 
     async def _write(self, value, folder, workspace_id, progress):
         destination = value.get("destination")

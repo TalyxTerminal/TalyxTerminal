@@ -3,7 +3,7 @@ import { useState } from "react";
 import { t } from "../../i18n";
 import { PropertyInput, PropertySelect } from "../../shared/PropertyField";
 import { Check, NumberBox, Row } from "../../shared/SettingRows";
-import { FundamentalsControls, isEquityUniverse } from "../../shared/FundamentalsControls";
+import { FundamentalsControls, isEquityUniverse, isPriceAdjustableUniverse } from "../../shared/FundamentalsControls";
 import type { DataSettings } from "../../objects";
 import { TxParamGroup, TxParamLayer } from "../../ui";
 import type { RunSettings, RunSettingsView, StrategyRun } from "../api";
@@ -46,6 +46,54 @@ export function showsCostField(view: RunSettingsView | null, field: string): boo
   const allowed = view.strategyCapabilities?.applicableCosts ?? view.applicable.costs;
   if (Array.isArray(allowed)) return allowed.includes(field);
   return false;
+}
+
+const MARGIN_WALLET_MARKETS = new Set(["CRYPTO_PERP", "FX", "MT5_CFD"]);
+
+export interface StrategyAdvancedFieldVisibility {
+  shortingActive: boolean;
+  leveraged: boolean;
+  liquidationAutoActive: boolean;
+  showLiquidation: boolean;
+  liquidationChecked: boolean;
+  showMaintenance: boolean;
+  showShortMaintenance: boolean;
+  showMarginInterest: boolean;
+  showBorrow: boolean;
+}
+
+/** Pure visibility gating for Strategy Advanced margin, liquidation, and financing fields. */
+export function strategyAdvancedFieldVisibility(
+  view: RunSettingsView,
+  caps: StrategyCapabilities | null,
+): StrategyAdvancedFieldVisibility {
+  const run = view.effective;
+  const shows = (field: string) => (caps?.applicableExchange ?? view.applicable.exchange ?? []).includes(field);
+  const showsCost = (field: string) => showsCostField(view, field);
+  const shortingActive = run.shorting === "allowed" && Boolean(view.applicable.shorting);
+  const leveraged = run.exchange.leverage > 1;
+  const activeMarkets = (view.markets && view.markets.length > 0 ? view.markets : caps?.markets ?? [])
+    .map(m => String(m).toUpperCase());
+  const hasMarginWalletMarket = activeMarkets.length > 0
+    ? activeMarkets.some(m => MARGIN_WALLET_MARKETS.has(m))
+    : view.kind === "perpetual" || view.kind === "fx" || view.kind === "cfd";
+  const liquidationAutoActive = Boolean(leveraged || shortingActive);
+  const showLiquidation = liquidationAutoActive || (shows("liquidation") && hasMarginWalletMarket);
+  const storedLiq = view.stored?.exchange?.liquidation;
+  const liquidationChecked = Boolean(
+    storedLiq !== undefined ? run.exchange.liquidation : (run.exchange.liquidation || liquidationAutoActive),
+  );
+  return {
+    shortingActive,
+    leveraged,
+    liquidationAutoActive,
+    showLiquidation,
+    liquidationChecked,
+    showMaintenance: shows("maintenancePct") && showLiquidation && liquidationChecked,
+    showShortMaintenance: shows("shortMaintenancePct") && showLiquidation && liquidationChecked && shortingActive,
+    showMarginInterest: showsCost("marginInterestPct") && run.costs.marginInterestPct !== undefined && leveraged,
+    showBorrow: showsCost("borrowPct") && run.costs.borrowPct !== undefined && shortingActive,
+  };
 }
 
 export function RunSettingsSection({
@@ -116,12 +164,8 @@ export function RunSettingsSection({
     : halfSpreadAbsDisabled
       ? (spreadCap?.halfSpreadAbsReason ?? t("Heterogeneous FX pools cannot share a single price-unit half spread."))
       : undefined;
-  const liquidationAutoActive = Boolean(run.exchange.leverage > 1 || run.shorting === "allowed");
-  const showLiquidation = shows("liquidation") || liquidationAutoActive;
-  const storedLiq = view.stored?.exchange?.liquidation;
-  const liquidationChecked = Boolean(
-    storedLiq !== undefined ? run.exchange.liquidation : (run.exchange.liquidation || liquidationAutoActive),
-  );
+  const advVis = strategyAdvancedFieldVisibility(view, caps);
+  const { showLiquidation, liquidationChecked, showMaintenance, showShortMaintenance, showMarginInterest, showBorrow } = advVis;
 
   const restoreRun = (path: string) => {
     if (!base) return;
@@ -257,7 +301,7 @@ export function RunSettingsSection({
           id="benchmark"
           label={t("Benchmark")}
           hint={run.benchmark.kind === "symbol"
-            ? (isEquityUniverse(data, view.markets)
+            ? (isPriceAdjustableUniverse(data, view.markets)
               ? t("Any Market symbol's daily closes, adjusted for splits and dividends")
               : t("Any Market symbol's daily closes"))
             : undefined}
@@ -418,7 +462,7 @@ export function RunSettingsSection({
         {showLiquidation && (
           <>
             <Check label={t("Liquidate below maintenance")} checked={liquidationChecked} changed={changed.has("exchange.liquidation")} onRevert={() => restoreRun("exchange.liquidation")} onChange={next => set("exchange", "liquidation", next)} />
-            {liquidationChecked && (
+            {showMaintenance && (
               <Row id="maintenance" label={t("Maintenance")} changed={changed.has("exchange.maintenancePct")} onRevert={() => restoreRun("exchange.maintenancePct")}>
                 <NumberBox label={t("Maintenance")} value={run.exchange.maintenancePct ?? 25} unit="%" min={0} exclusiveMin max={100} onValue={next => next !== null && set("exchange", "maintenancePct", next)} />
               </Row>
@@ -434,7 +478,7 @@ export function RunSettingsSection({
             </PropertySelect>
           </Row>
         )}
-        {shows("shortMaintenancePct") && liquidationChecked && (
+        {showShortMaintenance && (
           <Row id="shortMaintenance" label={t("Short maintenance")} changed={changed.has("exchange.shortMaintenancePct")} onRevert={() => restoreRun("exchange.shortMaintenancePct")}>
             <NumberBox label={t("Short maintenance")} value={run.exchange.shortMaintenancePct} unit="%" min={0} exclusiveMin max={100} onValue={next => next !== null && set("exchange", "shortMaintenancePct", next)} />
           </Row>
@@ -470,18 +514,24 @@ export function RunSettingsSection({
             <NumberBox label={t("Ticks")} value={limit} unit={t("ticks")} integer min={0} max={100} onValue={next => next !== null && onRun({ limitThroughTicks: Math.max(0, Math.round(next)) })} />
           </Row>
         )}
-        <Row id="impact" label={t("Impact")} changed={changed.has("costs.impact")} onRevert={() => restoreRun("costs.impact")}>
-          <NumberBox label={t("Impact")} value={run.costs.impact} min={0} max={10} onValue={next => next !== null && set("costs", "impact", next)} />
+        <Row
+          id="impact"
+          label={t("Impact")}
+          hint={t("Square-root market impact coefficient (0 to disable). Scales fill price impact by order size relative to bar volume.")}
+          changed={changed.has("costs.impact")}
+          onRevert={() => restoreRun("costs.impact")}
+        >
+          <NumberBox label={t("Impact")} value={run.costs.impact} unit={t("coeff")} min={0} max={10} onValue={next => next !== null && set("costs", "impact", next)} />
         </Row>
         <Row id="volumeCap" label={t("Volume cap")} changed={changed.has("costs.volumeCapPct")} onRevert={() => restoreRun("costs.volumeCapPct")}>
           <NumberBox label={t("Volume cap")} value={run.costs.volumeCapPct} unit={t("% of volume")} boundsUnit="%" min={0} exclusiveMin max={100} allowEmpty onValue={next => set("costs", "volumeCapPct", next)} />
         </Row>
-        {showsCost("marginInterestPct") && run.costs.marginInterestPct !== undefined && (
+        {showMarginInterest && (
           <Row id="marginInterest" label={t("Margin interest")} changed={changed.has("costs.marginInterestPct")} onRevert={() => restoreRun("costs.marginInterestPct")}>
             <NumberBox label={t("Margin interest")} value={run.costs.marginInterestPct} unit={t("% a year")} boundsUnit="%" min={0} max={100} onValue={next => next !== null && set("costs", "marginInterestPct", next)} />
           </Row>
         )}
-        {showsCost("borrowPct") && run.costs.borrowPct !== undefined && (
+        {showBorrow && (
           <Row id="borrow" label={t("Borrow")} changed={changed.has("costs.borrowPct")} onRevert={() => restoreRun("costs.borrowPct")}>
             <NumberBox label={t("Borrow")} value={run.costs.borrowPct} unit={t("% a year")} boundsUnit="%" min={0} max={100} onValue={next => next !== null && set("costs", "borrowPct", next)} />
           </Row>
@@ -492,7 +542,10 @@ export function RunSettingsSection({
         {showsCost("swap") && (
           <Check label={t("Overnight swap")} checked={run.costs.swap !== false} changed={changed.has("costs.swap")} onRevert={() => restoreRun("costs.swap")} onChange={next => set("costs", "swap", next)} />
         )}
-        {data && onDataChange && isEquityUniverse(data, view.markets) && (
+        {data && onDataChange && isEquityUniverse(data, view.markets, {
+          hasFundamentalsEligible: view.hasFundamentalsEligible ?? caps?.hasFundamentalsEligible,
+          capabilities: view.capabilities,
+        }) && (
           <FundamentalsControls data={data} onDataChange={onDataChange} context="strategy" markets={view.markets} />
         )}
         {view.notes && view.notes.length > 0 && (

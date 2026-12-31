@@ -3,7 +3,7 @@ import { t } from "../i18n";
    collapsible sections with inline add/rename/delete (never dropping symbols) and native HTML5 drag-and-drop
    reordering & cross-section moves, plus a details card for the picked row below. */
 import { useEffect, useMemo, useRef, useState, type DragEvent } from "react";
-import { TxButton, TxDialog, TxEmpty, TxIcon, TxIconButton, TxInput, TxMenu, TxTag, type ModuleContext, type TxMenuItem } from "@talyx/sdk";
+import { isImeComposing, TxButton, TxDialog, TxEmpty, TxIcon, TxIconButton, TxInput, TxMenu, TxTag, type ModuleContext, type TxMenuItem } from "@talyx/sdk";
 import type { Instrument } from "@talyx/vocab";
 import { compactZeros } from "../engine/precision";
 import { message, openOverlay, setLayout, switchSymbol, useStore } from "../store";
@@ -197,7 +197,7 @@ export function WatchlistPanel({ ctx, panelId }: { ctx: ModuleContext; panelId: 
   if (naming) return <div className="chart-rail-panel">
     <div className="chart-rail-head">
       <TxInput aria-label={t("List name")} placeholder={t("List name")} autoFocus value={naming.name} onChange={event => setNaming({ ...naming, name: event.target.value })}
-        onKeyDown={event => { if (event.key === "Enter") saveName(); if (event.key === "Escape") { setNaming(null); setError(null); } }} />
+        onKeyDown={event => { if (isImeComposing(event)) return; if (event.key === "Enter") saveName(); if (event.key === "Escape") { setNaming(null); setError(null); } }} />
       <TxButton size="sm" variant="primary" disabled={!naming.name.trim()} onClick={saveName}>{naming.mode === "create" ? t("Create") : t("Rename")}</TxButton>
       <TxButton size="sm" onClick={() => { setNaming(null); setError(null); }}>{t("Cancel")}</TxButton>
     </div>
@@ -396,6 +396,7 @@ export function WatchlistPanel({ ctx, panelId }: { ctx: ModuleContext; panelId: 
           value={addingSection}
           onChange={event => setAddingSection(event.target.value)}
           onKeyDown={event => {
+            if (isImeComposing(event)) return;
             if (event.key === "Enter") { event.preventDefault(); void handleAddSection(); }
             if (event.key === "Escape") { event.preventDefault(); setAddingSection(null); setError(null); }
           }}
@@ -492,6 +493,7 @@ export function WatchlistPanel({ ctx, panelId }: { ctx: ModuleContext; panelId: 
                     value={renamingSection.draft}
                     onChange={event => setRenamingSection({ ...renamingSection, draft: event.target.value })}
                     onKeyDown={event => {
+                      if (isImeComposing(event)) return;
                       if (event.key === "Enter") { event.preventDefault(); void handleRenameSection(); }
                       if (event.key === "Escape") { event.preventDefault(); setRenamingSection(null); setError(null); }
                     }}
@@ -543,7 +545,7 @@ export function WatchlistPanel({ ctx, panelId }: { ctx: ModuleContext; panelId: 
               onDropHint={updateDropHint}
               onClearDrag={clearDrag}
               onDrop={drop => void handleDrop(drop)}
-              onPick={() => { setPicked(instrument.instrumentId); switchSymbol(ctx, panelId, instrument.instrumentId); }}
+              onPick={() => { setPicked(instrument.instrumentId); switchSymbol(ctx, panelId, instrument.instrumentId, instrument); }}
               onRemove={() => void removeFromWatchlist(ctx, list.id, instrument.instrumentId).catch(fail)}
             />;
           })}

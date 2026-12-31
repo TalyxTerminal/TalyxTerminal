@@ -149,18 +149,12 @@ class EventsBoardService:
     @staticmethod
     def _sync_flags(intel: Any, ui_lang: str) -> tuple[bool, bool]:
         primary_cal_task = "wscn_calendar" if ui_lang.lower().startswith("zh") else "forexfactory"
-        tasks_snapshot = list(intel._refresh_tasks.items())
-        syncing_calendar = any(
-            not tsk.done() and (k == primary_cal_task or k.startswith("nasdaq_earnings:"))
-            for k, tsk in tasks_snapshot
+        syncing_calendar = intel.is_refreshing(
+            keys=(primary_cal_task,), prefixes=("nasdaq_earnings:",)
         )
-        syncing_stream = any(
-            not tsk.done()
-            and (
-                k in ("wscn_lives", "eastmoney_live", "sina_live")
-                or k.startswith(("rss:", "em_filing:", "hkex:", "sec:", "crypto_ann:"))
-            )
-            for k, tsk in tasks_snapshot
+        syncing_stream = intel.is_refreshing(
+            keys=("wscn_lives", "eastmoney_live", "sina_live"),
+            prefixes=("rss:", "em_filing:", "hkex:", "sec:", "crypto_ann:"),
         )
         return syncing_calendar, syncing_stream
 

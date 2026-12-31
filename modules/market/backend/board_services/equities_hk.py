@@ -2,12 +2,14 @@
 
 from __future__ import annotations
 
+import time
 from typing import Any
 
 from talyx_sdk.i18n import t
 
 from ..common import MarketError
 from ..routing import in_worker
+from .cache import SoftDegraded
 from .common import _opt_float
 from .parsers import parse_eastmoney_hk_list
 
@@ -60,6 +62,7 @@ _HK_CORE_FALLBACK: tuple[tuple[str, str, str], ...] = (
     ("00669.HK", "创科实业", "工业"),
     ("02899.HK", "紫金矿业", "原材料"),
 )
+_FULL_SNAPSHOT_GRACE_SECONDS = 300.0
 
 
 class HkEquitiesService:
@@ -68,13 +71,25 @@ class HkEquitiesService:
     def __init__(self, board: Any) -> None:
         self.board = board
 
-    async def _fetch_hk_tencent_fallback(self) -> dict[str, Any] | None:
-        """Build HK blue-chip snapshot + treemap from Tencent batch quotes when Eastmoney push2delay is unreachable."""
+    async def _fetch_hk_tencent_fallback(
+        self, catalog: list[tuple[str, str, str]] | None = None
+    ) -> dict[str, Any] | None:
+        """Build HK snapshot + treemap from Tencent batch quotes when Eastmoney push2delay is unreachable."""
         b = self.board
         if not b._source_enabled("tencent") or not b._can_refresh(b.tencent_quote_url):
             return None
-        meta_by_code = {c: (n, ind) for c, n, ind in _HK_CORE_FALLBACK}
-        tc_map = await b._fetch_tencent_batch([("HK", c) for c, _, _ in _HK_CORE_FALLBACK])
+        core_meta = {c: (n, ind) for c, n, ind in _HK_CORE_FALLBACK}
+        if catalog:
+            ind_map = await in_worker(b.market.identity.industries, [iid for iid, _c, _n in catalog])
+            meta_by_code = {
+                code: (name, ind_map.get(iid) or (core_meta[code][1] if code in core_meta else "Other"))
+                for iid, code, name in catalog
+            }
+            pairs = [("HK", code) for _iid, code, _name in catalog]
+        else:
+            meta_by_code = core_meta
+            pairs = [("HK", c) for c, _, _ in _HK_CORE_FALLBACK]
+        tc_map = await b._fetch_tencent_batch(pairs, chunk_size=200, concurrency=6)
         if not tc_map:
             return None
         built = await in_worker(self._build_hk_tencent_snapshot, tc_map, meta_by_code)
@@ -140,8 +155,16 @@ class HkEquitiesService:
         if not can_em and not can_tc:
             return False
 
-        async def _fetch() -> None:
+        async def _fetch() -> SoftDegraded | None:
             em_err: Exception | None = None
+            em_partial_snap: dict[str, Any] | None = None
+            catalog = await in_worker(b._active_equity_catalog, "HK")
+            catalog_size = len(catalog)
+            has_recent_full = (
+                bool(b._hk_all_snapshot.get("rows"))
+                and b._hk_all_full_at > 0.0
+                and (time.monotonic() - b._hk_all_full_at) < _FULL_SNAPSHOT_GRACE_SECONDS
+            )
             if can_em:
                 try:
                     payload = await b.market.egress.json(
@@ -155,16 +178,81 @@ class HkEquitiesService:
                         timeout=20.0,
                     )
                     parsed_hk = await in_worker(self.board._parse_and_link_hk_snapshot, payload)
-                    if parsed_hk.get("rows"):
-                        b._hk_snapshot = parsed_hk
-                        return
+                    rows = parsed_hk.get("rows") or []
+                    if rows:
+                        is_full = catalog_size == 0 or len(rows) >= 0.9 * catalog_size
+                        snap = {
+                            **parsed_hk,
+                            "scope": "full" if is_full else "sample",
+                            "sampleSize": len(rows),
+                            "catalogSize": catalog_size or len(rows),
+                            "degradedReason": None if is_full else t(
+                                "Eastmoney returned {got} of {total} HK stocks; showing sample",
+                                got=len(rows),
+                                total=catalog_size,
+                            ),
+                        }
+                        if is_full:
+                            b._hk_all_snapshot = snap
+                            b._hk_snapshot = snap
+                            b._hk_all_full_at = time.monotonic()
+                            return None
+                        em_partial_snap = snap
+                        em_err = MarketError("source_unavailable", snap["degradedReason"], source_id="eastmoney")
                 except (MarketError, OSError, TimeoutError, ValueError, RuntimeError) as exc:
                     em_err = exc
             if can_tc:
-                fb_hk = await self.board._fetch_hk_tencent_fallback()
+                fb_hk = await self._fetch_hk_tencent_fallback(catalog=catalog or None)
                 if fb_hk:
-                    b._hk_snapshot = fb_hk
-                    return
+                    fb_rows = fb_hk.get("rows") or []
+                    is_full = catalog_size > 0 and len(fb_rows) >= 0.9 * catalog_size
+                    reason = (
+                        None
+                        if is_full
+                        else (
+                            t("Eastmoney unavailable; showing core sample ({n} stocks)", n=len(fb_rows))
+                            if catalog_size == 0
+                            else t(
+                                "Eastmoney unavailable; Tencent returned {got} of {total} HK stocks",
+                                got=len(fb_rows),
+                                total=catalog_size,
+                            )
+                        )
+                    )
+                    snap = {
+                        **fb_hk,
+                        "scope": "full" if is_full else "sample",
+                        "sampleSize": len(fb_rows),
+                        "catalogSize": catalog_size,
+                        "degradedReason": reason,
+                    }
+                    if is_full:
+                        b._hk_all_snapshot = snap
+                        b._hk_snapshot = snap
+                        b._hk_all_full_at = time.monotonic()
+                        return None
+                    if (
+                        em_partial_snap is not None
+                        and em_err is not None
+                        and len(em_partial_snap.get("rows") or ()) > len(fb_rows)
+                    ):
+                        if has_recent_full:
+                            return SoftDegraded(em_err, update_refreshed_at=False)
+                        b._hk_all_snapshot = {"total": 0, "rows": [], "mapGroups": []}
+                        b._hk_snapshot = em_partial_snap
+                        return SoftDegraded(em_err)
+                    degraded_err = em_err or MarketError("source_unavailable", reason or "", source_id="eastmoney")
+                    if has_recent_full:
+                        return SoftDegraded(degraded_err, update_refreshed_at=False)
+                    b._hk_all_snapshot = {"total": 0, "rows": [], "mapGroups": []}
+                    b._hk_snapshot = snap
+                    return SoftDegraded(degraded_err)
+            if em_partial_snap is not None and em_err is not None:
+                if has_recent_full:
+                    return SoftDegraded(em_err, update_refreshed_at=False)
+                b._hk_all_snapshot = {"total": 0, "rows": [], "mapGroups": []}
+                b._hk_snapshot = em_partial_snap
+                return SoftDegraded(em_err)
             if em_err is not None:
                 raise em_err
             raise MarketError("source_unavailable", t("Empty HK snapshot"))
@@ -189,7 +277,18 @@ class HkEquitiesService:
         return parsed
 
     def load_hk_snapshot(self, hk_payload: dict[str, Any]) -> None:
-        self.board._hk_snapshot = self.board._parse_and_link_hk_snapshot(hk_payload)
+        parsed = self.board._parse_and_link_hk_snapshot(hk_payload)
+        rows = parsed.get("rows") or []
+        snap = {
+            **parsed,
+            "scope": "full",
+            "sampleSize": len(rows),
+            "catalogSize": len(rows),
+            "degradedReason": None,
+        }
+        self.board._hk_all_snapshot = snap
+        self.board._hk_snapshot = snap
+        self.board._hk_all_full_at = time.monotonic()
 
     def resolve_industries(self, records: list[dict[str, Any]]) -> dict[str, str]:
         """Resolve real industries from IdentityStore, stored research classification docs, and HK snapshot."""

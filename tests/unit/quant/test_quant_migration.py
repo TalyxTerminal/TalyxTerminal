@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import os
 import sqlite3
 from pathlib import Path
 from typing import Any
@@ -596,7 +597,7 @@ def test_quant_post_import_repairs_dead_interpreters_and_same_machine_library_fa
     )
     assert report.warnings == []
 
-    expected_py = str(Path(sys.executable).resolve())
+    expected_py = os.path.abspath(sys.executable)
     assert json.loads((common_vs / "settings.json").read_text(encoding="utf-8"))["python.defaultInterpreterPath"] == expected_py
     assert json.loads((nb_vs / "settings.json").read_text(encoding="utf-8"))["python.defaultInterpreterPath"] == expected_py
 

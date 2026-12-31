@@ -14,12 +14,14 @@ import json
 import logging
 import os
 import plistlib
+import re
 import struct
 import sys
+import threading
 import time
 import uuid
 from collections import Counter
-from collections.abc import Callable, Iterable, Sequence
+from collections.abc import Callable, Iterable, Iterator, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Literal
@@ -41,6 +43,74 @@ BRIDGE_SERVICE_FILENAME = "TALYXBridge.ex5"
 HEARTBEAT_STALE_MS = 3_000
 LIVE_SUB_TTL_MS = 10_000
 LIVE_SUB_REFRESH_MS = 4_000
+MACOS_DISCOVERY_CACHE_TTL = 2.0
+
+_DOSDEVICES_DRIVE_RE = re.compile(r"/dosdevices/([a-z]):(/|$)")
+_MACOS_CACHE_LOCK = threading.Lock()
+_MACOS_LAYOUT_CACHE: tuple[float, list[TerminalLayout]] | None = None
+_MACOS_BATCH_LOCAL = threading.local()
+
+
+def _safe_is_dir(path: Path) -> bool:
+    try:
+        return path.is_dir()
+    except OSError:
+        return False
+
+
+def _safe_is_file(path: Path) -> bool:
+    try:
+        return path.is_file()
+    except OSError:
+        return False
+
+
+def _safe_exists(path: Path) -> bool:
+    try:
+        return path.exists()
+    except OSError:
+        return False
+
+
+def _safe_iterdir(path: Path) -> list[Path]:
+    try:
+        return sorted(path.iterdir())
+    except OSError:
+        return []
+
+
+def _safe_resolve(path: Path) -> Path:
+    try:
+        return path.resolve()
+    except (OSError, RuntimeError):
+        return path
+
+
+def _norm_path_key(path: Path | str) -> str:
+    """Case-insensitive, symlink-normalized path key (handles APFS case-insensitivity and symlinks)."""
+    resolved = _safe_resolve(Path(path))
+    return str(resolved).replace("\\", "/").rstrip("/").lower()
+
+
+def clear_macos_discovery_cache() -> None:
+    """Invalidate the short-TTL default macOS MT5 discovery cache."""
+    global _MACOS_LAYOUT_CACHE
+    with _MACOS_CACHE_LOCK:
+        _MACOS_LAYOUT_CACHE = None
+
+
+@contextlib.contextmanager
+def macos_discovery_batch() -> Iterator[None]:
+    """Share a single macOS MT5 layout scan and process snapshot across calls inside this block."""
+    prev = getattr(_MACOS_BATCH_LOCAL, "state", None)
+    if prev is not None:
+        yield
+        return
+    _MACOS_BATCH_LOCAL.state = {"layouts": {}, "processes": None}
+    try:
+        yield
+    finally:
+        _MACOS_BATCH_LOCAL.state = None
 
 TXB1_MAGIC = b"TXB1"
 TXB1_HEADER_STRUCT = struct.Struct("<4sHHQ")
@@ -160,7 +230,7 @@ def bundled_bridge_ex5_path() -> Path:
 
 def file_sha256(path: Path) -> str | None:
     """Compute lowercase SHA-256 hex digest of ``path``, or ``None`` if absent/unreadable."""
-    if not path.is_file():
+    if not _safe_is_file(path):
         return None
     try:
         h = hashlib.sha256()
@@ -184,6 +254,12 @@ def normalize_terminal_data_path(raw: str | Path) -> str:
         text = "c:/" + text[idx + len(marker) :]
     elif lower.endswith("/drive_c"):
         text = "c:"
+    else:
+        match = _DOSDEVICES_DRIVE_RE.search(lower)
+        if match is not None:
+            drive = match.group(1)
+            suffix = text[match.end() :]
+            text = f"{drive}:/{suffix}" if match.group(2) == "/" else f"{drive}:"
     return text.lower()
 
 
@@ -201,28 +277,28 @@ def is_valid_terminal_path(path: str | Path | None, *, platform: str | None = No
     """
     if not path:
         return False
-    p = Path(path)
+    p = Path(path).expanduser()
     plat = platform or sys.platform
     if plat == "win32":
-        return p.is_file() and p.suffix.lower() == ".exe"
+        return _safe_is_file(p) and p.suffix.lower() == ".exe"
     if plat == "darwin":
-        if p.is_dir() and p.suffix.lower() == ".app" and (p / "Contents" / "MacOS").is_dir():
+        if p.suffix.lower() == ".app" and _safe_is_dir(p) and _safe_is_dir(p / "Contents" / "MacOS"):
             return True
-        return p.is_file() and p.name.lower() == "terminal64.exe"
-    return p.is_file() and p.name.lower() == "terminal64.exe"
+        return p.name.lower() == "terminal64.exe" and _safe_is_file(p)
+    return p.name.lower() == "terminal64.exe" and _safe_is_file(p)
 
 
 def normalize_terminal_path_input(path: str | Path | None) -> str:
-    """Normalize user-entered terminal path, resolving a terminal folder containing ``terminal64.exe``."""
+    """Normalize user-entered terminal path, expanding ``~`` and resolving a folder containing ``terminal64.exe``."""
     raw = str(path or "").strip()
     if not raw:
         return ""
-    p = Path(raw)
-    if p.is_dir() and p.suffix.lower() != ".app":
+    p = Path(raw).expanduser()
+    if p.suffix.lower() != ".app" and _safe_is_dir(p):
         exe = p / "terminal64.exe"
-        if exe.is_file():
+        if _safe_is_file(exe):
             return str(exe)
-    return raw
+    return str(p) if raw.startswith("~") else raw
 
 
 # ── Binary v1 (TXB1) reader / writer ─────────────────────────────────────────
@@ -348,19 +424,19 @@ def _wine_windows_path_to_host(wine_prefix: Path, win_path: str) -> Path | None:
         if drive == "c":
             return wine_prefix / "drive_c" / Path(*[seg for seg in rest.split("/") if seg])
         dosdev = wine_prefix / "dosdevices" / f"{drive}:"
-        if dosdev.exists():
+        if _safe_exists(dosdev):
             return dosdev / Path(*[seg for seg in rest.split("/") if seg])
     return None
 
 
 def _app_bundle_id(app_path: Path) -> str | None:
     plist_path = app_path / "Contents" / "Info.plist"
-    if not plist_path.is_file():
+    if not _safe_is_file(plist_path):
         return None
     try:
         with plist_path.open("rb") as fh:
             info = plistlib.load(fh)
-        bid = info.get("CFBundleIdentifier")
+        bid = info.get("CFBundleIdentifier") if isinstance(info, dict) else None
         return str(bid).strip() if isinstance(bid, str) and bid.strip() else None
     except (OSError, ValueError, plistlib.InvalidFileException):
         return None
@@ -371,17 +447,17 @@ def _find_wine_terminal_roots(wine_prefix: Path) -> list[Path]:
     drive_c = wine_prefix / "drive_c"
     users_dir = drive_c / "users"
     roots: list[Path] = []
-    if not users_dir.is_dir():
+    if not _safe_is_dir(users_dir):
         return roots
-    for user_dir in sorted(users_dir.iterdir()):
-        if not user_dir.is_dir() or user_dir.name.lower() == "public":
+    for user_dir in _safe_iterdir(users_dir):
+        if user_dir.name.lower() == "public" or not _safe_is_dir(user_dir):
             continue
         for rel in (
             Path("AppData") / "Roaming" / "MetaQuotes" / "Terminal",
             Path("Application Data") / "MetaQuotes" / "Terminal",
         ):
             cand = user_dir / rel
-            if cand.is_dir():
+            if _safe_is_dir(cand):
                 roots.append(cand)
     return roots
 
@@ -389,19 +465,60 @@ def _find_wine_terminal_roots(wine_prefix: Path) -> list[Path]:
 def _wine_common_files_dir(wine_prefix: Path, terminal_roots: Sequence[Path]) -> Path | None:
     for root in terminal_roots:
         common = root / "Common" / "Files"
-        if common.is_dir():
+        if _safe_is_dir(common):
             return common
     if terminal_roots:
         return terminal_roots[0] / "Common" / "Files"
     users_dir = wine_prefix / "drive_c" / "users"
-    if users_dir.is_dir():
-        for user_dir in sorted(users_dir.iterdir()):
-            if user_dir.is_dir() and user_dir.name.lower() != "public":
+    if _safe_is_dir(users_dir):
+        for user_dir in _safe_iterdir(users_dir):
+            if user_dir.name.lower() != "public" and _safe_is_dir(user_dir):
                 return user_dir / "AppData" / "Roaming" / "MetaQuotes" / "Terminal" / "Common" / "Files"
     return None
 
 
-def _discover_macos_layouts(
+def _collect_macos_wine_containers(support_dir: Path) -> list[Path]:
+    """Collect Wine/CrossOver MT5 prefixes from ``support_dir`` without stat-ing unrelated TCC folders."""
+    containers: list[Path] = []
+    seen: set[str] = set()
+
+    def _add(cand: Path) -> None:
+        if not _safe_is_dir(cand):
+            return
+        key = _norm_path_key(cand)
+        if key not in seen:
+            seen.add(key)
+            containers.append(cand)
+
+    if not _safe_is_dir(support_dir):
+        return containers
+
+    for child in _safe_iterdir(support_dir):
+        # Name-only check BEFORE any stat/is_dir so macOS TCC directories (AddressBook, CallHistoryDB, etc.) are never touched.
+        cname = child.name.lower()
+        if cname.startswith("net.metaquotes.wine."):
+            _add(child)
+        elif cname == "metatrader 5":
+            bottles_dir = child / "Bottles"
+            if _safe_is_dir(bottles_dir):
+                for bottle in _safe_iterdir(bottles_dir):
+                    if _safe_is_dir(bottle / "drive_c"):
+                        _add(bottle)
+            if _safe_is_dir(child / "drive_c"):
+                _add(child)
+        elif cname == "crossover":
+            bottles_dir = child / "Bottles"
+            if _safe_is_dir(bottles_dir):
+                for bottle in _safe_iterdir(bottles_dir):
+                    bname = bottle.name.lower()
+                    if not _safe_is_dir(bottle / "drive_c"):
+                        continue
+                    if "metatrader" in bname or "mt5" in bname or _find_wine_terminal_roots(bottle):
+                        _add(bottle)
+    return containers
+
+
+def _discover_macos_layouts_uncached(
     *,
     home: Path | None = None,
     applications_dirs: Sequence[Path] | None = None,
@@ -417,41 +534,35 @@ def _discover_macos_layouts(
     apps: list[tuple[Path, str | None]] = []
     seen_apps: set[str] = set()
     for base in app_dirs:
-        if not base.is_dir():
+        if not _safe_is_dir(base):
             continue
-        try:
-            entries = sorted(base.iterdir())
-        except OSError:
-            continue
-        for item in entries:
-            if not (item.is_dir() and item.suffix.lower() == ".app" and (item / "Contents" / "MacOS").is_dir()):
+        for item in _safe_iterdir(base):
+            # Filter by .app suffix purely on filename before touching stat/plist.
+            if item.suffix.lower() != ".app":
+                continue
+            if not (_safe_is_dir(item) and _safe_is_dir(item / "Contents" / "MacOS")):
                 continue
             bundle_id = _app_bundle_id(item)
+            bid_low = (bundle_id or "").lower()
             if not (
                 "metatrader 5" in item.name.lower()
-                or (bundle_id or "").lower().startswith("net.metaquotes.wine.")
+                or bid_low.startswith("net.metaquotes.wine.")
+                or bid_low.startswith("com.metaquotes.")
             ):
                 continue
-            key = str(item.resolve())
+            key = _norm_path_key(item)
             if key not in seen_apps:
                 seen_apps.add(key)
                 apps.append((item, bundle_id))
 
-    wine_containers: list[Path] = []
-    if support_dir.is_dir():
-        try:
-            for child in sorted(support_dir.iterdir()):
-                if child.is_dir() and child.name.lower().startswith("net.metaquotes.wine."):
-                    wine_containers.append(child)
-        except OSError:
-            pass
+    wine_containers = _collect_macos_wine_containers(support_dir)
 
     def _match_app_for_container(container: Path) -> Path | None:
         cname = container.name.lower()
         for app_p, bundle_id in apps:
             if bundle_id and bundle_id.lower() == cname:
                 return app_p
-        suffix = cname.removeprefix("net.metaquotes.wine.").replace(".", "").replace("-", "").replace("_", "")
+        suffix = cname.removeprefix("net.metaquotes.wine.").replace(".", "").replace("-", "").replace("_", "").replace(" ", "")
         for app_p, _bid in apps:
             stem_norm = app_p.stem.lower().replace(" ", "").replace("-", "").replace("_", "")
             if suffix and (suffix in stem_norm or stem_norm in suffix):
@@ -462,6 +573,7 @@ def _discover_macos_layouts(
 
     layouts: list[TerminalLayout] = []
     matched_apps: set[str] = set()
+    seen_exes_global: set[str] = set()
 
     for container in wine_containers:
         app_path = _match_app_for_container(container)
@@ -470,13 +582,9 @@ def _discover_macos_layouts(
         by_exe: dict[str, TerminalLayout] = {}
 
         for t_root in term_roots:
-            try:
-                children = sorted(t_root.iterdir())
-            except OSError:
-                continue
-            for child in children:
+            for child in _safe_iterdir(t_root):
                 origin = child / "origin.txt"
-                if not origin.is_file():
+                if not _safe_is_file(origin):
                     continue
                 win_dir = _read_origin_text(origin)
                 if not win_dir:
@@ -485,9 +593,11 @@ def _discover_macos_layouts(
                 if host_dir is None:
                     continue
                 exe = host_dir / "terminal64.exe"
-                if not exe.is_file():
+                if not _safe_is_file(exe):
                     continue
-                key = str(exe).lower()
+                key = _norm_path_key(exe)
+                if key in seen_exes_global:
+                    continue
                 by_exe[key] = TerminalLayout(
                     terminal_path=str(exe),
                     label=host_dir.name or (app_path.stem if app_path else "MetaTrader 5"),
@@ -504,18 +614,14 @@ def _discover_macos_layouts(
         # Also scan drive_c/Program Files*/.../terminal64.exe for freshly installed terminals without origin.txt yet.
         for pf in ("Program Files", "Program Files (x86)"):
             pf_dir = container / "drive_c" / pf
-            if not pf_dir.is_dir():
+            if not _safe_is_dir(pf_dir):
                 continue
-            try:
-                sub_dirs = sorted(pf_dir.iterdir())
-            except OSError:
-                continue
-            for sub in sub_dirs:
+            for sub in _safe_iterdir(pf_dir):
                 exe = sub / "terminal64.exe"
-                if not exe.is_file():
+                if not _safe_is_file(exe):
                     continue
-                key = str(exe).lower()
-                if key in by_exe:
+                key = _norm_path_key(exe)
+                if key in by_exe or key in seen_exes_global:
                     continue
                 portable = is_portable_terminal(exe)
                 data_dir = sub if portable else None
@@ -532,10 +638,11 @@ def _discover_macos_layouts(
                     services_dir=(data_dir / "MQL5" / "Services") if data_dir else None,
                 )
 
+        seen_exes_global.update(by_exe.keys())
         container_items = list(by_exe.values())
         if len(container_items) == 1 and app_path is not None:
             only = container_items[0]
-            matched_apps.add(str(app_path.resolve()))
+            matched_apps.add(_norm_path_key(app_path))
             layouts.append(
                 TerminalLayout(
                     terminal_path=str(app_path),
@@ -552,12 +659,12 @@ def _discover_macos_layouts(
             )
         else:
             if app_path is not None and container_items:
-                matched_apps.add(str(app_path.resolve()))
+                matched_apps.add(_norm_path_key(app_path))
             layouts.extend(container_items)
 
     # Surface installed .app bundles whose Wine container has not been created yet (before first launch).
     for app_p, _bid in apps:
-        if str(app_p.resolve()) not in matched_apps:
+        if _norm_path_key(app_p) not in matched_apps:
             layouts.append(
                 TerminalLayout(
                     terminal_path=str(app_p),
@@ -576,6 +683,46 @@ def _discover_macos_layouts(
     return layouts
 
 
+def _discover_macos_layouts(
+    *,
+    home: Path | None = None,
+    applications_dirs: Sequence[Path] | None = None,
+    wine_support_dir: Path | None = None,
+) -> list[TerminalLayout]:
+    global _MACOS_LAYOUT_CACHE
+    is_default = home is None and applications_dirs is None and wine_support_dir is None
+    batch = getattr(_MACOS_BATCH_LOCAL, "state", None)
+    batch_key = (
+        str(home) if home is not None else None,
+        tuple(str(p) for p in applications_dirs) if applications_dirs is not None else None,
+        str(wine_support_dir) if wine_support_dir is not None else None,
+    )
+    if batch is not None and batch_key in batch["layouts"]:
+        return list(batch["layouts"][batch_key])
+
+    if is_default:
+        now_mono = time.monotonic()
+        with _MACOS_CACHE_LOCK:
+            cached = _MACOS_LAYOUT_CACHE
+            if cached is not None and (now_mono - cached[0]) < MACOS_DISCOVERY_CACHE_TTL:
+                result = list(cached[1])
+                if batch is not None:
+                    batch["layouts"][batch_key] = result
+                return list(result)
+
+    result = _discover_macos_layouts_uncached(
+        home=home,
+        applications_dirs=applications_dirs,
+        wine_support_dir=wine_support_dir,
+    )
+    if is_default:
+        with _MACOS_CACHE_LOCK:
+            _MACOS_LAYOUT_CACHE = (time.monotonic(), list(result))
+    if batch is not None:
+        batch["layouts"][batch_key] = list(result)
+    return result
+
+
 @dataclass(frozen=True)
 class _MacosProcSnapshot:
     """Single-pass process snapshot for matching running macOS Wine ``terminal64.exe`` instances."""
@@ -583,12 +730,17 @@ class _MacosProcSnapshot:
     pid: int
     joined: str
     wine_prefix: str | None
+    wine_prefix_norm: str | None
     env_available: bool
 
 
 def _snapshot_macos_mt5_processes(
     process_iter: Callable[..., Iterable[Any]] | None = None,
 ) -> list[_MacosProcSnapshot]:
+    batch = getattr(_MACOS_BATCH_LOCAL, "state", None)
+    if process_iter is None and batch is not None and batch["processes"] is not None:
+        return list(batch["processes"])
+
     import psutil
 
     iterator = process_iter if process_iter is not None else psutil.process_iter
@@ -622,25 +774,26 @@ def _snapshot_macos_mt5_processes(
         else:
             env = info.get("environ")
         env_available = isinstance(env, dict)
-        proc_prefix = (
-            str(env.get("WINEPREFIX") or "").lower().rstrip("/") or None
-            if isinstance(env, dict)
-            else None
-        )
+        raw_prefix = str(env.get("WINEPREFIX") or "").strip() if isinstance(env, dict) else ""
+        proc_prefix = raw_prefix.replace("\\", "/").lower().rstrip("/") or None
+        proc_prefix_norm = _norm_path_key(raw_prefix) if raw_prefix else None
         snapshots.append(
             _MacosProcSnapshot(
                 pid=raw_pid,
                 joined=joined,
                 wine_prefix=proc_prefix,
+                wine_prefix_norm=proc_prefix_norm,
                 env_available=env_available,
             )
         )
+    if process_iter is None and batch is not None:
+        batch["processes"] = list(snapshots)
     return snapshots
 
 
 def _folder_fallback_flags(layouts: Sequence[TerminalLayout]) -> tuple[set[str], Counter[str]]:
     prefixes = {
-        str(item.wine_prefix).lower().rstrip("/")
+        _norm_path_key(item.wine_prefix)
         for item in layouts
         if item.wine_prefix is not None
     }
@@ -659,33 +812,47 @@ def _match_layout_running_pid(
     *,
     allow_folder_fallback: bool,
 ) -> int | None:
-    want_prefix = str(layout.wine_prefix).lower().rstrip("/") if (layout and layout.wine_prefix) else None
-    want_exe = str(layout.exe_path).lower() if (layout and layout.exe_path) else None
-    want_app = str(layout.app_path).lower() if (layout and layout.app_path) else None
+    want_prefix = str(layout.wine_prefix).replace("\\", "/").lower().rstrip("/") if (layout and layout.wine_prefix) else None
+    want_prefix_norm = _norm_path_key(layout.wine_prefix) if (layout and layout.wine_prefix) else None
+    want_exe = str(layout.exe_path).replace("\\", "/").lower() if (layout and layout.exe_path) else None
+    want_exe_norm = _norm_path_key(layout.exe_path) if (layout and layout.exe_path) else None
+    want_app = str(layout.app_path).replace("\\", "/").lower() if (layout and layout.app_path) else None
+    want_app_norm = _norm_path_key(layout.app_path) if (layout and layout.app_path) else None
     want_folder = layout.exe_path.parent.name.lower() if (layout and layout.exe_path) else None
     want_app_stem = layout.app_path.stem.lower() if (layout and layout.app_path) else Path(terminal_path).stem.lower()
 
-    # Pass 1: exact exe / app / WINEPREFIX matches always take precedence.
+    # Pass 1: exact exe / app / WINEPREFIX matches always take precedence (symlink & APFS case-aware).
     for snap in snapshots:
-        if want_exe and want_exe in snap.joined:
+        joined_norm = snap.joined.replace("\\", "/")
+        if (want_exe and want_exe in joined_norm) or (want_exe_norm and want_exe_norm in joined_norm):
             return snap.pid
-        if want_app and want_app in snap.joined:
+        if (want_app and want_app in joined_norm) or (want_app_norm and want_app_norm in joined_norm):
             return snap.pid
         if want_prefix:
-            if want_prefix in snap.joined:
+            if want_prefix in joined_norm or (want_prefix_norm and want_prefix_norm in joined_norm):
                 return snap.pid
-            if snap.env_available and snap.wine_prefix == want_prefix:
-                if not want_folder or want_folder in snap.joined:
+            if snap.env_available and (
+                (snap.wine_prefix is not None and snap.wine_prefix == want_prefix)
+                or (snap.wine_prefix_norm is not None and snap.wine_prefix_norm == want_prefix_norm)
+            ):
+                if not want_folder or want_folder in joined_norm:
                     return snap.pid
-        elif want_folder and want_folder in snap.joined:
+        elif want_folder and want_folder in joined_norm:
             return snap.pid
-        elif want_app_stem and want_app_stem.replace(" ", "") in snap.joined.replace(" ", ""):
+        elif want_app_stem and want_app_stem.replace(" ", "") in joined_norm.replace(" ", ""):
             return snap.pid
 
-    # Pass 2: when proc.environ() is unavailable (e.g. macOS AccessDenied), fall back to folder name if unambiguous.
+    # Pass 2: only fall back to folder-name matching when WINEPREFIX is NOT readable from
+    # proc.environ() (e.g. AccessDenied or unset in child env) AND the cmdline does not embed an
+    # explicit Wine prefix path (/drive_c/ or /dosdevices/) that already failed Pass 1.
     if want_prefix and allow_folder_fallback and want_folder:
         for snap in snapshots:
-            if not snap.env_available and want_folder in snap.joined:
+            if snap.env_available and (snap.wine_prefix is not None or snap.wine_prefix_norm is not None):
+                continue
+            joined_norm = snap.joined.replace("\\", "/")
+            if "/drive_c/" in joined_norm or _DOSDEVICES_DRIVE_RE.search(joined_norm):
+                continue
+            if want_folder in joined_norm:
                 return snap.pid
     return None
 
@@ -694,21 +861,41 @@ def _resolve_macos_layout_from_discovered(
     raw: Path,
     layouts: Sequence[TerminalLayout],
 ) -> TerminalLayout | None:
-    want_str = str(raw).rstrip("/\\").lower()
+    raw = raw.expanduser()
+    want_str = str(raw).replace("\\", "/").rstrip("/").lower()
+    want_norm = _norm_path_key(raw)
     for item in layouts:
-        candidates = [
-            item.terminal_path.rstrip("/\\").lower(),
-            str(item.app_path).rstrip("/\\").lower() if item.app_path else "",
-            str(item.exe_path).rstrip("/\\").lower() if item.exe_path else "",
-        ]
-        if want_str in candidates:
+        candidates = {
+            item.terminal_path.replace("\\", "/").rstrip("/").lower(),
+            _norm_path_key(item.terminal_path),
+        }
+        if item.app_path:
+            candidates.add(str(item.app_path).replace("\\", "/").rstrip("/").lower())
+            candidates.add(_norm_path_key(item.app_path))
+        if item.exe_path:
+            candidates.add(str(item.exe_path).replace("\\", "/").rstrip("/").lower())
+            candidates.add(_norm_path_key(item.exe_path))
+        if want_str in candidates or want_norm in candidates:
             return item
 
-    # Direct Wine drive_c/.../terminal64.exe path outside default ~/Library/Application Support
+    # Direct Wine drive_c/.../terminal64.exe or dosdevices/<drive>:/.../terminal64.exe outside default support dir.
     posix_raw = str(raw).replace("\\", "/")
-    idx = posix_raw.lower().find("/drive_c/")
-    if idx >= 0 and raw.name.lower() == "terminal64.exe":
+    lower_raw = posix_raw.lower()
+    wine_prefix: Path | None = None
+    idx = lower_raw.find("/drive_c/")
+    if idx >= 0:
         wine_prefix = Path(posix_raw[:idx])
+    else:
+        dos_match = _DOSDEVICES_DRIVE_RE.search(lower_raw)
+        if dos_match is not None:
+            wine_prefix = Path(posix_raw[: dos_match.start()])
+
+    if wine_prefix is not None and raw.name.lower() == "terminal64.exe":
+        prefix_norm = _norm_path_key(wine_prefix)
+        matched_app = next(
+            (item.app_path for item in layouts if item.app_path and item.wine_prefix and _norm_path_key(item.wine_prefix) == prefix_norm),
+            None,
+        )
         term_roots = _find_wine_terminal_roots(wine_prefix)
         common_files = _wine_common_files_dir(wine_prefix, term_roots)
         if is_portable_terminal(raw):
@@ -716,6 +903,7 @@ def _resolve_macos_layout_from_discovered(
             return TerminalLayout(
                 terminal_path=str(raw),
                 label=raw.parent.name or "MetaTrader 5",
+                app_path=matched_app,
                 exe_path=raw,
                 wine_prefix=wine_prefix,
                 data_dir=data_dir,
@@ -723,20 +911,21 @@ def _resolve_macos_layout_from_discovered(
                 common_files_dir=common_files,
                 services_dir=data_dir / "MQL5" / "Services",
             )
-        want_parent = str(raw.parent).rstrip("/\\").lower()
+        want_parent_norm = _norm_path_key(raw.parent)
         for t_root in term_roots:
-            for child in sorted(t_root.iterdir()):
+            for child in _safe_iterdir(t_root):
                 origin = child / "origin.txt"
-                if not origin.is_file():
+                if not _safe_is_file(origin):
                     continue
                 win_dir = _read_origin_text(origin)
                 if not win_dir:
                     continue
                 host_dir = _wine_windows_path_to_host(wine_prefix, win_dir)
-                if host_dir is not None and str(host_dir).rstrip("/\\").lower() == want_parent:
+                if host_dir is not None and _norm_path_key(host_dir) == want_parent_norm:
                     return TerminalLayout(
                         terminal_path=str(raw),
                         label=raw.parent.name or "MetaTrader 5",
+                        app_path=matched_app,
                         exe_path=raw,
                         wine_prefix=wine_prefix,
                         data_dir=child,
@@ -748,6 +937,7 @@ def _resolve_macos_layout_from_discovered(
         return TerminalLayout(
             terminal_path=str(raw),
             label=raw.parent.name or "MetaTrader 5",
+            app_path=matched_app,
             exe_path=raw,
             wine_prefix=wine_prefix,
             data_dir=None,
@@ -755,7 +945,7 @@ def _resolve_macos_layout_from_discovered(
             services_dir=None,
         )
 
-    if raw.suffix.lower() == ".app" and (raw / "Contents" / "MacOS").is_dir():
+    if raw.suffix.lower() == ".app" and _safe_is_dir(raw / "Contents" / "MacOS"):
         return TerminalLayout(
             terminal_path=str(raw),
             label=raw.stem,
@@ -898,7 +1088,7 @@ def resolve_terminal_layout(
     if not terminal_path:
         return None
     plat = platform or sys.platform
-    raw = Path(terminal_path)
+    raw = Path(terminal_path).expanduser()
 
     if plat == "win32":
         appdata_dir = appdata or (Path(os.environ["APPDATA"]) if os.environ.get("APPDATA") else None)
@@ -918,10 +1108,10 @@ def resolve_terminal_layout(
         target_install = os.path.normcase(os.path.abspath(str(raw.parent)))
         if appdata_dir:
             term_root = appdata_dir / "MetaQuotes" / "Terminal"
-            if term_root.is_dir():
-                for child in term_root.iterdir():
+            if _safe_is_dir(term_root):
+                for child in _safe_iterdir(term_root):
                     origin = child / "origin.txt"
-                    if not origin.is_file():
+                    if not _safe_is_file(origin):
                         continue
                     origin_dir = _read_origin_text(origin)
                     if origin_dir and os.path.normcase(os.path.abspath(origin_dir)) == target_install:
@@ -1159,7 +1349,7 @@ def install_bridge_plugin(
 ) -> dict[str, Any]:
     """Copy bundled ``TALYXBridge.ex5`` into the target terminal's ``MQL5/Services/`` directory."""
     src_ex5 = bundled_ex5 or bundled_bridge_ex5_path()
-    if not src_ex5.is_file():
+    if not _safe_is_file(src_ex5):
         raise MarketError(
             "unavailable",
             t("Bundled MetaTrader 5 connection plugin is missing"),
@@ -1172,14 +1362,27 @@ def install_bridge_plugin(
             t("No installed MetaTrader 5 terminal was found on this computer"),
             source_id="mt5",
         )
-    layout = resolve_terminal_layout(
-        normalized_path,
-        platform=platform,
-        home=home,
-        applications_dirs=applications_dirs,
-        wine_support_dir=wine_support_dir,
-        appdata=appdata,
-    )
+    try:
+        layout = resolve_terminal_layout(
+            normalized_path,
+            platform=platform,
+            home=home,
+            applications_dirs=applications_dirs,
+            wine_support_dir=wine_support_dir,
+            appdata=appdata,
+        )
+    except PermissionError as exc:
+        raise MarketError(
+            "permission_denied",
+            t("Permission denied accessing MetaTrader 5 directory: {err}", err=exc.strerror or str(exc)),
+            source_id="mt5",
+        ) from exc
+    except OSError as exc:
+        raise MarketError(
+            "unavailable",
+            t("Could not inspect MetaTrader 5 directory: {err}", err=exc.strerror or str(exc)),
+            source_id="mt5",
+        ) from exc
     if layout is None or layout.services_dir is None:
         raise MarketError(
             "unavailable",
@@ -1205,12 +1408,19 @@ def install_bridge_plugin(
             tmp.write_bytes(payload)
             os.replace(tmp, dst)
         except BaseException:
-            tmp.unlink(missing_ok=True)
+            with contextlib.suppress(OSError):
+                tmp.unlink(missing_ok=True)
             raise
+    except PermissionError as exc:
+        raise MarketError(
+            "permission_denied",
+            t("Permission denied installing MetaTrader 5 connection plugin: {err}", err=exc.strerror or str(exc)),
+            source_id="mt5",
+        ) from exc
     except OSError as exc:
         raise MarketError(
             "unavailable",
-            t("Could not install MetaTrader 5 connection plugin: {err}", err=str(exc)),
+            t("Could not install MetaTrader 5 connection plugin: {err}", err=exc.strerror or str(exc)),
             source_id="mt5",
         ) from exc
 
@@ -1401,12 +1611,10 @@ class _BridgeServiceClient:
             }
         return seq
 
-    def _try_read_live_ticks(
-        self, bridge_dir: Path, seq: int, symbols: list[str], hb: HeartbeatSnapshot
-    ) -> dict[str, Any] | None:
-        if not hb.fresh:
-            return None
-        meta = _read_json_retry(bridge_dir / "live_ticks.json")
+    def _validate_live_meta(
+        self, meta: dict[str, Any] | None, seq: int, symbols: list[str], hb: HeartbeatSnapshot
+    ) -> int | None:
+        """Validate ``live_ticks.json`` envelope metadata; return ``updatedAtMs`` if valid, else ``None``."""
         if not meta:
             return None
         if meta.get("sessionId") != self._session_id:
@@ -1417,45 +1625,119 @@ class _BridgeServiceClient:
             return None
         try:
             meta_login = int(meta.get("login") or 0)
-            int(meta["updatedAtMs"])
+            updated_ms = int(meta["updatedAtMs"])
             raw_seq = meta.get("seq")
             meta_seq = int(raw_seq) if raw_seq is not None else -1
         except (KeyError, TypeError, ValueError):
             return None
-        if meta_login != hb.login:
-            return None
-        if meta_seq != seq:
+        if meta_login != hb.login or meta_seq != seq:
             return None
         if meta.get("symbols") != symbols:
             return None
-        bin_path = bridge_dir / "live_ticks.bin"
-        if not bin_path.is_file():
+        return updated_ms
+
+    def _try_read_live_ticks(
+        self, bridge_dir: Path, seq: int, symbols: list[str], hb: HeartbeatSnapshot
+    ) -> dict[str, Any] | None:
+        if not hb.fresh:
             return None
-        try:
-            _kind, arr = read_txb1_file(bin_path, expected_kind=TXB1_KIND_TICKS_QUOTE)
-        except MarketError:
+        json_path = bridge_dir / "live_ticks.json"
+        meta = _read_json_retry(json_path)
+        updated_ms = self._validate_live_meta(meta, seq, symbols, hb)
+        if meta is None or updated_ms is None:
             return None
-        if len(arr) != len(symbols):
-            return None
+
         present = meta.get("present") or []
         lasts = meta.get("last") or []
         vols = meta.get("volume") or []
-        ticks_out: dict[str, Any] = {}
-        for idx, sym in enumerate(symbols):
-            is_present = bool(present[idx]) if idx < len(present) else (int(arr["time_msc"][idx]) > 0)
-            if not is_present:
-                ticks_out[sym] = None
-            else:
-                ticks_out[sym] = {
-                    "time_msc": int(arr["time_msc"][idx]),
-                    "bid": float(arr["bid"][idx]),
-                    "ask": float(arr["ask"][idx]),
-                    "last": float(lasts[idx]) if idx < len(lasts) else 0.0,
-                    "volume": float(vols[idx]) if idx < len(vols) else 0.0,
-                    "flags": int(arr["flags"][idx]),
-                }
-        connected = bool(meta.get("connected", hb.connected)) and hb.connected
-        return {"ticks": ticks_out, "connected": connected}
+
+        # Single-file atomic fast path (new TALYXBridge.ex5 embeds timeMsc/bid/ask/flags in live_ticks.json).
+        time_mscs = meta.get("timeMsc")
+        bids = meta.get("bid")
+        asks = meta.get("ask")
+        flags_arr = meta.get("flags")
+        if (
+            isinstance(time_mscs, list)
+            and isinstance(bids, list)
+            and isinstance(asks, list)
+            and isinstance(flags_arr, list)
+            and len(time_mscs) == len(symbols)
+            and len(bids) == len(symbols)
+            and len(asks) == len(symbols)
+            and len(flags_arr) == len(symbols)
+        ):
+            ticks_out: dict[str, Any] = {}
+            try:
+                for idx, sym in enumerate(symbols):
+                    msc_val = int(time_mscs[idx])
+                    is_present = bool(present[idx]) if idx < len(present) else (msc_val > 0)
+                    if not is_present:
+                        ticks_out[sym] = None
+                    else:
+                        ticks_out[sym] = {
+                            "time_msc": msc_val,
+                            "bid": float(bids[idx]),
+                            "ask": float(asks[idx]),
+                            "last": float(lasts[idx]) if idx < len(lasts) else 0.0,
+                            "volume": float(vols[idx]) if idx < len(vols) else 0.0,
+                            "flags": int(flags_arr[idx]),
+                        }
+            except (TypeError, ValueError):
+                return None
+            connected = bool(meta.get("connected", hb.connected)) and hb.connected
+            return {"ticks": ticks_out, "connected": connected}
+
+        # Legacy dual-file fallback (older TALYXBridge.ex5): re-verify bin mtime/size and JSON updatedAtMs
+        # before and after reading live_ticks.bin to eliminate cross-file torn reads.
+        bin_path = bridge_dir / "live_ticks.bin"
+        for attempt in range(3):
+            if attempt > 0:
+                meta = _read_json_retry(json_path)
+                updated_ms = self._validate_live_meta(meta, seq, symbols, hb)
+                if meta is None or updated_ms is None:
+                    return None
+                present = meta.get("present") or []
+                lasts = meta.get("last") or []
+                vols = meta.get("volume") or []
+            try:
+                st_before = bin_path.stat()
+            except OSError:
+                return None
+            try:
+                _kind, arr = read_txb1_file(bin_path, expected_kind=TXB1_KIND_TICKS_QUOTE)
+            except MarketError:
+                return None
+            if len(arr) != len(symbols):
+                return None
+            try:
+                st_after = bin_path.stat()
+            except OSError:
+                return None
+            meta_after = _read_json_retry(json_path)
+            updated_after = self._validate_live_meta(meta_after, seq, symbols, hb)
+            if (
+                st_before.st_mtime_ns == st_after.st_mtime_ns
+                and st_before.st_size == st_after.st_size
+                and updated_after == updated_ms
+            ):
+                ticks_out = {}
+                for idx, sym in enumerate(symbols):
+                    is_present = bool(present[idx]) if idx < len(present) else (int(arr["time_msc"][idx]) > 0)
+                    if not is_present:
+                        ticks_out[sym] = None
+                    else:
+                        ticks_out[sym] = {
+                            "time_msc": int(arr["time_msc"][idx]),
+                            "bid": float(arr["bid"][idx]),
+                            "ask": float(arr["ask"][idx]),
+                            "last": float(lasts[idx]) if idx < len(lasts) else 0.0,
+                            "volume": float(vols[idx]) if idx < len(vols) else 0.0,
+                            "flags": int(arr["flags"][idx]),
+                        }
+                connected = bool(meta.get("connected", hb.connected)) and hb.connected
+                return {"ticks": ticks_out, "connected": connected}
+            time.sleep(0.002)
+        return None
 
     async def _send_rpc(
         self,

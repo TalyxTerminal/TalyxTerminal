@@ -298,7 +298,12 @@ async def settings(operation: str, args: dict, workspace: str | None):
         return None
     if operation in {"credential", "delete_credential"}:
         reference = args["reference"]
-        old = await ctx.platform.secret(reference)
+        try:
+            old = await ctx.platform.secret(reference)
+        except ContractError as exc:
+            if exc.code != "secret_store_failed":
+                raise
+            old = None
         new = args["value"] if operation == "credential" else None
         if old != new:
             await ctx.platform.set_secret(reference, new)
@@ -487,7 +492,11 @@ async def configure(input: SettingsInput, call: Call) -> OperationResult | Resul
         return {"result": {"scope": op.scope, "saved": True}}
     if name == "read":
         for account in [*value["connections"], value["search"]]:
-            account["credential"] = {"configured": account["credential"]["configured"]}
+            cred = account["credential"]
+            account["credential"] = {
+                "configured": cred["configured"],
+                **({"locked": True} if cred.get("locked") else {}),
+            }
     return await public_result(value)
 
 

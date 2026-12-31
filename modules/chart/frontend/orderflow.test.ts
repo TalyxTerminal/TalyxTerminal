@@ -67,7 +67,7 @@ import {
 } from "./chart/EventMarks";
 import { buildLadderRows, computeDomLevelsForHeight } from "./rail/DomPanel";
 import { formatConditionSourceLabel } from "./panel/conditions";
-import { initialLayout, parseTarget } from "./module";
+import { parseTarget, resolveInitialPanel } from "./module";
 import { DEFAULT_FAVORITES, store, switchSymbol, toggleChartLock, watchWorkspace, type ChartEntry, type Layout } from "./store";
 import { ChartFeed } from "./feed";
 import type { ChartDocument, ChartState, Watchlist } from "./wire";
@@ -736,7 +736,7 @@ describe("Chart order flow & v0.3.0 rework frontend", () => {
     await new Promise(resolve => setTimeout(resolve, 10));
     expect(committedTo).toEqual(["c1"]);
 
-    // P2-5: initialLayout remaps lockedCharts keys when adopting copied-workspace chart IDs
+    // P2-5: resolveInitialPanel remaps lockedCharts keys when adopting copied-workspace chart IDs
     const adoptCtx = {
       initialState: {
         version: 1,
@@ -760,9 +760,12 @@ describe("Chart order flow & v0.3.0 rework frontend", () => {
         websocket: vi.fn(() => ({ binaryType: "", addEventListener: vi.fn(), close: vi.fn() })),
       },
     } as unknown as ModuleContext;
-    const adopted = await initialLayout(adoptCtx);
-    expect(adopted.charts).toEqual(["copy-1", "copy-2"]);
-    expect(adopted.lockedCharts).toEqual({ "copy-2": true });
+    const adoptedResult = await resolveInitialPanel(adoptCtx);
+    expect(adoptedResult.kind).toBe("layout");
+    if (adoptedResult.kind === "layout") {
+      expect(adoptedResult.layout.charts).toEqual(["copy-1", "copy-2"]);
+      expect(adoptedResult.layout.lockedCharts).toEqual({ "copy-2": true });
+    }
 
     expect(parseTarget("instrument:vi2_abc/1h@2026-10-30;basis=mark")).toEqual({
       instrumentId: "vi2_abc",

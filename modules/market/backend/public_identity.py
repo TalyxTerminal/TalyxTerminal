@@ -141,9 +141,11 @@ class PublicIdentity:
                     text, at=request.get("at"), environment=request.get("environment", "production")
                 )
             except MarketError as error:
-                if error.code not in ("ambiguous", "not_found"):
+                if error.code in ("ambiguous", "not_found"):
+                    return {"status": error.code, "symbol": text, **(error.details or {})}
+                if error.code == "invalid_input":
                     raise
-                return {"status": error.code, "symbol": text, **(error.details or {})}
+                return {"status": "unavailable", "symbol": text, "problem": error.problem()}
         identifier = record["instrumentId"]
         moved = text.startswith(("vi1_", "vi2_")) and text != identifier
         match = {

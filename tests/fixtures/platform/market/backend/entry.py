@@ -169,6 +169,16 @@ async def quotes(input: Json, call: Call) -> Json:
     return {"items": []}
 
 
+@module.action("read_source", effects=["read"])
+async def read_source(input: Json, call: Call) -> Json:
+    """Report the fixture venue as an enabled, working data source."""
+    view = input.get("view", "list")
+    source_ref = {"sourceId": "okx", "name": "OKX", "origin": "official"}
+    if view == "selection":
+        return {"selection": [{"market": "Crypto", "kind": "bars", "timeframes": None, "source": source_ref}], "nextCursor": None}
+    return {"sources": [{"source": source_ref, "state": "working", "enabled": True}], "nextCursor": None}
+
+
 @module.action(effects=["read"])
 async def subscribers(input: Empty, call: Call) -> Json:
     """How many session streams are open in this process."""

@@ -1,7 +1,7 @@
 import { t } from "../i18n";
 import { useEffect, useRef, useState, type MouseEvent, type ReactNode } from "react";
 import {
-  TxButton, TxContextMenu, TxIcon, TxIconButton, TxInput, TxMenu, TxSearch, type TxMenuItem,
+  TxButton, TxContextMenu, TxIcon, TxIconButton, TxInput, TxMenu, TxSearch, isImeComposing, type TxMenuItem,
 } from "@talyx/sdk";
 import { DragEdge, useDragWidth } from "../chat/resize";
 import { Avatar, GroupAvatar, type Dot } from "./Avatar";
@@ -119,7 +119,7 @@ export function BotSidebar({
     const picture = entry.kind === "bot" ? <Avatar look={entry.bot.look} state={entry.bot.state} dot={dotOf(entry)} /> : <GroupAvatar looks={looks(entry.group.members)} dot={dotOf(entry)} />;
     if (renaming === value.id) return <div key={value.id} className="bot-entry bot-renaming">{picture}
       <TxInput autoFocus defaultValue={value.name} aria-label={t("Name")} className="bot-rename"
-        onBlur={event => rename(value.id, event.target.value)} onKeyDown={event => { if (event.key === "Enter") rename(value.id, event.currentTarget.value); if (event.key === "Escape") setRenaming(null); }} />
+        onBlur={event => rename(value.id, event.target.value)} onKeyDown={event => { if (isImeComposing(event)) return; if (event.key === "Enter") rename(value.id, event.currentTarget.value); if (event.key === "Escape") setRenaming(null); }} />
     </div>;
     return <div key={value.id} className="bot-entry">
       <TxButton variant="row" className="bot-row" aria-current={value.id === current || undefined} data-unread={value.unread || undefined}
@@ -182,7 +182,7 @@ export function BotSidebar({
               {renaming === `section:${section}`
                 ? <TxInput autoFocus defaultValue={section} aria-label={t("Section name")} className="bot-section-rename"
                   onBlur={event => renameSection(section, event.target.value)}
-                  onKeyDown={event => { if (event.key === "Enter") renameSection(section, event.currentTarget.value); if (event.key === "Escape") setRenaming(null); }} />
+                  onKeyDown={event => { if (isImeComposing(event)) return; if (event.key === "Enter") renameSection(section, event.currentTarget.value); if (event.key === "Escape") setRenaming(null); }} />
                 : <div className="bot-section-head">
                   <TxButton variant="row" size="sm" className="bot-section-toggle" aria-expanded={!isFolded}
                     onClick={() => setFolded(all => isFolded ? all.filter(item => item !== section) : [...all, section])}>

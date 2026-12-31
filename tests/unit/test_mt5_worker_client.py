@@ -160,6 +160,7 @@ for line in sys.stdin:
     asyncio.run(scenario())
 
 
+@pytest.mark.skipif(sys.platform != "win32", reason="Windows MT5 terminal64.exe /portable launch plan")
 def test_launch_plan_portable_detection_matches_worker(tmp_path: Path, monkeypatch):
     """Non-C standard install with default Config/ folder must NOT be forced into /portable."""
     class _FakeMarket:

@@ -19,13 +19,15 @@ import contextlib
 import importlib.metadata
 import importlib.util
 import json
+import logging
 import os
 import platform
 import shutil
+import struct
 import subprocess
 import sys
 import time
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Sequence
 from functools import cache
 from pathlib import Path
 from typing import Any
@@ -40,15 +42,37 @@ from talyx_sdk.uv import uv_environment
 from ..native.ml_runtime import LIBOMP_PATH_ENV
 from .packages import normalized, requirement_key
 
+LOG = logging.getLogger(__name__)
 OPTIONAL_ML_PACKAGES: tuple[str, ...] = ("xgboost", "catboost")
 SETTINGS_SECTION_ID = "quant.optional_packages"
 LOCK_PATH = Path(__file__).resolve().parent / "ml_extras_lock.json"
 INSTALL_TIMEOUT = 900.0
 VERIFY_TIMEOUT = 60.0
+_XCODE_SELECT_BIN = "/usr/bin/xcode-select"
+_INSTALL_NAME_TOOL_BIN = "/usr/bin/install_name_tool"
+_CODESIGN_BIN = "/usr/bin/codesign"
+_BARE_LIBOMP_INSTALL_NAME = "libomp.dylib"
+
+_FAT_MAGIC_32 = 0xCAFEBABE
+_FAT_MAGIC_64 = 0xCAFEBABF
+_THIN_MAGICS: dict[int, tuple[str, int]] = {
+    0xFEEDFACE: (">", 28),  # MH_MAGIC (32-bit big-endian)
+    0xCEFAEDFE: ("<", 28),  # MH_CIGAM (32-bit little-endian)
+    0xFEEDFACF: (">", 32),  # MH_MAGIC_64 (64-bit big-endian)
+    0xCFFAEDFE: ("<", 32),  # MH_CIGAM_64 (64-bit little-endian)
+}
+_DYLIB_LOAD_COMMANDS = frozenset({
+    0x0000000C,  # LC_LOAD_DYLIB
+    0x80000018,  # LC_LOAD_WEAK_DYLIB
+    0x8000001F,  # LC_REEXPORT_DYLIB
+    0x00000020,  # LC_LAZY_LOAD_DYLIB
+    0x80000023,  # LC_LOAD_UPWARD_DYLIB
+})
 
 _VERIFY_SCRIPT = """
 import ctypes
 import importlib
+import importlib.util
 import json
 import os
 import sys
@@ -80,7 +104,230 @@ for import_name in import_names:
         raise RuntimeError(
             f"Imported module {import_name!r} resolved outside staging directory {staging}: {resolved}"
         )
+if sys.platform == "darwin" and "xgboost" in import_names and importlib.util.find_spec("sklearn") is not None:
+    importlib.import_module("sklearn")
 """.strip()
+
+
+def _parse_macho_thin_slice(data: memoryview, slice_offset: int, slice_size: int) -> list[str]:
+    """Parse dylib load commands from one thin Mach-O slice using pure Python ``struct``."""
+    slice_end = slice_offset + slice_size
+    if slice_offset < 0 or slice_size < 28 or slice_end > len(data):
+        raise ValueError("Mach-O slice is out of bounds or truncated")
+    magic_be = struct.unpack_from(">I", data, slice_offset)[0]
+    spec = _THIN_MAGICS.get(magic_be)
+    if spec is None:
+        raise ValueError(f"Unsupported Mach-O slice magic: 0x{magic_be:08x}")
+    endian, header_size = spec
+    if slice_size < header_size:
+        raise ValueError("Truncated Mach-O header")
+    _magic, _cputype, _cpusubtype, _filetype, ncmds, sizeofcmds, _flags = struct.unpack_from(
+        f"{endian}7I", data, slice_offset
+    )
+    cmds_start = slice_offset + header_size
+    cmds_end = min(cmds_start + sizeofcmds, slice_end)
+    cursor = cmds_start
+    deps: list[str] = []
+    for _ in range(ncmds):
+        if cursor + 8 > cmds_end:
+            break
+        cmd, cmdsize = struct.unpack_from(f"{endian}II", data, cursor)
+        if cmdsize < 8 or cursor + cmdsize > cmds_end:
+            break
+        if cmd in _DYLIB_LOAD_COMMANDS and cmdsize >= 24:
+            name_offset = struct.unpack_from(f"{endian}I", data, cursor + 8)[0]
+            if 24 <= name_offset < cmdsize:
+                raw_bytes = bytes(data[cursor + name_offset : cursor + cmdsize])
+                dep = raw_bytes.split(b"\x00", 1)[0].decode("utf-8", errors="replace").strip()
+                if dep and dep not in deps:
+                    deps.append(dep)
+        cursor += cmdsize
+    return deps
+
+
+def parse_macho_load_dylibs(path: Path) -> list[str]:
+    """Read ``LC_LOAD_DYLIB`` dependencies directly from a thin or fat Mach-O file (zero subprocesses)."""
+    raw = Path(path).read_bytes()
+    if len(raw) < 8:
+        raise ValueError(f"Not a Mach-O binary (too small): {path}")
+    view = memoryview(raw)
+    magic_be = struct.unpack_from(">I", view, 0)[0]
+    if magic_be in (_FAT_MAGIC_32, _FAT_MAGIC_64):
+        nfat_arch = struct.unpack_from(">I", view, 4)[0]
+        if nfat_arch == 0 or nfat_arch > 64:
+            raise ValueError(f"Invalid Mach-O fat header slice count: {nfat_arch}")
+        entry_size = 20 if magic_be == _FAT_MAGIC_32 else 32
+        if 8 + nfat_arch * entry_size > len(view):
+            raise ValueError("Truncated Mach-O fat header")
+        deps: list[str] = []
+        for idx in range(nfat_arch):
+            entry_pos = 8 + idx * entry_size
+            if magic_be == _FAT_MAGIC_32:
+                _cpu, _sub, offset, size, _align = struct.unpack_from(">5I", view, entry_pos)
+            else:
+                _cpu, _sub, offset, size, _align, _res = struct.unpack_from(">2I2Q2I", view, entry_pos)
+            for dep in _parse_macho_thin_slice(view, int(offset), int(size)):
+                if dep not in deps:
+                    deps.append(dep)
+        return deps
+    return _parse_macho_thin_slice(view, 0, len(view))
+
+
+def _filter_external_libomp_deps(
+    deps: Sequence[str],
+    *,
+    bundled_libomp: str | None = None,
+) -> list[str]:
+    """Return external/absolute ``libomp*.dylib`` load paths that must be rewritten to bare ``libomp.dylib``."""
+    bundled_norm = os.path.normpath(bundled_libomp) if bundled_libomp else None
+    found: list[str] = []
+    for raw_dep in deps:
+        dep = raw_dep.strip()
+        if not dep or dep.startswith(("@loader_path", "@rpath", "@executable_path")):
+            continue
+        if "/" not in dep and "\\" not in dep:
+            continue
+        name = Path(dep).name.lower()
+        if not (name.startswith("libomp") and name.endswith(".dylib")):
+            continue
+        if bundled_norm and os.path.normpath(dep) == bundled_norm:
+            continue
+        if dep not in found:
+            found.append(dep)
+    return found
+
+
+def _default_macho_cmd(args: Sequence[str]) -> tuple[int, str, str]:
+    try:
+        proc = subprocess.run(
+            list(args),
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            timeout=15,
+            check=False,
+        )
+        return int(proc.returncode), proc.stdout or "", proc.stderr or ""
+    except (OSError, subprocess.SubprocessError) as exc:
+        return 1, "", str(exc)
+
+
+def _default_tool_executable(path: str) -> bool:
+    return os.path.isfile(path) and os.access(path, os.X_OK)
+
+
+def _has_macos_clt(
+    *,
+    run_cmd: Callable[[Sequence[str]], tuple[int, str, str]],
+    has_tool: Callable[[str], bool],
+) -> bool:
+    """Return True only when Xcode Command Line Tools are installed (never triggers the macOS CLT popup)."""
+    if not has_tool(_XCODE_SELECT_BIN):
+        return False
+    rc, stdout, _stderr = run_cmd([_XCODE_SELECT_BIN, "-p"])
+    return rc == 0 and bool(stdout.strip())
+
+
+def reconcile_macos_xgboost_libomp(
+    staging_site: Path,
+    *,
+    bundled_libomp: str | None = None,
+    run_cmd: Callable[[Sequence[str]], tuple[int, str, str]] | None = None,
+    tool_exists: Callable[[str], bool] | None = None,
+) -> dict[str, Any]:
+    """Rewrite hardcoded external/Homebrew ``libomp.dylib`` references in staged macOS ``libxgboost.dylib``.
+
+    - Parses Mach-O ``LC_LOAD_DYLIB`` directly in Python (zero subprocesses; never triggers the macOS
+      ``/usr/bin/otool`` Xcode CLT prompt).
+    - Always rewrites external absolute ``libomp*.dylib`` load commands (e.g. ``/opt/homebrew/.../libomp.dylib``,
+      ``/usr/local/.../libomp.dylib``) to bare ``libomp.dylib`` whenever Xcode Command Line Tools are available,
+      regardless of whether Homebrew ``libomp`` is currently present on disk (so installing Homebrew later or
+      upgrading ``TALYX.app`` never breaks persistent user ``ml-extras``).
+    - Only invokes ``/usr/bin/install_name_tool`` and ``/usr/bin/codesign`` when ``/usr/bin/xcode-select -p``
+      succeeds (rc == 0), avoiding macOS CLT installer popups on Macs without CLT.
+    """
+    candidates = [staging_site / "xgboost" / "lib" / "libxgboost.dylib"]
+    dylib = next((p for p in candidates if p.is_file()), None)
+    if dylib is None:
+        dylib = next((p for p in staging_site.rglob("libxgboost.dylib") if p.is_file()), None)
+    if dylib is None:
+        return {"openmpStrategy": "default"}
+
+    libomp = (os.environ.get(LIBOMP_PATH_ENV, "") if bundled_libomp is None else bundled_libomp).strip()
+    if not libomp or not Path(libomp).is_file():
+        # Unpackaged dev runs without a bundled libomp.dylib must keep the wheel's original
+        # OpenMP path (e.g. Homebrew) because dyld does not search /opt/homebrew for bare names.
+        return {"openmpStrategy": "default"}
+
+    try:
+        dylib_deps = parse_macho_load_dylibs(dylib)
+    except (OSError, ValueError) as exc:
+        LOG.warning(
+            "macOS XGBoost Mach-O header inspection failed for %s (%s); keeping default OpenMP preload.",
+            dylib.name,
+            exc,
+        )
+        return {"openmpStrategy": "default"}
+
+    conflicts = _filter_external_libomp_deps(
+        dylib_deps,
+        bundled_libomp=libomp,
+    )
+    if not conflicts:
+        return {"openmpStrategy": "default"}
+
+    runner = run_cmd or _default_macho_cmd
+    has_tool = tool_exists or _default_tool_executable
+    can_rewrite = (
+        has_tool(_INSTALL_NAME_TOOL_BIN)
+        and has_tool(_CODESIGN_BIN)
+        and _has_macos_clt(run_cmd=runner, has_tool=has_tool)
+    )
+    if can_rewrite:
+        rewrite_ok = True
+        for dep in conflicts:
+            chg_rc, chg_out, chg_err = runner(
+                [_INSTALL_NAME_TOOL_BIN, "-change", dep, _BARE_LIBOMP_INSTALL_NAME, str(dylib)]
+            )
+            if chg_rc != 0:
+                LOG.warning(
+                    "install_name_tool failed to rewrite %s in %s (%s); keeping default OpenMP preload.",
+                    dep,
+                    dylib.name,
+                    (chg_err or chg_out).strip()[:300] or f"exit {chg_rc}",
+                )
+                rewrite_ok = False
+                break
+        if rewrite_ok:
+            sign_rc, sign_out, sign_err = runner([_CODESIGN_BIN, "--force", "--sign", "-", str(dylib)])
+            if sign_rc == 0:
+                LOG.info(
+                    "Rewrote %s OpenMP dependency %s -> %s and ad-hoc re-signed.",
+                    dylib.name,
+                    ", ".join(conflicts),
+                    _BARE_LIBOMP_INSTALL_NAME,
+                )
+                return {
+                    "openmpStrategy": "rewritten",
+                    "rewrittenFrom": conflicts,
+                    "rewrittenTo": _BARE_LIBOMP_INSTALL_NAME,
+                }
+            LOG.warning(
+                "codesign ad-hoc re-sign failed for %s (%s); keeping default OpenMP preload.",
+                dylib.name,
+                (sign_err or sign_out).strip()[:300] or f"exit {sign_rc}",
+            )
+    else:
+        LOG.warning(
+            "Detected external OpenMP dependency (%s) in %s, but Xcode Command Line Tools "
+            "(%s / %s) are unavailable; keeping default bundled OpenMP preload.",
+            ", ".join(conflicts),
+            dylib.name,
+            _INSTALL_NAME_TOOL_BIN,
+            _CODESIGN_BIN,
+        )
+
+    return {"openmpStrategy": "default"}
 
 
 @cache
@@ -582,7 +829,11 @@ class MlExtrasManager:
                 t("Could not install {name}: {detail}", name=spec["displayName"], detail=detail[-800:] or f"exit code {rc}"),
             )
 
-    async def _default_verify(self, spec: dict[str, Any], staging_site: Path) -> None:
+    async def _default_verify(
+        self,
+        spec: dict[str, Any],
+        staging_site: Path,
+    ) -> None:
         import_names = _verify_imports(spec)
         for import_name in import_names:
             if not ((staging_site / import_name).exists() or (staging_site / f"{import_name}.py").exists()):
@@ -697,6 +948,10 @@ class MlExtrasManager:
                 else:
                     await self._default_install(spec, plat, staging_site, req_file)
 
+                openmp_meta: dict[str, Any] = {}
+                if self.platform_tag.startswith("macosx") and pkg_id == "xgboost":
+                    openmp_meta = await asyncio.to_thread(reconcile_macos_xgboost_libomp, staging_site)
+
                 self._report_progress(
                     pkg_id,
                     "verifying",
@@ -733,6 +988,7 @@ class MlExtrasManager:
                     "wheels": plat["wheels"],
                     "installedBytes": installed_bytes,
                     "installedAt": int(time.time() * 1000),
+                    **openmp_meta,
                 }
                 write_json_atomic(staging_dir / "manifest.json", manifest_payload, sort_keys=True)
                 target_dir = self.package_dir(pkg_id)

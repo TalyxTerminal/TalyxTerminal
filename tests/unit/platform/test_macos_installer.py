@@ -224,7 +224,7 @@ def test_compute_lightgbm_rpath_and_sanitize_posix_venv(tmp_path: Path, monkeypa
     # sanitize_posix_venv omits `home = ...` (no CWD-relative home), ensures include-system-site-packages = false,
     # rewrites absolute .venv/bin symlinks to relative paths, and strips build-dir direct_url.json.
     (resources / ".venv/pyvenv.cfg").write_text(
-        "home = /Users/runner/build/python/bin\n"
+        "home = /Users/example/build/python/bin\n"
         "implementation = CPython\n"
         "version_info = 3.13.14\n"
         "relocatable = true\n",
@@ -418,11 +418,13 @@ def test_ad_hoc_sign_runs_xattr_first_and_signs_inside_out_without_deep(tmp_path
 
 
 def test_fallback_public_bundle_scan_runner_exemption_and_strict_rejections(tmp_path: Path, monkeypatch):
+    runner_home = Path("/srv/ci-home/runner")
+    runner_str = runner_home.as_posix()
     monkeypatch.setattr(build_macos.socket, "gethostname", lambda: "mac-ci-host.local")
-    monkeypatch.setattr(build_macos.Path, "home", classmethod(lambda cls: Path("/Users/runner")))
+    monkeypatch.setattr(build_macos.Path, "home", classmethod(lambda cls: runner_home))
 
-    # Build a synthetic Electron archive containing `/Users/runner` inside its upstream binary.
-    electron_bin = b"ELECTRON-BINARY /Users/runner/src/electron"
+    # Build a synthetic Electron archive containing the generic `runner` home path inside its upstream binary.
+    electron_bin = f"ELECTRON-BINARY {runner_str}/src/electron".encode()
     electron_zip = tmp_path / "electron-v35.7.5-darwin-arm64.zip"
     base_plist = plistlib.dumps({"CFBundleName": "Electron", "CFBundleExecutable": "Electron"}, fmt=plistlib.FMT_XML)
     with zipfile.ZipFile(electron_zip, "w") as zf:
@@ -442,8 +444,8 @@ def test_fallback_public_bundle_scan_runner_exemption_and_strict_rejections(tmp_
     )
     resources = app_bundle / "Contents/Resources"
 
-    # Pinned libomp.dylib containing `/Users/runner`
-    libomp_bytes = b"LIBOMP /Users/runner/build"
+    # Pinned libomp.dylib containing the generic `runner` home path
+    libomp_bytes = f"LIBOMP {runner_str}/build".encode()
     lic_bytes = b"Apache License v2.0\n"
     (resources / "lib").mkdir(parents=True, exist_ok=True)
     (resources / "lib/libomp.dylib").write_bytes(libomp_bytes)
@@ -451,15 +453,15 @@ def test_fallback_public_bundle_scan_runner_exemption_and_strict_rejections(tmp_
     monkeypatch.setattr(build_macos, "LIBOMP_DYLIB_HASH", hashlib.sha256(libomp_bytes).hexdigest())
     monkeypatch.setattr(build_macos, "LIBOMP_LICENSE_HASH", hashlib.sha256(lic_bytes).hexdigest())
 
-    # Byte-verified managed Python binary containing `/Users/runner`
+    # Byte-verified managed Python binary containing the generic `runner` home path
     managed_py = tmp_path / "managed_py"
-    py_bytes = b"PYTHON /Users/runner/python-build"
+    py_bytes = f"PYTHON {runner_str}/python-build".encode()
     (managed_py / "bin").mkdir(parents=True)
     (managed_py / "bin/python3.13").write_bytes(py_bytes)
     (resources / "python/bin").mkdir(parents=True)
     (resources / "python/bin/python3.13").write_bytes(py_bytes)
 
-    # RECORD-verified wheel file in .venv containing `/Users/runner`
+    # RECORD-verified wheel file in .venv containing the generic `runner` home path
     (resources / "uv.lock").write_text(
         'version = 1\n[[package]]\nname = "demo-wheel"\nversion = "1.0.0"\nsource = { registry = "https://pypi.org/simple" }\n',
         encoding="utf-8",
@@ -468,13 +470,13 @@ def test_fallback_public_bundle_scan_runner_exemption_and_strict_rejections(tmp_
     dist = site / "demo_wheel-1.0.0.dist-info"
     dist.mkdir(parents=True)
     wheel_so = site / "demo_wheel.so"
-    wheel_bytes = b"WHEEL /Users/runner/wheel-build"
+    wheel_bytes = f"WHEEL {runner_str}/wheel-build".encode()
     wheel_so.write_bytes(wheel_bytes)
     rec_digest = base64.urlsafe_b64encode(hashlib.sha256(wheel_bytes).digest()).rstrip(b"=").decode("ascii")
     (dist / "METADATA").write_text("Name: demo-wheel\nVersion: 1.0.0\n", encoding="utf-8")
     (dist / "RECORD").write_text(f"demo_wheel.so,sha256={rec_digest},{len(wheel_bytes)}\n", encoding="utf-8")
 
-    # 1. Clean bundle with ONLY upstream `/Users/runner` hits passes with 0 findings!
+    # 1. Clean bundle with ONLY upstream `runner` home hits passes with 0 findings!
     assert (
         build_macos._fallback_public_bundle_scan(
             app_bundle,
@@ -488,10 +490,10 @@ def test_fallback_public_bundle_scan_runner_exemption_and_strict_rejections(tmp_
         == []
     )
 
-    # 2. TALYX-owned file containing `/Users/runner` MUST fail.
+    # 2. TALYX-owned file containing `runner` home path MUST fail.
     talyx_file = resources / "host/leaked.py"
     talyx_file.parent.mkdir(parents=True, exist_ok=True)
-    talyx_file.write_text('PATH = "/Users/runner/secret"\n', encoding="utf-8")
+    talyx_file.write_text(f'PATH = "{runner_str}/secret"\n', encoding="utf-8")
     findings_talyx = build_macos._fallback_public_bundle_scan(
         app_bundle,
         resources,
@@ -504,11 +506,11 @@ def test_fallback_public_bundle_scan_runner_exemption_and_strict_rejections(tmp_
     assert any("host/leaked.py" in f for f in findings_talyx)
     talyx_file.unlink()
 
-    # 3. Symlink containing `/Users/runner` MUST fail (symlinks are never exempted).
+    # 3. Symlink containing `runner` home path MUST fail (symlinks are never exempted).
     links = _SymlinkFixture(monkeypatch)
     bad_link = resources / ".venv/bin/python_bad"
     bad_link.parent.mkdir(parents=True, exist_ok=True)
-    links.make("/Users/runner/python/bin/python3.13", bad_link)
+    links.make(f"{runner_str}/python/bin/python3.13", bad_link)
     findings_link = build_macos._fallback_public_bundle_scan(
         app_bundle,
         resources,
@@ -522,7 +524,7 @@ def test_fallback_public_bundle_scan_runner_exemption_and_strict_rejections(tmp_
     bad_link.unlink()
 
     # 4. `work` path or hostname inside ANY file (even a verified upstream file!) MUST fail.
-    leaked_work_bytes = f"PYTHON /Users/runner {work.resolve()}".encode()
+    leaked_work_bytes = f"PYTHON {runner_str} {work.resolve()}".encode()
     (managed_py / "bin/python3.13").write_bytes(leaked_work_bytes)
     (resources / "python/bin/python3.13").write_bytes(leaked_work_bytes)
     findings_work = build_macos._fallback_public_bundle_scan(
@@ -562,3 +564,49 @@ def test_extract_libomp_from_tarball_verifies_all_hashes(tmp_path: Path, monkeyp
     monkeypatch.setattr(build_macos, "LIBOMP_DYLIB_HASH", "0" * 64)
     with pytest.raises(ValueError, match="libomp.dylib SHA-256 mismatch"):
         build_macos.extract_libomp_from_tarball(tbz, tmp_path / "lib2")
+
+
+def test_create_dmg_retries_resource_busy_and_converts_to_ulmo(tmp_path: Path, monkeypatch):
+    app_bundle = tmp_path / "TALYX.app"
+    app_bundle.mkdir()
+    work = tmp_path / "work"
+    work.mkdir()
+    out_dmg = tmp_path / "out" / "TALYX-macOS-arm64.dmg"
+
+    calls: list[list[str]] = []
+    create_attempts = {"count": 0}
+    sleeps: list[float] = []
+
+    def fake_run(*args, **kwargs):
+        cmd = [str(a) for a in args]
+        calls.append(cmd)
+        if cmd[0] == "/usr/bin/ditto":
+            Path(cmd[2]).mkdir(parents=True, exist_ok=True)
+        elif cmd[:2] == ["hdiutil", "convert"]:
+            out_idx = cmd.index("-o") + 1
+            Path(cmd[out_idx]).write_bytes(b"ULMO-DMG")
+
+    def fake_subprocess_run(cmd, **kwargs):
+        calls.append([str(a) for a in cmd])
+        create_attempts["count"] += 1
+        if create_attempts["count"] == 1:
+            return build_macos.subprocess.CompletedProcess(
+                cmd, 1, stdout="", stderr="hdiutil: create failed - Resource busy\n"
+            )
+        Path(cmd[-1]).write_bytes(b"UDRW-DMG")
+        return build_macos.subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+
+    monkeypatch.setattr(build_macos, "run", fake_run)
+    monkeypatch.setattr(build_macos.subprocess, "run", fake_subprocess_run)
+    monkeypatch.setattr(build_macos.os, "symlink", lambda src, dst: Path(dst).write_text(str(src), encoding="utf-8"))
+    monkeypatch.setattr(build_macos.time, "sleep", lambda sec: sleeps.append(sec))
+
+    result = build_macos.create_dmg(app_bundle, out_dmg, work)
+    assert result == out_dmg
+    assert out_dmg.read_bytes() == b"ULMO-DMG"
+    assert create_attempts["count"] == 2
+    assert sleeps == [5]
+    convert_calls = [c for c in calls if c[:2] == ["hdiutil", "convert"]]
+    assert len(convert_calls) == 1
+    assert "-format" in convert_calls[0] and "ULMO" in convert_calls[0]
+    assert not (work / f".{out_dmg.name}.rw.dmg").exists()

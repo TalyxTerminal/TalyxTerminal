@@ -18,10 +18,7 @@ from __future__ import annotations
 
 import asyncio
 import math
-import os
 import re
-import ssl
-import sys
 import time
 from datetime import UTC, date, datetime, timedelta
 from decimal import Decimal
@@ -29,6 +26,7 @@ from typing import Any
 
 import numpy as np
 from talyx_sdk.i18n import t
+from talyx_sdk.network import create_system_ssl_context
 
 from .. import calendars
 from ..common import NS, MarketError
@@ -62,14 +60,10 @@ _EMPTY_MARKERS = frozenset({"", "-", "--", "---", "----", "N/A", "NA", "NULL", "
 def twse_ssl_context() -> Any:
     """Per-source TLS context factory for ``twse`` (TWCA root/AIA chain).
 
-    Uses ``truststore.SSLContext`` on Windows/macOS when ``SSL_CERT_FILE`` is not set,
-    falling back to aiohttp's default TLS verification otherwise.
+    Delegates to ``talyx_sdk.network.create_system_ssl_context`` with Windows truststore opt-in
+    so TWSE/TPEx TWCA chains verify cleanly while keeping ``SSL_CERT_FILE`` respected.
     """
-    if os.environ.get("SSL_CERT_FILE") or sys.platform not in ("win32", "darwin"):
-        return True
-    import truststore
-
-    return truststore.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+    return create_system_ssl_context(use_truststore_on_windows=True)
 
 
 def clean_text(raw: Any) -> str:

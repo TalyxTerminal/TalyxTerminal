@@ -678,11 +678,11 @@ class SeriesRenderer:
         self, plan: FetchPlan, pointer: dict | None, extra: bars.Columns | None, subminute: bool
     ) -> list:
         spans = list(pointer["spans"]) if pointer else []
-        if not subminute:
-            return spans
         if pointer and pointer.get("provisionalSpans"):
             for p_lo, p_hi, p_kind in pointer["provisionalSpans"]:
                 spans = Spans.add(spans, int(p_lo), int(p_hi), p_kind)
+        if not subminute:
+            return spans
         sessions = getattr(self.market, "sessions", None)
         if sessions is not None:
             for l_lo, l_hi in sessions.live_covered_spans(plan.key):
@@ -822,6 +822,9 @@ class SeriesRenderer:
         layers = self.planner.layers(plan, now)
         reach = layers.reach() if layers is not None else [(0, 2**62)]
         held = sorted(spans + [[a, b, "unavailable"] for a, b, _retry, _problem in unavailable])
+        if pointer and pointer.get("provisionalSpans"):
+            for p_lo, p_hi, p_kind in pointer["provisionalSpans"]:
+                held = Spans.add(held, int(p_lo), int(p_hi), p_kind)
         if plan.kind == "liquidations" and plan.series is not None and plan.series.timeframe is not None:
             uncovered = liquidation_synthesis.uncovered_periodic_liq_spans(
                 self.market, plan.instrument, plan.series.timeframe, start, min(end, now), plan.key.environment

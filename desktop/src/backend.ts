@@ -22,6 +22,37 @@ export interface HostLaunchConfig {
   platform?: NodeJS.Platform;
   env?: NodeJS.ProcessEnv;
   nodeExecutable?: string;
+  existsSync?: (candidate: string) => boolean;
+}
+
+/** Resolve the Node-capable Electron executable for language servers.
+ *  On packaged macOS, prefer the LSUIElement `TALYX Helper` binary so spawning a language server
+ *  with `ELECTRON_RUN_AS_NODE=1` never triggers a second Dock icon. */
+export function resolveNodeExecutable(opts: {
+  packaged: boolean;
+  platform?: NodeJS.Platform;
+  execPath?: string;
+  existsSync?: (candidate: string) => boolean;
+}): string {
+  const platform = opts.platform ?? process.platform;
+  const execPath = opts.execPath ?? process.execPath;
+  if (opts.packaged && platform === "darwin") {
+    const exists = opts.existsSync ?? fs.existsSync;
+    const normalized = execPath.replaceAll("\\", "/");
+    const macOsDir = path.posix.dirname(normalized);
+    const contentsDir = path.posix.dirname(macOsDir);
+    const appName = path.posix.basename(normalized) || "TALYX";
+    const candidates = [
+      path.posix.join(contentsDir, "Frameworks", `${appName} Helper.app`, "Contents", "MacOS", `${appName} Helper`),
+      path.posix.join(contentsDir, "Frameworks", "TALYX Helper.app", "Contents", "MacOS", "TALYX Helper"),
+    ];
+    for (const candidate of candidates) {
+      if (exists(candidate)) {
+        return candidate;
+      }
+    }
+  }
+  return execPath;
 }
 
 export function pythonExecutable(installRoot: string, platform: NodeJS.Platform = process.platform): string {
@@ -253,6 +284,10 @@ export function buildHostEnv(config: HostLaunchConfig): NodeJS.ProcessEnv {
   const baseEnv: NodeJS.ProcessEnv = { ...(config.env ?? process.env) };
   // Never leak ELECTRON_RUN_AS_NODE into Python children; language server opts in via TALYX_NODE_RUN_AS_NODE.
   delete baseEnv.ELECTRON_RUN_AS_NODE;
+  if (platform === "darwin") {
+    // Keep Host update mode aligned with Electron's macOS capability (command mode until signed DMG handoff exists).
+    delete baseEnv.TALYX_MAC_IN_APP_UPDATE;
+  }
 
   const venvRoot = path.join(config.installRoot, ".venv");
   const binDir = venvBinDir(config.installRoot, platform);
@@ -264,11 +299,18 @@ export function buildHostEnv(config: HostLaunchConfig): NodeJS.ProcessEnv {
     ? path.join(config.dataRoot, "runtime", "python")
     : (baseEnv.UV_PYTHON_INSTALL_DIR || path.join(config.dataRoot, "runtime", "python"));
 
+  const resolvedNodeExecutable = resolveNodeExecutable({
+    packaged: config.packaged,
+    platform,
+    execPath: config.nodeExecutable ?? process.execPath,
+    existsSync: config.existsSync,
+  });
+
   const env: NodeJS.ProcessEnv = {
     ...baseEnv,
     TALYX_DATA_DIR: config.dataRoot,
     TALYX_UI_URL: config.uiUrl,
-    TALYX_NODE_EXECUTABLE: config.nodeExecutable ?? process.execPath,
+    TALYX_NODE_EXECUTABLE: resolvedNodeExecutable,
     TALYX_NODE_RUN_AS_NODE: "1",
     UV_PROJECT_ENVIRONMENT: venvRoot,
     UV_CACHE_DIR: uvCache,
@@ -590,4 +632,30 @@ export async function spawnDevFrontend(opts: {
     throw error;
   }
   return { child, uiUrl };
+}
+
+export const NORMAL_QUIT_HOST_TIMEOUT_MS = 90_000;
+export const OS_SHUTDOWN_HOST_TIMEOUT_MS = 8_000;
+
+/**
+ * Electron `before-quit` policy:
+ * - While an orderly `shutdownPromise` is running (stopping Host/dev server before `app.exit`), keep preventing
+ *   default quit so Electron never aborts Host teardown prematurely.
+ * - Before quit begins, prevent default and initiate `requestExit`.
+ */
+export function handleBeforeQuitEvent(
+  event: { preventDefault(): void },
+  state: { quitting: boolean; shutdownInProgress: boolean },
+  onRequestExit: () => void,
+): "prevented_shutdown" | "started_exit" | "allowed" {
+  if (state.shutdownInProgress) {
+    event.preventDefault();
+    return "prevented_shutdown";
+  }
+  if (state.quitting) {
+    return "allowed";
+  }
+  event.preventDefault();
+  onRequestExit();
+  return "started_exit";
 }

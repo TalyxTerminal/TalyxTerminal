@@ -3,6 +3,8 @@ the panel's private routes and streams, and copying a workspace. The contract is
 from __future__ import annotations
 
 import asyncio
+import atexit
+import contextlib
 import logging
 from collections.abc import AsyncIterator
 from pathlib import Path
@@ -36,6 +38,25 @@ Answer = dict[str, Any]
 _LOG = logging.getLogger(__name__)
 _OPTIONAL_DEP_ERRORS = frozenset({"unknown_capability", "unavailable", "not_found", "source_disabled", "source_uninstalled"})
 _developer_watch_names: set[str] = set()
+_atexit_registered = False
+
+
+def _close_sound_player_atexit() -> None:
+    target = app
+    if target is not None and getattr(target, "sound_player", None) is not None:
+        with contextlib.suppress(Exception):
+            target.sound_player.close()
+
+
+async def _shutdown_app() -> None:
+    global app
+    target = app
+    if target is None:
+        return
+    with contextlib.suppress(Exception):
+        await target.close()
+    if app is target:
+        app = None
 
 
 async def _upgrade_v2_research_layers(ctx: Context) -> None:
@@ -120,7 +141,7 @@ async def alert_fired(params: m.AlertFilter, call: Call, cursor=None) -> AsyncIt
 
 @module.on_start
 async def start(ctx: Context) -> None:
-    global app
+    global app, _atexit_registered
     directories = await ctx.platform.storage()
     app = ChartApp(
         ctx,
@@ -128,6 +149,9 @@ async def start(ctx: Context) -> None:
         Path(directories["userDir"]) / "indicators",
         Path(directories["userDir"]) / "module-files" / "chart" / "sounds",
     )
+    if not _atexit_registered:
+        atexit.register(_close_sound_player_atexit)
+        _atexit_registered = True
     app.warm()  # the Pine worker pool and the catalog, before the frontend asks
     await migration.start_migration(app)
     # subscribed before the open workspaces are listed, so one opening in between is not missed
@@ -198,11 +222,23 @@ async def _follow_modules(changes) -> None:
 
 async def _follow_workspaces(changes) -> None:
     """Alerts watch while their workspace is open; a closed workspace's charts go back to their saved revisions."""
-    async for change in changes:
-        if change["kind"] == "opened":
-            app.workspace_opened(change["workspaceId"])
-        elif change["kind"] == "closed":
-            app.workspace_closed(change["workspaceId"])
+    try:
+        async for change in changes:
+            if app is None:
+                return
+            if change["kind"] == "opened":
+                app.workspace_opened(change["workspaceId"])
+            elif change["kind"] == "closed":
+                app.workspace_closed(change["workspaceId"])
+    except ContractError as err:
+        if err.code == "unavailable":
+            await _shutdown_app()
+            return
+        raise
+    except asyncio.CancelledError:
+        raise
+    else:
+        await _shutdown_app()
 
 
 async def _follow_settings(changes) -> None:
@@ -268,12 +304,13 @@ async def read_data(input: m.ReadDataInput, call: Call) -> Answer:
     "delete": {"effects": ["delete"], "target": "operation.chartId"},
     "undo": {"effects": ["write"], "target": "operation.chartId"},
     "redo": {"effects": ["write"], "target": "operation.chartId"},
-}}, errors=["not_found", "invalid_input", "conflict", "too_large"],
+}}, errors=["not_found", "invalid_input", "conflict", "too_large", "unavailable"],
                examples=[{"operation": {"op": "create", "symbol": "AAPL", "timeframe": "1d", "indicators": [{"name": "sma", "params": {"period": 200}}, {"name": "rsi", "params": {"period": 14}}]}},
                          {"operation": {"op": "edit", "chartId": "chart-1a2b", "baseRevision": 7, "changes": [{"kind": "indicator", "name": "ema", "params": {"period": 50}}]}}])
 async def write_chart(input: m.WriteChartInput, call: Call) -> m.ChartChangeResult:
     """op=create makes a new chart {symbol, timeframe, chartType?, priceBasis?, adjustment?, indicators [{name, params, source?}]}
     (oscillators and external derived metrics get their own pane; external metrics use source="derived" and name="<provider>:<key>") and returns chartId, revision and openTarget; show it with platform.panels.open_target.
+    When symbol and layers are omitted, create resolves from a healthy workspace watchlist instrument, or fails with invalid_input asking for symbol.
     op=edit applies changes at baseRevision (adding or changing selection, chart_type, indicator, drawing, comparison, layer); edits/removals/undo/redo on sync="layout" drawings automatically mirror to peer charts in the same layout.
     op=remove deletes indicators, drawings, comparisons or layers by id at baseRevision.
     op=delete deletes a chart document and closes its slot in mounted panels.
@@ -295,8 +332,9 @@ async def manage_panel(input: m.ManagePanelInput, call: Call) -> m.PanelLayoutSt
                examples=[{"chartId": "chart-1a2b", "op": "goto_time", "at": "2026-01-15T12:00:00Z"}])
 async def navigate_chart(input: m.NavigateChartInput, call: Call) -> m.NavigateChartResult:
     """Navigate an open chart's viewport: goto_time {at} centers on a timestamp (ISO-8601 or epoch ms), goto_range
-    {from, to?} zooms a time range, jump_latest anchors to the newest bar, reset_view resets spacing and auto-scale,
-    and set_auto_scale {autoScale} toggles price auto-scale. Returns the resulting visible range."""
+    {from, to?} loads and zooms a time range (capped at 50,000 bars, reporting clampedReason if clamped), jump_latest
+    anchors to the newest bar, reset_view resets spacing and auto-scale, and set_auto_scale {autoScale} toggles price
+    auto-scale. Returns the resulting visible range."""
     return await actions.navigate_chart(app, _value(input), call)
 
 

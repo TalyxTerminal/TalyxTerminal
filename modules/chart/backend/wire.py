@@ -103,11 +103,16 @@ class ChartAdoption(Model):
     """Each named chart → the chart of this workspace that stands for it (itself, or its copy)."""
 
 
+class ColdStartResult(Model):
+    """Result of resolving a blank Chart panel's startup state via Market public contracts."""
+    instrument: dict | None = None
+
+
 class ChartCreate(Model):
     """A new chart on ``instrumentId`` (Market's default series for it on ``timeframe``, read from
     the import set ``importId`` when given: the import is part of the series), or a copy of
-    ``copyOf`` (another chart of this workspace) when given. Without an instrument: OKX BTC/USDT
-    spot."""
+    ``copyOf`` (another chart of this workspace) when given. Without an instrument: resolves from
+    a healthy workspace watchlist instrument, or fails with ``invalid_input``."""
     instrumentId: str | None = None
     timeframe: str | None = None
     priceBasis: Literal["last", "mark", "index"] | None = None
@@ -173,13 +178,15 @@ class VisibleRange(Model):
 class BackfillResult(Model):
     """``reachedStart``: Market has nothing older. ``limitReached``: always False on sliding windows.
     ``hasMoreAfter``: newer bars exist after this historical window. ``reattached``: forward slide
-    smoothly re-attached to live updates."""
+    smoothly re-attached to live updates. ``clampedReason``: set when a requested ``[to, end]`` range
+    exceeded ``MAX_WINDOW`` and was clamped."""
     loaded: int
     reachedStart: bool
     limitReached: bool = False
     hasMoreAfter: bool = False
     reattached: bool = False
     historyNotice: str | None = None
+    clampedReason: str | None = None
 
 
 class JumpLatestResult(Model):
@@ -575,6 +582,7 @@ ROUTES = {
     "/layers/history": (LayerHistory, dict),
     "/layers/markers": (LayerMarkersRequest, LayerMarkersResult),
     "/charts/adopt": (ChartAdopt, ChartAdoption),
+    "/charts/cold-start": (Empty, ColdStartResult),
     "/charts/create": (ChartCreate, ChartState),
     "/charts/commit": (ChartCommit, ChartMutationState),
     "/charts/undo": (ChartStep, ChartMutationState),

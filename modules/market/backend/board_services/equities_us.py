@@ -6,9 +6,12 @@ import logging
 import re
 from typing import Any
 
+from talyx_sdk.i18n import t
+
 from ..common import MarketError
 from ..routing import in_worker
 from ..sp500_constituents import SP500_CANONICAL_TICKERS, sp500_gics_sector
+from .cache import SoftDegraded
 from .common import _build_map_groups, _opt_float, _to_yahoo_symbol
 from .constants import EASTMONEY_CLIST_URL
 from .parsers import parse_eastmoney_stock_clist
@@ -66,22 +69,43 @@ class UsEquitiesService:
         if not b._source_enabled(src_id) or not b._can_refresh(target_url):
             return False
 
-        async def _fetch() -> None:
+        async def _fetch() -> SoftDegraded | None:
             if use_custom_clist:
                 await self._fetch_custom_clist()
-                return
+                return None
             raw_rows, nasdaq_err = await self._fetch_nasdaq_raw_rows()
             is_closed = not b._market_is_open("us")
             parsed_all = await in_worker(self._parse_nasdaq_rows, raw_rows, is_closed)
-            if len(parsed_all) < 50:
+            from_nasdaq = len(parsed_all) >= 50
+            if not from_nasdaq:
                 parsed_all.extend(await self._sp500_spark_fallback(parsed_all, is_closed, force=force))
             if parsed_all:
+                degraded_reason = (
+                    None
+                    if from_nasdaq
+                    else t("Nasdaq screener unavailable; showing S&P 500 sample ({n} stocks)", n=len(parsed_all))
+                )
                 # Commit Nasdaq/fallback snapshot immediately so cold-start treemap is ready even if Yahoo overlay is slow.
-                self._store_us_snapshot(parsed_all)
+                self._store_us_snapshot(
+                    parsed_all,
+                    is_full=from_nasdaq,
+                    degraded_reason=degraded_reason,
+                )
                 await self._overlay_yahoo_spark(parsed_all, force=force)
-                self._store_us_snapshot(parsed_all)
-            elif nasdaq_err is not None:
+                self._store_us_snapshot(
+                    parsed_all,
+                    is_full=from_nasdaq,
+                    degraded_reason=degraded_reason,
+                )
+                if not from_nasdaq:
+                    return SoftDegraded(
+                        nasdaq_err
+                        or MarketError("source_unavailable", degraded_reason or "", source_id="nasdaq_screener")
+                    )
+                return None
+            if nasdaq_err is not None:
                 raise nasdaq_err
+            return None
 
         return await b._run_refresh("us_top", ttl_seconds, _fetch, wait=wait, force=force, timeout=timeout)
 
@@ -182,7 +206,44 @@ class UsEquitiesService:
             for r in (b._us_all_snapshot or ())
             if r.get("cap") is not None and float(r["cap"]) > 0
         }
-        return await in_worker(self._merge_sp500_rows, existing_codes, prev_caps, is_closed)
+        extra_rows = await in_worker(self._merge_sp500_rows, existing_codes, prev_caps, is_closed)
+        await self._enrich_us_turnover_via_tencent(extra_rows)
+        return extra_rows
+
+    async def _enrich_us_turnover_via_tencent(self, rows: list[dict[str, Any]]) -> None:
+        """Enrich US fallback rows lacking volume/turnover via Tencent US quotes (``qt.gtimg.cn/q=usAAPL,...``)."""
+        b = self.board
+        if not rows or not b._source_enabled("tencent") or not b._can_refresh(b.tencent_quote_url):
+            return
+        need = [
+            r for r in rows
+            if (r.get("turnover") is None or float(r["turnover"]) <= 0)
+            or (r.get("volume") is None or float(r["volume"]) <= 0)
+        ]
+        if not need:
+            return
+        tc_map = await b._fetch_tencent_batch([("US", str(r["code"])) for r in need], chunk_size=200, concurrency=6)
+        if not tc_map:
+            return
+        for row_u in need:
+            q = tc_map.get(str(row_u["code"]))
+            if not q:
+                continue
+            vol = _opt_float(q.get("volume"))
+            to = _opt_float(q.get("turnover"))
+            px = _opt_float(row_u.get("last")) or _opt_float(q.get("last") or q.get("price"))
+            if row_u.get("last") is None and px is not None and px > 0:
+                row_u["last"] = round(px, 2)
+            if row_u.get("prev") is None and _opt_float(q.get("prevClose")) is not None:
+                row_u["prev"] = round(float(q["prevClose"]), 2)
+            if row_u.get("pct") is None and _opt_float(q.get("changePct")) is not None:
+                row_u["pct"] = round(float(q["changePct"]), 2)
+            if vol is not None and vol > 0 and (row_u.get("volume") is None or float(row_u["volume"]) <= 0):
+                row_u["volume"] = vol
+            if to is not None and to > 0:
+                row_u["turnover"] = to
+            elif vol is not None and vol > 0 and px is not None and px > 0:
+                row_u["turnover"] = vol * px
 
     def _merge_sp500_rows(
         self, existing_codes: set[str], prev_caps: dict[str, float], is_closed: bool
@@ -277,13 +338,27 @@ class UsEquitiesService:
                 row_u["volume"] = float(sp["volume"])
                 row_u["turnover"] = float(sp["volume"]) * row_u["last"]
 
-    def _store_us_snapshot(self, parsed_all: list[dict[str, Any]]) -> None:
+    def _store_us_snapshot(
+        self,
+        parsed_all: list[dict[str, Any]],
+        *,
+        is_full: bool = True,
+        degraded_reason: str | None = None,
+    ) -> None:
         b = self.board
         pcts = [r["pct"] for r in parsed_all if r.get("pct") is not None]
         to_vals = [float(r["turnover"]) for r in parsed_all if r.get("turnover") is not None and float(r["turnover"]) > 0]
         if pcts:
             b._us_breadth_pcts = pcts
             b._us_breadth_turnover = sum(to_vals) if to_vals else None
+        else:
+            b._us_breadth_pcts = []
+            b._us_breadth_turnover = None
+        b._us_breadth_meta = {
+            "scope": "full" if is_full else "sample",
+            "sampleSize": len(pcts),
+            "degradedReason": degraded_reason,
+        }
         b._us_all_snapshot = parsed_all
         b._us_top_snapshot = parsed_all[:600]
 

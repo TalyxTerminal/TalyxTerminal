@@ -15,6 +15,16 @@ from ..network import localize_error
 logger = logging.getLogger(__name__)
 
 
+class SoftDegraded:
+    """Returned by a ``run_refresh`` coroutine when fallback data succeeded with a soft-degraded error."""
+
+    __slots__ = ("error", "update_refreshed_at")
+
+    def __init__(self, error: BaseException, *, update_refreshed_at: bool = True) -> None:
+        self.error = error
+        self.update_refreshed_at = update_refreshed_at
+
+
 def _refresh_error_types() -> tuple[type[BaseException], ...]:
     import ccxt
 
@@ -164,15 +174,20 @@ class SingleflightCache:
 
         async def _runner() -> None:
             try:
-                await coro_factory()
+                outcome = await coro_factory()
             except _refresh_error_types() as exc:
                 # NEVER update refreshed_at on error so retries work immediately.
                 self.record_error(key, exc)
                 logger.debug("Board refresh %s failed: %s", key, exc)
             else:
-                self.refreshed_at[key] = time.monotonic()
-                self.errors.pop(key, None)
-                self.error_objs.pop(key, None)
+                if isinstance(outcome, SoftDegraded):
+                    if outcome.update_refreshed_at:
+                        self.refreshed_at[key] = time.monotonic()
+                    self.record_error(key, outcome.error)
+                else:
+                    self.refreshed_at[key] = time.monotonic()
+                    self.errors.pop(key, None)
+                    self.error_objs.pop(key, None)
             finally:
                 if self.tasks.get(key) is asyncio.current_task():
                     self.tasks.pop(key, None)

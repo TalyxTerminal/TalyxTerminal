@@ -349,7 +349,7 @@ describe("Shell browser widgets: Panel ErrorBoundary, TxSplit, DeclaredSettings,
     import React from "react";
     import { createRoot } from "react-dom/client";
     import { TxRoot } from "@talyx/sdk";
-    import { ExternalAiSection, PlatformControls, openPlatformSettings } from "/src/shell/PlatformControls.tsx";
+    import { ExternalAiSection, PlatformControls, PlatformSettingsDialog, openPlatformSettings } from "/src/shell/PlatformControls.tsx";
 
     let sessions = [
       {
@@ -448,6 +448,7 @@ describe("Shell browser widgets: Panel ErrorBoundary, TxSplit, DeclaredSettings,
         null,
         React.createElement(ExternalAiSection),
         React.createElement(PlatformControls),
+        React.createElement(PlatformSettingsDialog),
       ),
     );
   </script>`;
@@ -457,7 +458,7 @@ describe("Shell browser widgets: Panel ErrorBoundary, TxSplit, DeclaredSettings,
     import { createRoot } from "react-dom/client";
     import { TxRoot } from "@talyx/sdk";
     import { ExternalSignalsSection } from "/src/shell/ExternalSignalsSettings.tsx";
-    import { PlatformControls, openPlatformSettings } from "/src/shell/PlatformControls.tsx";
+    import { PlatformControls, PlatformSettingsDialog, openPlatformSettings } from "/src/shell/PlatformControls.tsx";
 
     let seqCounter = 41;
     let secretVersion = 1;
@@ -661,6 +662,7 @@ describe("Shell browser widgets: Panel ErrorBoundary, TxSplit, DeclaredSettings,
         null,
         React.createElement(ExternalSignalsSection, { workspaceId: scope, onSwitchToGlobal: () => setScope("global") }),
         React.createElement(PlatformControls),
+        React.createElement(PlatformSettingsDialog),
       );
     }
     createRoot(document.getElementById("root")).render(React.createElement(Harness));

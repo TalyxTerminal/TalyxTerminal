@@ -33,6 +33,8 @@ const DATA_FILE_FILTERS = [
     Preview reads only a small head sample so large files return in milliseconds; nothing is written until Import. */
 export function ImportDialog({ onClose, onImported }: { onClose: () => void; onImported: () => void }) {
   const ctx = usePanelContext();
+  const [pickerUnsupported, setPickerUnsupported] = useState(false);
+  const canPick = Boolean(ctx.platform?.files?.canPickPath && ctx.platform?.files?.pickPath) && !pickerUnsupported;
   const [targetPath, setTargetPath] = useState("");
   const [kind, setKind] = useState<ImportKind>("");
   const [timeframe, setTimeframe] = useState("");
@@ -76,7 +78,7 @@ export function ImportDialog({ onClose, onImported }: { onClose: () => void; onI
 
   const browse = (mode: "file" | "folder") => {
     const pickPath = ctx.platform?.files?.pickPath;
-    if (!pickPath) { setPickerHint(t("File picker is unavailable in browser mode; enter a path directly.")); return; }
+    if (!canPick || !pickPath) { setPickerHint(t("File picker is unavailable in browser mode; enter a path directly.")); return; }
     setPickerHint(null);
     void pickPath({
       mode,
@@ -89,8 +91,12 @@ export function ImportDialog({ onClose, onImported }: { onClose: () => void; onI
         runScan(picked, {});
       })
       .catch(err => {
-        if (isUnsupportedPickerError(err)) setPickerHint(t("File picker is unavailable in browser mode; enter a path directly."));
-        else setProblem(errorText(err));
+        if (isUnsupportedPickerError(err)) {
+          setPickerUnsupported(true);
+          setPickerHint(t("File picker is unavailable in browser mode; enter a path directly."));
+        } else {
+          setProblem(errorText(err));
+        }
       });
   };
 
@@ -128,6 +134,7 @@ export function ImportDialog({ onClose, onImported }: { onClose: () => void; onI
       {!done && (
         <ImportPathBar
           targetPath={targetPath} busy={busy} scanning={busy && files === null} pickerHint={pickerHint}
+          canPick={canPick}
           showOptions={showOptions} hasCustomOptions={hasCustomOptions}
           onToggleOptions={() => setShowOptions(prev => !prev)}
           onPathChange={val => { setTargetPath(val); resetPreview(); setColumnOverrides({}); setShowMapper(false); }}

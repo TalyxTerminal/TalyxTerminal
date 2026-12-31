@@ -2,6 +2,7 @@
    exactly one price value to change; the press takes the pointer (captured) so the engine neither pans nor scrolls, the
    line follows the pointer, and the release hands the new price to the chart's owner. Esc, a lost pointer or a cancelled
    press puts the line back. A drawing tool being armed owns the pointer instead: alert editing is off then. */
+import { isImeComposing } from "@talyx/sdk";
 import type { AlertLine } from "./alertLines";
 
 /** How near an alert line's own y the pointer grabs it. */
@@ -209,7 +210,7 @@ export class AlertLineDrag {
 
   /** Esc while dragging puts the line back where it was (the drawing tool's Esc then still works). */
   private readonly key = (event: KeyboardEvent) => {
-    if (event.key !== "Escape" || !this.drag) return;
+    if (isImeComposing(event) || event.key !== "Escape" || !this.drag) return;
     event.stopImmediatePropagation(); event.preventDefault();
     this.end("cancel");
   };

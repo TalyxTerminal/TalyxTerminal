@@ -21,6 +21,8 @@ from .routing import in_worker
 
 DISCOVERY_MEMORY = 600.0
 CATALOG_REFRESH_NS = 24 * 3600 * 10**9
+CATALOG_FAILED_RETRY_NS = 15 * 60 * 10**9
+CATALOG_DEGRADED_RETRY_NS = 60 * 60 * 10**9
 
 
 def _cursor(value: dict) -> str:
@@ -98,15 +100,55 @@ class Instruments:
             found.append((winner, market, family))
         return sorted(set(found))
 
+    @staticmethod
+    def _catalog_needs_retry(state: dict | None, *, force: bool = False) -> bool:
+        if state is None:
+            return True
+        if force:
+            return state["state"] != "ready" or str(state.get("revision") or "").startswith("fallback:")
+        now = now_ns()
+        loaded_at = int(state.get("loadedAt") or 0)
+        if state["state"] == "loading":
+            return True
+        if state["state"] == "failed":
+            return (now - loaded_at) >= CATALOG_FAILED_RETRY_NS
+        if state["state"] == "ready":
+            if str(state.get("revision") or "").startswith("fallback:"):
+                return (now - loaded_at) >= CATALOG_DEGRADED_RETRY_NS
+            return not loaded_at or (now - loaded_at) >= CATALOG_REFRESH_NS
+        return True
+
     def start_loading(self, *, force: bool = False) -> None:
         states = {(c["venue"], c["family"]): c for c in self.identity.catalogs()}
         for source_id, venue, family in self.directories():
             state = states.get((venue, family))
-            fresh = state and state["state"] == "ready" and state["loadedAt"] and \
-                now_ns() - state["loadedAt"] < CATALOG_REFRESH_NS
+            is_fallback = bool(state and str(state.get("revision") or "").startswith("fallback:"))
+            fresh = (
+                state
+                and state["state"] == "ready"
+                and not is_fallback
+                and state["loadedAt"]
+                and now_ns() - state["loadedAt"] < CATALOG_REFRESH_NS
+            )
             if fresh and not force:
                 continue
             self.load(source_id, venue, family)
+
+    def retry_failed_catalogs(self, *, force: bool = False) -> list[asyncio.Task]:
+        """Retry catalogs stuck in ``failed`` (or SEC fallback) after cooldown or on network route switch."""
+        states = {(c["venue"], c["family"]): c for c in self.identity.catalogs()}
+        tasks: list[asyncio.Task] = []
+        for source_id, venue, family in self.directories():
+            state = states.get((venue, family))
+            if state is None:
+                continue
+            is_failed = state["state"] == "failed"
+            is_fallback = state["state"] == "ready" and str(state.get("revision") or "").startswith("fallback:")
+            if not (is_failed or is_fallback):
+                continue
+            if self._catalog_needs_retry(state, force=force):
+                tasks.append(self.load(source_id, venue, family))
+        return tasks
 
     def load(self, source_id: str, venue: str, family: str) -> asyncio.Task:
         key = (source_id, venue, family)
@@ -128,7 +170,10 @@ class Instruments:
                 self._first_pages[(source_id, venue, family)].set()
                 if cursor is None:
                     break
-            await in_worker(self.identity.catalog_state, venue, family, "ready", revision=str(now_ns()))
+            source_entry = self.market.registry.entries.get(source_id)
+            degraded = bool(source_entry and getattr(source_entry.source, "last_catalog_degraded", False))
+            rev = f"fallback:{now_ns()}" if degraded else str(now_ns())
+            await in_worker(self.identity.catalog_state, venue, family, "ready", revision=rev)
             await self.market.after_catalog(source_id, venue, family)
         except MarketError as exc:
             await in_worker(self.identity.catalog_state, venue, family, "failed", exc.problem())
@@ -349,7 +394,7 @@ class Instruments:
                 await self.load(source_id, v, family)
 
     async def _ensure_catalog(self, market: str) -> None:
-        """Load a listing market's directory (including cold-start ``mt5:*``) if not yet ready."""
+        """Load a listing market's directory (including cold-start ``mt5:*`` and failed-catalog cooldown retry)."""
         low = market.lower()
         is_mt5 = low.startswith("mt5:")
         states = {(c["venue"].lower(), c["family"]): c for c in self.identity.catalogs()}
@@ -361,6 +406,14 @@ class Instruments:
                 state = states.get((v_low, family))
                 if state is None or state["state"] == "loading":
                     await self.load(source_id, venue, family)
+                elif state["state"] == "failed" and self._catalog_needs_retry(state):
+                    await self.load(source_id, venue, family)
+                elif (
+                    state["state"] == "ready"
+                    and str(state.get("revision") or "").startswith("fallback:")
+                    and self._catalog_needs_retry(state)
+                ):
+                    self.load(source_id, venue, family)
 
     async def resolve(self, value: dict) -> dict:
         text = value["text"].strip()
@@ -445,9 +498,12 @@ class Instruments:
 
     async def _directory_loaded(self, venue: str, *, first_page=False) -> None:
         """A venue's contracts are resolved from its whole directory: a load still running (first
-        start) or never made is awaited."""
+        start), never made, or past failed-catalog cooldown is awaited."""
         state = next((c for c in self.identity.catalogs() if (c["venue"], c["family"]) == (venue, "contracts")), None)
-        if state is None or state["state"] == "loading":
+        needs_load = state is None or state["state"] == "loading" or (
+            state["state"] == "failed" and self._catalog_needs_retry(state)
+        )
+        if needs_load:
             sources = [s for s, v, f in self.directories() if v == venue and f == "contracts"]
             if sources:
                 task = self.load(sources[0], venue, "contracts")

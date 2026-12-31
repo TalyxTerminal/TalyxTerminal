@@ -118,7 +118,7 @@
    ]
   },
   "navigate_chart": {
-   "description": "Navigate an open chart's viewport: goto_time {at} centers on a timestamp (ISO-8601 or epoch ms), goto_range\n{from, to?} zooms a time range, jump_latest anchors to the newest bar, reset_view resets spacing and auto-scale,\nand set_auto_scale {autoScale} toggles price auto-scale. Returns the resulting visible range.",
+   "description": "Navigate an open chart's viewport: goto_time {at} centers on a timestamp (ISO-8601 or epoch ms), goto_range\n{from, to?} loads and zooms a time range (capped at 50,000 bars, reporting clampedReason if clamped), jump_latest\nanchors to the newest bar, reset_view resets spacing and auto-scale, and set_auto_scale {autoScale} toggles price\nauto-scale. Returns the resulting visible range.",
    "effects": [
     "write"
    ],
@@ -438,7 +438,7 @@
    ]
   },
   "write_chart": {
-   "description": "op=create makes a new chart {symbol, timeframe, chartType?, priceBasis?, adjustment?, indicators [{name, params, source?}]}\n(oscillators and external derived metrics get their own pane; external metrics use source=\"derived\" and name=\"<provider>:<key>\") and returns chartId, revision and openTarget; show it with platform.panels.open_target.\nop=edit applies changes at baseRevision (adding or changing selection, chart_type, indicator, drawing, comparison, layer); edits/removals/undo/redo on sync=\"layout\" drawings automatically mirror to peer charts in the same layout.\nop=remove deletes indicators, drawings, comparisons or layers by id at baseRevision.\nop=delete deletes a chart document and closes its slot in mounted panels.\nop=undo / op=redo steps a chart's undo stack. Create also accepts layers:[ResearchLayer|FileRef], importId or copyOf alone.\nFor panel edits pass commands instead of changes (see editing guide).",
+   "description": "op=create makes a new chart {symbol, timeframe, chartType?, priceBasis?, adjustment?, indicators [{name, params, source?}]}\n(oscillators and external derived metrics get their own pane; external metrics use source=\"derived\" and name=\"<provider>:<key>\") and returns chartId, revision and openTarget; show it with platform.panels.open_target.\nWhen symbol and layers are omitted, create resolves from a healthy workspace watchlist instrument, or fails with invalid_input asking for symbol.\nop=edit applies changes at baseRevision (adding or changing selection, chart_type, indicator, drawing, comparison, layer); edits/removals/undo/redo on sync=\"layout\" drawings automatically mirror to peer charts in the same layout.\nop=remove deletes indicators, drawings, comparisons or layers by id at baseRevision.\nop=delete deletes a chart document and closes its slot in mounted panels.\nop=undo / op=redo steps a chart's undo stack. Create also accepts layers:[ResearchLayer|FileRef], importId or copyOf alone.\nFor panel edits pass commands instead of changes (see editing guide).",
    "effects": [
     "write",
     "delete"
@@ -533,7 +533,8 @@
     "not_found",
     "invalid_input",
     "conflict",
-    "too_large"
+    "too_large",
+    "unavailable"
    ]
   },
   "write_indicator": {
@@ -1562,7 +1563,7 @@
   },
   "BackfillResult": {
    "additionalProperties": false,
-   "description": "``reachedStart``: Market has nothing older. ``limitReached``: always False on sliding windows.\n``hasMoreAfter``: newer bars exist after this historical window. ``reattached``: forward slide\nsmoothly re-attached to live updates.",
+   "description": "``reachedStart``: Market has nothing older. ``limitReached``: always False on sliding windows.\n``hasMoreAfter``: newer bars exist after this historical window. ``reattached``: forward slide\nsmoothly re-attached to live updates. ``clampedReason``: set when a requested ``[to, end]`` range\nexceeded ``MAX_WINDOW`` and was clamped.",
    "properties": {
     "loaded": {
      "title": "Loaded",
@@ -1598,6 +1599,18 @@
      ],
      "default": null,
      "title": "Historynotice"
+    },
+    "clampedReason": {
+     "anyOf": [
+      {
+       "type": "string"
+      },
+      {
+       "type": "null"
+      }
+     ],
+     "default": null,
+     "title": "Clampedreason"
     }
    },
    "required": [
@@ -3509,6 +3522,18 @@
      "default": false,
      "title": "Backfilling",
      "type": "boolean"
+    },
+    "clampedReason": {
+     "anyOf": [
+      {
+       "type": "string"
+      },
+      {
+       "type": "null"
+      }
+     ],
+     "default": null,
+     "title": "Clampedreason"
     }
    },
    "required": [

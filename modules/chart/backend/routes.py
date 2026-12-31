@@ -10,6 +10,7 @@ the last one is ``{"end": null}`` or ``{"end": <error>}``.
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import logging
 from collections.abc import AsyncIterator
 
@@ -79,7 +80,14 @@ async def _serve(socket: WebSocket, open_items) -> None:
 
 
 def router(app) -> FastAPI:
-    routes = FastAPI()
+    @contextlib.asynccontextmanager
+    async def lifespan(_app: FastAPI):
+        try:
+            yield
+        finally:
+            await app.close()
+
+    routes = FastAPI(lifespan=lifespan)
     handlers = app.handlers()
     for path, (body_model, response_model) in ROUTES.items():
         handler = handlers[path]

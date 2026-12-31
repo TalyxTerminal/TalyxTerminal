@@ -8,6 +8,7 @@ import {
   TxSearch,
   TxSegmented,
   TxSkeleton,
+  shouldYieldEscapeToOverlayOrInput,
   useTxToast,
   type ModuleContext,
 } from "@talyx/sdk";
@@ -34,6 +35,25 @@ export const FEW_ITEMS = 6;
 
 /** The list's width beside an open item: at least 300, and never so wide that the item has less than 480. */
 export const clampSplit = (total: number, wanted: number) => Math.max(300, Math.min(total - 480, wanted));
+
+const ARROW_GUARD_SELECTOR = '[role="combobox"], [role="tablist"]';
+
+/** Decide whether a window-capture key event should close or navigate the Library detail pane,
+    piercing Shadow DOM roots and yielding to any open overlay, combobox, menu, listbox, or input. */
+export function resolveLibraryKeyAction(
+  event: Pick<KeyboardEvent, "key" | "target" | "defaultPrevented"> & { composedPath?: () => EventTarget[] },
+  options: { open: boolean; rootNode?: Node | null; doc?: ParentNode | null },
+): "close" | "prev" | "next" | null {
+  if (!options.open) return null;
+  if (event.key !== "Escape" && event.key !== "ArrowDown" && event.key !== "ArrowUp") return null;
+  const yieldOptions = {
+    ...(options.doc !== undefined ? { doc: options.doc } : {}),
+    ...(event.key !== "Escape" ? { extraTargetSelector: ARROW_GUARD_SELECTOR } : {}),
+  };
+  if (shouldYieldEscapeToOverlayOrInput(event, options.rootNode, yieldOptions)) return null;
+  if (event.key === "Escape") return "close";
+  return event.key === "ArrowDown" ? "next" : "prev";
+}
 
 /** The passive library's item list, shared by LibraryPage and QuantShell navigation. */
 export function useLibrary(ctx: ModuleContext, api: LibraryApi, query = "") {
@@ -133,21 +153,17 @@ export function LibraryPage({
 
   useEffect(() => {
     const onKey = (event: KeyboardEvent) => {
-      if (document.querySelector("[role=dialog], [data-radix-popper-content-wrapper]")) return;
-      const target = event.target as HTMLElement | null;
-      if (event.key === "Escape" && open && !target?.closest("input")) {
+      const action = resolveLibraryKeyAction(event, { open, rootNode: body.current?.getRootNode() });
+      if (action === "close") {
         select(null);
         setFilled(false);
+        return;
       }
-      if (
-        (event.key === "ArrowDown" || event.key === "ArrowUp")
-        && open
-        && !target?.closest("input, textarea, select, [role=tablist]")
-      ) {
+      if (action === "next" || action === "prev") {
         const ids = rows.map(row => row.itemId);
         if (ids.length > 0) {
           event.preventDefault();
-          select(neighbour(ids, current!, event.key === "ArrowDown" ? 1 : -1));
+          select(neighbour(ids, current!, action === "next" ? 1 : -1));
         }
       }
     };

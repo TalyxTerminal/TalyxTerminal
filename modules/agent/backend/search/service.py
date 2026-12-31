@@ -17,6 +17,7 @@ from talyx_sdk.i18n import t
 from talyx_sdk.network import (
     NetworkConfigurationError,
     await_network_route,
+    create_system_ssl_context,
     proxy_fingerprint,
     system_route,
 )
@@ -197,7 +198,8 @@ class SearchService:
     async def _official_search(self, provider, site, payload, key, proxy):
         endpoint, unit = SEARCH_ENDPOINTS[(provider, site)]
         try:
-            async with httpx.AsyncClient(proxy=proxy, trust_env=False, timeout=30) as client:
+            tls = await asyncio.to_thread(create_system_ssl_context)
+            async with httpx.AsyncClient(proxy=proxy, trust_env=False, verify=tls, timeout=30) as client:
                 async with client.stream("POST", endpoint, headers={"Authorization": "Bearer " + key}, json=payload) as response:
                     if response.status_code in {401, 403}:
                         raise ContractError("credential_invalid", t("The selected search site rejected its configured key"))
@@ -236,7 +238,8 @@ class SearchService:
 
     async def _exa(self, query, objective, proxy):
         try:
-            async with httpx.AsyncClient(proxy=proxy, trust_env=False, timeout=30) as client:
+            tls = await asyncio.to_thread(create_system_ssl_context)
+            async with httpx.AsyncClient(proxy=proxy, trust_env=False, verify=tls, timeout=30) as client:
                 async with streamable_http_client(EXA, http_client=client) as (read, write, _):
                     async with ClientSession(read, write, read_timeout_seconds=timedelta(seconds=25)) as session:
                         await session.initialize()
@@ -273,7 +276,8 @@ class SearchService:
 
     async def _tavily(self, query, objective, key, proxy):
         try:
-            async with httpx.AsyncClient(proxy=proxy, trust_env=False, timeout=30) as client:
+            tls = await asyncio.to_thread(create_system_ssl_context)
+            async with httpx.AsyncClient(proxy=proxy, trust_env=False, verify=tls, timeout=30) as client:
                 response = await client.post(TAVILY, headers={"Authorization": "Bearer " + key},
                     json={"query": query + ("\n" + objective if objective else ""), "max_results": 5,
                           "search_depth": "basic", "include_raw_content": False})

@@ -86,8 +86,15 @@ def research_tools(service, turn, filesystem):
             stdin = (json.dumps(code, ensure_ascii=False) + "\n").encode() + (stdin or b"")
         token = await service.ctx.run_token(workspace, conversation=turn["conversationId"])
         env = {key: os.environ[key] for key in RESEARCH_ENVIRONMENT_VARIABLES if key in os.environ}
-        env.update(TALYX_CALL_URL=token["url"], TALYX_RUN_TOKEN=token["token"],
-                   PYTHONPATH=str(Path(talyx_call.__file__).parent), PYTHONIOENCODING="utf-8")
+        env.update(
+            TALYX_CALL_URL=token["url"],
+            TALYX_RUN_TOKEN=token["token"],
+            PYTHONPATH=str(Path(talyx_call.__file__).parent),
+            PYTHONIOENCODING="utf-8",
+            PYTHONUTF8="1",
+            PYTHONNOUSERSITE="1",
+            MPLBACKEND="Agg",
+        )
         # The complete output stays in the chat's private /.agent/ folder. Only a preview enters the model context.
         outputs = service.root / "files" / turn["conversationId"] / ".agent" / "runs" / token["runId"]
         try:

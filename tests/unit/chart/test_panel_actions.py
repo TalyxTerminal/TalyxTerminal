@@ -112,7 +112,8 @@ def test_public_backfill_export_and_replay_share_the_window(tmp_path, monkeypatc
         monkeypatch.setattr(entry, "app", app)
         chart_id = (await app.create_chart("w1", wire.ChartCreate(instrumentId=BTC["instrumentId"])))["chartId"]
         reader = Reader(await app.chart_stream("w1", chart_id))
-        rows = bars(1020, 3)
+        total = wire.DEFAULT_WINDOW + 20
+        rows = bars(total, 3)
         market.older = rows[:20]
         session = await market.session(BTC["instrumentId"])
         session.replace(rows[20:], has_more_before=True)
@@ -122,7 +123,7 @@ def test_public_backfill_export_and_replay_share_the_window(tmp_path, monkeypatc
             await asyncio.sleep(0.01)
         market.sessions[-1].replace(rows[20:], has_more_before=True)
         assert (await backfill)["loaded"] == 20
-        await reader.until(lambda item: item["type"] == "indicator" and len(item["time"]) == 1020)
+        await reader.until(lambda item: item["type"] == "indicator" and len(item["time"]) == total)
         read = await entry.read_data(models.ReadDataInput(chartId=chart_id, limit=1), AI)
         assert read["window"]["first"] == iso(rows[0]["time"])
 
@@ -138,7 +139,7 @@ def test_public_backfill_export_and_replay_share_the_window(tmp_path, monkeypatc
         path = Path(ref["path"])
         assert path.stat().st_size == ref["bytes"] and hashlib.sha256(path.read_bytes()).hexdigest() == ref["sha256"]
         table = pq.read_table(path)
-        assert result["rows"] == table.num_rows == 1020
+        assert result["rows"] == table.num_rows == total
         assert table.column("time").to_pylist() == [row["time"] for row in rows]
         assert table.column("volume: volume").to_pylist() == [row["volume"] for row in rows]
         await reader.stream.aclose()

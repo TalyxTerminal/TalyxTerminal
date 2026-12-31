@@ -222,7 +222,7 @@ def parse_tencent_quotes(text: str) -> dict[str, dict[str, Any]]:
                 "asOf": as_of,
                 "fieldAsOf": {"price": as_of, **({"bid": as_of} if bid is not None else {}),
                               **({"ask": as_of} if ask is not None else {})},
-                "delayed": False,
+                "delayed": not tcode.lower().startswith(("sh", "sz", "bj")),
             },
         }
     return out

@@ -118,7 +118,8 @@ def test_chart_close_joins_the_watcher_before_releasing_its_subscription(tmp_pat
 
 @pytest.mark.parametrize(("code", "message", "reported"), [
     ("unavailable", "TALYX is closing", False),
-    ("unavailable", "workspace service disconnected", True),
+    ("unavailable", "TALYX 正在关闭", False),
+    ("internal", "workspace service disconnected", True),
     ("permission_denied", "TALYX is closing", True),
 ])
 def test_chart_reports_unexpected_workspace_stream_errors(tmp_path, monkeypatch, caplog, code, message, reported):

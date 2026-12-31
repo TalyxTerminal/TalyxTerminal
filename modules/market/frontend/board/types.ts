@@ -146,6 +146,9 @@ export interface Breadth {
   edges: string[];
   turnover?: number | null;
   turnoverVsYesterday?: number | null;
+  scope?: "full" | "sample";
+  sampleSize?: number;
+  degradedReason?: string | null;
 }
 
 export interface MapStock {

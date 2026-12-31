@@ -98,7 +98,7 @@
 .qx-param-error { border: 0; background: none; padding: 0; color: var(--tx-ember-text); font: inherit; font-size: var(--tx-size-sm); cursor: pointer; text-align: left; }
 .qx-params-tail { margin-left: auto; display: inline-flex; align-items: center; gap: var(--tx-space-3); }
 .qx-params-tail .tx-btn { margin-top: 0; }
-.qx-param-select { width: auto; max-width: 220px; height: 26px; }
+.qx-param-select.tx-select { width: auto; max-width: 220px; height: 26px; }
 .qx-param[data-blocked="true"] { color: var(--tx-text-4); }
 .qx-param-input:disabled { color: var(--tx-text-4); background: var(--tx-clear); }
 .qx-sweep { gap: var(--tx-space-1); }

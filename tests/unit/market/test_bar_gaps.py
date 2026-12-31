@@ -85,6 +85,7 @@ def test_mt5_live_jump_bars_emit_gap_and_catch_up_while_weekend_rollover_stays_c
                         "account": {"server": "Demo", "login": 1, "currency": "USD", "leverage": 100},
                     }
                 if op == "rates_range":
+                    await asyncio.sleep(0.05)
                     s_sec, e_sec = int(params["start"]), int(params["end"])
                     history_calls.append((s_sec, e_sec))
                     rows = []
@@ -329,6 +330,7 @@ def test_mt5_partial_history_does_not_mark_holes_have_and_caps_rechecks_to_none(
                         "account": {"server": "Demo", "login": 1, "currency": "USD", "leverage": 100},
                     }
                 if op == "rates_range":
+                    await asyncio.sleep(0.05)
                     s_sec, e_sec = int(params["start"]), int(params["end"])
                     calls.append((s_sec, e_sec))
                     base_s = t0 // NS

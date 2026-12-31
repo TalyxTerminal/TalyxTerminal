@@ -485,7 +485,19 @@ class OutboundManager:
                 if channel is None:
                     return
                 config = channel["config"]
-                secret = await self._read_secret(channel_id)
+                try:
+                    secret = await self._read_secret(channel_id)
+                except ContractError as exc:
+                    if exc.code != "secret_store_failed":
+                        raise
+                    await self._emit_state(
+                        channel_id,
+                        "error",
+                        exc.message,
+                        "secret_store_failed",
+                        None,
+                    )
+                    return
                 if not self._is_active_task(channel_id):
                     return
                 if config.get("authMode", "none") != "none" and not secret:

@@ -5,6 +5,9 @@ import JsonWorker from "monaco-editor/esm/vs/language/json/json.worker?worker";
 import CssWorker from "monaco-editor/esm/vs/language/css/css.worker?worker";
 import HtmlWorker from "monaco-editor/esm/vs/language/html/html.worker?worker";
 import { tokenValue, watchTheme } from "@talyx/sdk";
+import { attachEditActionBridge } from "./editActionBridge";
+
+export { attachEditActionBridge };
 
 export type Monaco = typeof monaco;
 (self as unknown as { MonacoEnvironment: monaco.Environment }).MonacoEnvironment = { getWorker(_id: string, label: string) {
@@ -71,19 +74,22 @@ export function createEditor(host: HTMLElement, model: monaco.editor.ITextModel,
     fontFamily: tokenValue("--tx-font-mono"), fontSize: parseFloat(tokenValue("--tx-size")), scrollBeyondLastLine: false, tabSize: 4, renderWhitespace: "selection",
     scrollbar: scrollbar(), ...quietRuler });
   editor.addCommand(monaco.KeyMod.CtrlCmd | monaco.KeyCode.KeyS, options.onSave);
+  attachEditActionBridge(host, editor);
   return editor;
 }
 
 /** A plain text input with the editor's look: no minimap, gutter or rulers; it can grow with its text instead of scrolling. */
 export function createTextEditor(host: HTMLElement, model: monaco.editor.ITextModel, options: { readOnly: boolean; autoHeight: boolean; lineNumbers: boolean; wordSuggestions: boolean }) {
   defineTheme();
-  return monaco.editor.create(host, { model, theme: "talyx", automaticLayout: true, readOnly: options.readOnly, minimap: { enabled: false },
+  const editor = monaco.editor.create(host, { model, theme: "talyx", automaticLayout: true, readOnly: options.readOnly, minimap: { enabled: false },
     fontFamily: tokenValue("--tx-font-mono"), fontSize: parseFloat(tokenValue("--tx-size")), scrollBeyondLastLine: false, tabSize: 4, renderWhitespace: "selection",
     lineNumbers: options.lineNumbers ? "on" : "off", lineDecorationsWidth: options.lineNumbers ? 10 : 6, glyphMargin: false, folding: false, overviewRulerLanes: 0,
     hideCursorInOverviewRuler: true, overviewRulerBorder: false, renderLineHighlight: "none", contextmenu: true, fixedOverflowWidgets: true,
     quickSuggestions: false, suggestOnTriggerCharacters: true, wordBasedSuggestions: options.wordSuggestions ? "currentDocument" : "off",
     padding: options.autoHeight ? { top: 6, bottom: 6 } : undefined,
     scrollbar: options.autoHeight ? { ...scrollbar(), vertical: "hidden" } : scrollbar() });
+  attachEditActionBridge(host, editor);
+  return editor;
 }
 
 export function createCompare(host: HTMLElement, original: { name: string; content: string; language: string }, modified: monaco.editor.ITextModel) {

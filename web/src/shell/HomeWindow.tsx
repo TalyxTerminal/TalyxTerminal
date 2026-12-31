@@ -1,4 +1,4 @@
-import { lazy, Suspense, useCallback, useEffect, useState } from "react";
+import { lazy, Suspense, useCallback, useContext, useEffect, useState } from "react";
 import { intlLocale, language, TxIcon, useTxToast, type CommunityOpenTarget } from "@talyx/sdk";
 import { ExperienceShellStyles } from "./ExperienceShellStyles";
 import { HomeStone } from "./HomeStone";
@@ -8,7 +8,7 @@ import { SynthesizedWorkspacePreview } from "./SynthesizedWorkspacePreview";
 import { MigrationReportModal } from "./MigrationReportDialog";
 import { useShellAlerts, type ShellAttention } from "./shellChrome";
 import { SavedWorkspaceDialogs, useSavedWorkspaces, type SavedWorkspace } from "./savedWorkspaces";
-import { workspaceWindowCommand } from "./workspaceWindows";
+import { HomeSurfaceActiveContext, workspaceWindowCommand } from "./workspaceWindows";
 import { moduleLine, moduleName, savedWhen } from "./workspaceSummary";
 import { freshPanel } from "./workspacePersistence";
 import type { WorkspaceState } from "./workspaceChanges";
@@ -155,6 +155,7 @@ function readSavedScreen(): Screen {
 
 /** The home window: Home, all workspaces and Community. Each open workspace is a frame beside it (workspaceWindows). */
 export function HomeWindow() {
+  const surfaceActive = useContext(HomeSurfaceActiveContext);
   const toast = useTxToast();
   const say = useCallback((title: string, failed = false) => toast({ title, tone: failed ? "failed" : "info" }), [toast]);
   const [screen, setScreen] = useState<Screen>(readSavedScreen);
@@ -210,7 +211,7 @@ export function HomeWindow() {
     if (target === "community") goCommunity();
   };
 
-  return <div data-screen={screen} id="talyx-layout-manager-candidate">
+  return <div data-screen={screen} id={surfaceActive ? "talyx-layout-manager-candidate" : undefined}>
     <ExperienceShellStyles />
     <div className="product">
       <ShellHomeBar active={screen === "manager" ? "workspace" : screen} attention={alerts.faults} settingsAlert={alerts.settings}
@@ -219,7 +220,9 @@ export function HomeWindow() {
         onClose={() => { setRenaming(null); setDeleting(null); }}
         onRenamed={() => { say(t("Workspace renamed.")); void catalog.refresh(); }}
         onDeleted={() => { say(t("Workspace deleted.")); void catalog.refresh(); }} />
-      <MigrationReportModal onOpenCommunity={id => openCommunity(id)} />
+      <MigrationReportModal onOpenCommunity={id => {
+        void workspaceWindowCommand({ kind: "navigate-home", target: "community", communityTarget: id }).catch(() => { openCommunity(id); });
+      }} />
       <main>
         <section className={`screen${screen === "home" ? " is-active" : ""}`}>
           <HomeScreen recent={catalog.saved[0] ?? null} onOpenLayouts={goManager} onOpenCommunity={goCommunity}

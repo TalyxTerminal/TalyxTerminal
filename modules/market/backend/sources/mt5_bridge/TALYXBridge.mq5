@@ -1526,29 +1526,38 @@ void PollLiveSubscription()
    if(!changed)
       return; // Zero empty writes when no subscribed symbol's time_msc, connected state, or subscription changed!
 
-   if(!WriteQuoteTicksBin(g_bridge_dir + "\\live_ticks.bin", ticks, n))
-      return;
-
-   string syms_json = "[", present_json = "[", last_json = "[", vol_json = "[";
+   string syms_json = "[", present_json = "[", msc_json = "[", bid_json = "[", ask_json = "[", last_json = "[", vol_json = "[", flags_json = "[";
    for(int i = 0; i < n; i++)
    {
       if(i > 0)
       {
          syms_json    += ",";
          present_json += ",";
+         msc_json     += ",";
+         bid_json     += ",";
+         ask_json     += ",";
          last_json    += ",";
          vol_json     += ",";
+         flags_json   += ",";
       }
       syms_json    += JsonEscape(g_live_symbols[i]);
       present_json += JsonBool(present[i]);
+      msc_json     += IntegerToString(present[i] ? new_msc[i] : 0);
+      bid_json     += JsonDouble(present[i] ? ticks[i].bid : 0.0);
+      ask_json     += JsonDouble(present[i] ? ticks[i].ask : 0.0);
       double vol = (ticks[i].volume_real > 0.0) ? ticks[i].volume_real : (double)ticks[i].volume;
       last_json    += JsonDouble(present[i] ? ticks[i].last : 0.0);
       vol_json     += JsonDouble(present[i] ? vol : 0.0);
+      flags_json   += IntegerToString(present[i] ? (long)ticks[i].flags : 0);
    }
    syms_json    += "]";
    present_json += "]";
+   msc_json     += "]";
+   bid_json     += "]";
+   ask_json     += "]";
    last_json    += "]";
    vol_json     += "]";
+   flags_json   += "]";
 
    string meta = "{";
    meta += "\"protocolVersion\":" + IntegerToString(BRIDGE_PROTOCOL_VERSION) + ",";
@@ -1561,8 +1570,12 @@ void PollLiveSubscription()
    meta += "\"connected\":" + JsonBool(connected) + ",";
    meta += "\"symbols\":" + syms_json + ",";
    meta += "\"present\":" + present_json + ",";
+   meta += "\"timeMsc\":" + msc_json + ",";
+   meta += "\"bid\":" + bid_json + ",";
+   meta += "\"ask\":" + ask_json + ",";
    meta += "\"last\":" + last_json + ",";
-   meta += "\"volume\":" + vol_json;
+   meta += "\"volume\":" + vol_json + ",";
+   meta += "\"flags\":" + flags_json;
    meta += "}";
    if(WriteUtf8Atomic(g_bridge_dir + "\\live_ticks.json", meta, ".tmp"))
    {

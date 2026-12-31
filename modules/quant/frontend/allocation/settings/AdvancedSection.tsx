@@ -135,7 +135,7 @@ export function AdvancedSection({
       )}
 
       {shows("confidence") && (
-        <TxParamRow label={t("Confidence")} hint={t("Tail confidence level (cvar_beta / cdar_beta)")} changed={changed.has("confidence")}>
+        <TxParamRow label={t("Confidence")} hint={t("Tail confidence level for CVaR / CDaR")} changed={changed.has("confidence")}>
           <NumberBox
             label={t("Confidence")}
             value={Number(values.confidence ?? DEFAULTS.confidence)}

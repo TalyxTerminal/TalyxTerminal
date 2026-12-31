@@ -122,10 +122,14 @@ describe("Slimmed Allocation 14-method capabilities & PoolSheet logic", () => {
     expect(isFieldVisible("min_return", { objective: "min_risk" })).toBe(true);
     expect(isFieldVisible("min_return", { objective: "max_ratio" })).toBe(false);
 
-    // confidence hidden for benchmark_tracking & non-convex methods
-    expect(isFieldVisible("confidence", { objective: "min_risk" })).toBe(true);
-    expect(isFieldVisible("confidence", { objective: "benchmark_tracking" })).toBe(false);
-    expect(isFieldVisible("confidence", { objective: "hrp" })).toBe(false);
+    // confidence shown only when objective supports it AND CVaR/CDaR is selected (risk_measure or active risk_cap)
+    expect(isFieldVisible("confidence", { objective: "min_risk" })).toBe(false);
+    expect(isFieldVisible("confidence", { objective: "min_risk", risk_measure: "cvar" })).toBe(true);
+    expect(isFieldVisible("confidence", { objective: "min_risk", risk_measure: "cdar" })).toBe(true);
+    expect(isFieldVisible("confidence", { objective: "min_risk", risk_measure: "variance", risk_cap: "12", risk_cap_measure: "cvar" })).toBe(true);
+    expect(isFieldVisible("confidence", { objective: "min_risk", risk_measure: "variance", risk_cap: "12", risk_cap_measure: "variance" })).toBe(false);
+    expect(isFieldVisible("confidence", { objective: "benchmark_tracking", risk_measure: "cvar" })).toBe(false);
+    expect(isFieldVisible("confidence", { objective: "hrp", risk_measure: "cvar" })).toBe(false);
 
     // max_turnover hidden for all 6 non-convex methods
     for (const nonConvex of ["equal_weight", "inverse_volatility", "hrp", "herc", "nco", "schur"]) {

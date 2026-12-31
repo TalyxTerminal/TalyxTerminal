@@ -2,6 +2,7 @@
 
 import asyncio
 import mimetypes
+import os
 import shutil
 import weakref
 from pathlib import Path, PurePosixPath
@@ -17,6 +18,7 @@ from deepagents.middleware.filesystem import (
 from langchain_core.messages import ToolMessage
 from talyx_sdk import ContractError
 from talyx_sdk.i18n import t
+from talyx_sdk.platform_files import is_os_metadata_name, resolve_within_root
 from talyx_sdk.platform_open import reveal_file
 from wcmatch import glob as wcglob
 
@@ -163,8 +165,11 @@ class Files:
         if matched is not None:
             prefix, rel = matched
             root = roots[prefix]
-            path = (root / rel).resolve()
-            if path.is_relative_to(root.resolve()) and path.is_file():
+            try:
+                path = resolve_within_root(root, Path(rel))
+            except PermissionError:
+                path = None
+            if path is not None and path.is_file():
                 return path
         raise ContractError("not_found", t("Choose a file in this workspace or a connected knowledge folder"))
 
@@ -172,11 +177,40 @@ class Files:
         roots = await self.roots(workspace)
         def scan():
             choices = []
+            needle = query.casefold()
             for prefix, root in roots.items():
-                for path in root.rglob("*"):
-                    if path.is_file() and query.casefold() in path.name.casefold() and path.resolve().is_relative_to(root):
-                        choices.append({"path": prefix + path.relative_to(root).as_posix(),
-                                        "place": "workspace" if prefix == "/workspace/" else "knowledge"})
+                try:
+                    root_real = root.resolve()
+                except OSError:
+                    continue
+                if not root_real.is_dir():
+                    continue
+                for dirpath, dirnames, filenames in os.walk(root_real, onerror=lambda _err: None):
+                    current_dir = Path(dirpath)
+                    kept_dirs = []
+                    for dname in dirnames:
+                        if is_os_metadata_name(dname):
+                            continue
+                        try:
+                            resolve_within_root(root_real, current_dir / dname)
+                        except (PermissionError, OSError):
+                            continue
+                        kept_dirs.append(dname)
+                    dirnames[:] = kept_dirs
+                    for fname in filenames:
+                        if is_os_metadata_name(fname) or needle not in fname.casefold():
+                            continue
+                        try:
+                            resolved = resolve_within_root(root_real, current_dir / fname)
+                            if not resolved.is_file():
+                                continue
+                            rel = resolved.relative_to(root_real).as_posix()
+                        except (PermissionError, OSError, ValueError):
+                            continue
+                        choices.append({
+                            "path": prefix + rel,
+                            "place": "workspace" if prefix == "/workspace/" else "knowledge",
+                        })
                         if len(choices) == 250:
                             return choices
             return choices

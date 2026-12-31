@@ -492,10 +492,11 @@ def test_file_path_allows_ancestor_junction_and_blocks_inside_tree_junction(tmp_
                 edit_files.file_path(ancestor / "proj", bad)
             assert err.value.code == "invalid_input", bad
     finally:
-        if inside.exists() or inside.is_symlink():
-            inside.rmdir() if inside.is_dir() else inside.unlink()
-        if ancestor.exists() or ancestor.is_symlink():
-            ancestor.rmdir() if ancestor.is_dir() else ancestor.unlink()
+        for link in (inside, ancestor):
+            if link.is_symlink():
+                link.unlink()
+            elif link.exists():
+                link.rmdir() if link.is_dir() else link.unlink()
 
 
 def test_recover_deleted_developer_file_closed_buffer_and_newly_opened_buffer(tmp_path, monkeypatch):

@@ -5,6 +5,7 @@ import { errorText, formatBytes, formatCount, listOf, marketCall, selectionsOf, 
 import { usePanelContext } from "./context";
 import type { ContractTypes } from "../../public/ts/types";
 import { isValidDateRange } from "../board/dataPanelShared";
+import { isUnsupportedPickerError } from "./importUtils";
 
 type Format = "parquet" | "csv";
 type Adjust = "raw" | "split" | "split_dividend";
@@ -41,12 +42,16 @@ export function buildDefaultExportFolder(
     The folder starts inside the workspace's folder; any full path on disk works too. */
 export function ExportDialog({ title, series, adjustable, onClose }: { title: string; series: Series[]; adjustable: boolean; onClose: () => void }) {
   const ctx = usePanelContext();
+  const [pickerUnsupported, setPickerUnsupported] = useState(false);
+  const pickPath = ctx.platform?.files?.pickPath;
+  const canPick = Boolean(ctx.platform?.files?.canPickPath && pickPath) && !pickerUnsupported;
   const [folder, setFolder] = useState("");
   const [format, setFormat] = useState<Format>("parquet");
   const [adjust, setAdjust] = useState<Adjust>("split");
   const [startDate, setStartDate] = useState("");
   const [endDate, setEndDate] = useState("");
   const [busy, setBusy] = useState(false);
+  const [browsing, setBrowsing] = useState(false);
   const [problem, setProblem] = useState<string | null>(null);
   const [done, setDone] = useState<ContractTypes["export"]["output"] | null>(null);
   useEffect(() => {
@@ -68,6 +73,26 @@ export function ExportDialog({ title, series, adjustable, onClose }: { title: st
   const rows = series.reduce((sum, item) => sum + item.rows, 0);
   // Stored bytes are compressed columns; Parquet comes out about the same, CSV about three times larger.
   const bytes = series.reduce((sum, item) => sum + item.bytes, 0) * (format === "csv" ? 3.1 : 1.05);
+  const browseFolder = () => {
+    if (!canPick || !pickPath || busy || browsing || done) return;
+    setBrowsing(true);
+    setProblem(null);
+    const trimmed = folder.trim();
+    const isAbsolute = /^([a-zA-Z]:[\\/]|\\\\|\/)/.test(trimmed);
+    void pickPath({
+      mode: "folder",
+      title: t("Choose export folder"),
+      ...(isAbsolute ? { initialDir: trimmed } : {}),
+    })
+      .then(picked => {
+        if (picked) setFolder(picked);
+      })
+      .catch(error => {
+        if (isUnsupportedPickerError(error)) setPickerUnsupported(true);
+        else setProblem(errorText(error));
+      })
+      .finally(() => setBrowsing(false));
+  };
   const exportAll = () => {
     if (!dateRangeValid) {
       setProblem(t("Start date must be on or before end date"));
@@ -103,6 +128,11 @@ export function ExportDialog({ title, series, adjustable, onClose }: { title: st
     <div className="market-export">
       <div className="market-import-folder">
         <TxField label={t("Folder")}><TxInput value={folder} onChange={event => setFolder(event.target.value)} placeholder={t("A folder in the workspace, or a full path")} /></TxField>
+        {canPick && (
+          <TxButton variant="quiet" disabled={busy || browsing || Boolean(done)} onClick={browseFolder}>
+            {t("Browse…")}
+          </TxButton>
+        )}
       </div>
       <TxField label={t("Format")}><TxSegmented value={format} onChange={setFormat} label={t("Format")} options={[{ value: "parquet", label: t("Parquet") }, { value: "csv", label: "CSV" }]} /></TxField>
       <TxField label={t("Date range")}>

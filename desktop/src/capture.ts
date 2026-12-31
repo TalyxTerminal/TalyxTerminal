@@ -145,12 +145,45 @@ async function measureRect(win: BrowserWindow, script: string): Promise<number[]
   return result as number[];
 }
 
+function waitWindowEventOrTimeout(
+  win: BrowserWindow,
+  eventName: "minimize" | "hide",
+  timeoutMs: number,
+): Promise<void> {
+  const emitter = win as unknown as {
+    once?: (event: string, listener: () => void) => void;
+    off?: (event: string, listener: () => void) => void;
+    removeListener?: (event: string, listener: () => void) => void;
+  };
+  if (typeof emitter.once !== "function") {
+    return Promise.resolve();
+  }
+  return new Promise<void>((resolve) => {
+    let done = false;
+    const finish = (): void => {
+      if (done) return;
+      done = true;
+      clearTimeout(timer);
+      if (typeof emitter.off === "function") {
+        emitter.off(eventName, onEvent);
+      } else if (typeof emitter.removeListener === "function") {
+        emitter.removeListener(eventName, onEvent);
+      }
+      resolve();
+    };
+    const onEvent = (): void => finish();
+    const timer = setTimeout(finish, timeoutMs);
+    emitter.once!(eventName, onEvent);
+  });
+}
+
 /** Capture a single panel from a BrowserWindow (serialized per window; works while visible, minimized, or hidden). */
 export async function capturePanelFromWindow(
   win: BrowserWindow,
   workspace: string,
   panel: string,
   capturesDir: string,
+  platform: NodeJS.Platform = process.platform,
 ): Promise<DesktopPanelCapture> {
   const previous = captureQueues.get(win) ?? Promise.resolve();
   let release!: () => void;
@@ -161,7 +194,7 @@ export async function capturePanelFromWindow(
   captureQueues.set(win, tail);
   await previous;
   try {
-    return await capturePanelFromWindowUnlocked(win, workspace, panel, capturesDir);
+    return await capturePanelFromWindowUnlocked(win, workspace, panel, capturesDir, platform);
   } finally {
     release();
     if (captureQueues.get(win) === tail) {
@@ -175,6 +208,7 @@ async function capturePanelFromWindowUnlocked(
   workspace: string,
   panel: string,
   capturesDir: string,
+  platform: NodeJS.Platform,
 ): Promise<DesktopPanelCapture> {
   if (win.isDestroyed()) {
     throw new PanelNotCapturableError(t("Open the panel in the workspace window to capture it"));
@@ -198,15 +232,21 @@ async function capturePanelFromWindowUnlocked(
     return image.crop(box).toPNG();
   };
 
-  // Fast path only when the window is already visible and non-minimized.
-  // Minimized or hidden-to-tray windows briefly surface at opacity=0 + non-focusable so Chromium composites a fresh
-  // frame cleanly without flicker, focus steal, or CopyFromSurface stalls on hidden Windows surfaces.
+  // Fast path when the window is visible and non-minimized.
   if (wasVisible && !wasMinimized) {
     const directPng = await tryDirectCapture();
     if (!directPng) {
       throw new PanelNotCapturableError(t("Open the panel in the workspace window to capture it"));
     }
     return saveCapturePng(capturesDir, directPng);
+  }
+
+  // On macOS, try direct offscreen capturePage first while still hidden/minimized to avoid Genie animations entirely.
+  if (platform === "darwin") {
+    const directPng = await tryDirectCapture();
+    if (directPng) {
+      return saveCapturePng(capturesDir, directPng);
+    }
   }
 
   // Background fallback for minimized or uncomposited hidden windows:
@@ -245,16 +285,33 @@ async function capturePanelFromWindowUnlocked(
     return saveCapturePng(capturesDir, png);
   } finally {
     if (modifiedSurface && !win.isDestroyed()) {
-      if (wasMinimized && !wasVisible) {
-        win.minimize();
-        win.hide();
-      } else if (!wasVisible) {
-        win.hide();
-      } else if (wasMinimized) {
-        win.minimize();
+      if (platform === "darwin") {
+        // Keep opacity=0 until hide/minimize completes so macOS Genie/Fade transitions never flash opaque.
+        // When the window was both hidden and minimized, keep it hidden without calling win.minimize() after
+        // win.hide(), since macOS re-orders a hidden window on screen to animate minimization into the Dock.
+        if (!wasVisible) {
+          const hideDone = waitWindowEventOrTimeout(win, "hide", 150);
+          win.hide();
+          await hideDone;
+        } else if (wasMinimized) {
+          const minDone = waitWindowEventOrTimeout(win, "minimize", 450);
+          win.minimize();
+          await minDone;
+        }
+      } else {
+        if (wasMinimized && !wasVisible) {
+          win.minimize();
+          win.hide();
+        } else if (!wasVisible) {
+          win.hide();
+        } else if (wasMinimized) {
+          win.minimize();
+        }
       }
-      win.setFocusable(prevFocusable);
-      win.setOpacity(prevOpacity);
+      if (!win.isDestroyed()) {
+        win.setFocusable(prevFocusable);
+        win.setOpacity(prevOpacity);
+      }
     }
   }
 }

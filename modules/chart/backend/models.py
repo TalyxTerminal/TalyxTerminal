@@ -342,6 +342,7 @@ class NavigateChartResult(Model):
     to: str | None = None
     autoScale: bool
     backfilling: bool = False
+    clampedReason: str | None = None
 
 
 class RetryIndicatorInput(Model):

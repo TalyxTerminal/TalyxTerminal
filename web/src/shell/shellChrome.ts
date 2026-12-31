@@ -52,30 +52,51 @@ export function hasSignalPortConflictAlert(
   return status?.state === "port_conflict" && Boolean(status.hasEnabledWebhooks);
 }
 
+export const SECRETS_STATUS_CHANGED_EVENT = "talyx:secrets-status-changed";
+
 /** The TALYX mark lights only for modules that couldn't start; the settings gear lights for an error a module
-    reports (its status items, listed in Settings under "Needs attention") or an active signal port conflict. */
+    reports (its status items, listed in Settings under "Needs attention"), an active signal port conflict, or
+    an unreadable credential store. */
 export function shellAlerts(
   modules: readonly ShellModuleState[],
   status: readonly ShellStatusItem[],
   signalPortConflict = false,
+  secretStoreProblem = false,
 ): { faults: ShellAttention[]; settings: boolean } {
   return {
     faults: modules.filter(item => item.failed).map(item => ({ id: item.id, title: item.name })),
-    settings: signalPortConflict || status.some(item => item.visible !== false && item.level === "error"),
+    settings: signalPortConflict || secretStoreProblem || status.some(item => item.visible !== false && item.level === "error"),
   };
 }
 
-export function readShellAlerts(signalPortConflict = false) {
+/** Synchronous read of module startup/load faults (no RPC polling or WebSocket subscriptions). */
+export function readModuleFaults(): ShellAttention[] {
+  const runtime = platformRuntime(), kernel = runtime.kernel;
+  const faults: ShellAttention[] = [];
+  for (const item of kernel.definitions.values()) {
+    if (item.id === "platform") continue;
+    if (item.enabled && (item.state === "failed" || (runtime.faults.has(item.id) && !kernel.modules.get(item.id)?.ready))) {
+      faults.push({ id: item.id, title: translator(item.id)(item.name) });
+    }
+  }
+  for (const item of runtime.unreadable) {
+    faults.push({ id: item.id, title: translator(item.id)(item.name) });
+  }
+  return faults;
+}
+
+export function readShellAlerts(signalPortConflict = false, secretStoreProblem = false) {
   const runtime = platformRuntime(), kernel = runtime.kernel;
   const modules = [...kernel.definitions.values()].filter(item => item.id !== "platform").map(item => ({
     id: item.id, name: translator(item.id)(item.name), failed: item.enabled && (item.state === "failed" || runtime.faults.has(item.id) && !kernel.modules.get(item.id)?.ready),
   }));
   modules.push(...runtime.unreadable.map(item => ({ id: item.id, name: translator(item.id)(item.name), failed: true })));
   const status = kernel.contributions("platform.status_item").flatMap(item => {
-    const value = kernel.statusValues.get(`${item.moduleId}.${item.id}`);
+    const key = `${item.moduleId}.${item.id}`;
+    const value = kernel.effectiveStatusValue?.(key) ?? kernel.statusValues.get(key);
     return value ? [value] : [];
   });
-  return shellAlerts(modules, status, signalPortConflict);
+  return shellAlerts(modules, status, signalPortConflict, secretStoreProblem);
 }
 
 export function useShellAlerts() {
@@ -83,21 +104,37 @@ export function useShellAlerts() {
   const kernel = runtime.kernel;
   const [, redraw] = useState(0);
   const [signalPortConflict, setSignalPortConflict] = useState(false);
+  const [secretStoreProblem, setSecretStoreProblem] = useState(false);
   useEffect(() => kernel.change.watch(() => redraw(value => value + 1)), [kernel]);
   useEffect(() => {
     let alive = true;
     let closeSub: (() => Promise<void>) | null = null;
-    const readSignalStatus = () => {
-      void runtime.platform["signals.status"]({})
+    const readStatuses = () => {
+      void runtime.platform["signals.status"]?.({})
         .then(status => {
           if (alive) setSignalPortConflict(hasSignalPortConflictAlert(status));
         })
         .catch(() => undefined);
+      void runtime.platform["secrets.status"]?.({})
+        .then(status => {
+          if (alive) setSecretStoreProblem(!status.healthy || Boolean(status.problem));
+        })
+        .catch(() => undefined);
     };
-    readSignalStatus();
-    window.addEventListener("focus", readSignalStatus);
+    const onSecretsChanged = (event: Event) => {
+      const detail = (event as CustomEvent<{ healthy?: boolean } | null>).detail;
+      if (detail && typeof detail.healthy === "boolean") {
+        setSecretStoreProblem(!detail.healthy);
+      } else {
+        readStatuses();
+      }
+    };
+    readStatuses();
+    window.addEventListener("focus", readStatuses);
+    window.addEventListener(SECRETS_STATUS_CHANGED_EVENT, onSecretsChanged);
+    const stopReconnect = runtime.bridge.onReconnect?.(() => { readStatuses(); });
     void runtime.bridge.subscribe("platform.signals.changes", {}, () => {
-      readSignalStatus();
+      readStatuses();
     }).then(
       sub => {
         if (!alive) void sub.close();
@@ -107,11 +144,13 @@ export function useShellAlerts() {
     );
     return () => {
       alive = false;
-      window.removeEventListener("focus", readSignalStatus);
+      window.removeEventListener("focus", readStatuses);
+      window.removeEventListener(SECRETS_STATUS_CHANGED_EVENT, onSecretsChanged);
+      stopReconnect?.();
       void closeSub?.();
     };
   }, [runtime]);
-  return readShellAlerts(signalPortConflict);
+  return readShellAlerts(signalPortConflict, secretStoreProblem);
 }
 
 /** Every enabled module that offers a panel for opening (`launcher`); one that couldn't start is listed but can't be picked. */

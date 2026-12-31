@@ -23,8 +23,12 @@ export function PropertyInput({problem, ...props}: ComponentProps<typeof TxInput
       });
     }
   }, [invalid, scope]);
-  const control = <TxInput {...props} ref={input}/>;
-  return problem ? <span className="qd-invalid">{control}<span role="alert" className="fx-attn">{problem}</span></span> : control;
+  return (
+    <span className={problem ? "qd-invalid" : "qd-field"}>
+      <TxInput {...props} ref={input} />
+      {problem && <span role="alert" className="fx-attn">{problem}</span>}
+    </span>
+  );
 }
 
 export { TxSelect as PropertySelect };

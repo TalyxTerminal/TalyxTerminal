@@ -148,6 +148,7 @@ from .mt5_service_client import (
     _BridgeServiceClient,
     inspect_bridge_status,
     install_bridge_plugin,
+    macos_discovery_batch,
     mt5_transport_mode,
     normalize_terminal_path_input,
     resolve_terminal_layout,
@@ -779,14 +780,14 @@ class Mt5Source(Source):
             return str(chosen)
         return self._inferred_rule(server)
 
-    def _resolved_terminal_path(self) -> str | None:
+    def _resolved_terminal_path(self, *, discovered: list[dict[str, Any]] | None = None) -> str | None:
         configured = normalize_terminal_path_input(self.settings.get("terminalPath"))
         if configured and _is_valid_terminal_path(configured):
             return configured
         cached = normalize_terminal_path_input(self._state.get("terminalPath"))
         if cached and _is_valid_terminal_path(cached):
             return cached
-        terminals = discover_terminals()
+        terminals = discovered if discovered is not None else discover_terminals()
         if terminals:
             return terminals[0]["path"]
         return None
@@ -858,10 +859,11 @@ class Mt5Source(Source):
 
     def cached_status(self) -> dict[str, Any]:
         """Offline-friendly metadata for UI (discovered terminals, account, maxbars, timezone state, bridge)."""
-        terminals = list(discover_terminals())
-        path = self._resolved_terminal_path()
-        bridge, live_hb = inspect_bridge_status(self._transport_mode, path)
-        running = bool(path and find_running_terminal_pid(path) is not None) or bool(bridge["running"])
+        with macos_discovery_batch():
+            terminals = list(discover_terminals())
+            path = self._resolved_terminal_path(discovered=terminals)
+            bridge, live_hb = inspect_bridge_status(self._transport_mode, path)
+            running = bool(path and find_running_terminal_pid(path) is not None) or bool(bridge["running"])
         if path:
             path_norm = os.path.normcase(os.path.abspath(path))
             known_norms = {os.path.normcase(os.path.abspath(item["path"])) for item in terminals}
@@ -987,14 +989,14 @@ class Mt5Source(Source):
         if pid is not None:
             return {"alreadyRunning": True, "pid": pid, "message": t("MetaTrader 5 is already running")}
         if sys.platform == "darwin":
-            target = Path(path)
+            target = Path(path).expanduser()
             app_path = target if target.suffix.lower() == ".app" else None
             if app_path is None:
                 layout = await in_worker(resolve_terminal_layout, path)
                 app_path = layout.app_path if layout is not None else None
             if app_path is None:
                 return {"alreadyRunning": False, "argv": None,
-                        "message": t("No installed MetaTrader 5 terminal was found on this computer")}
+                        "message": t("This MetaTrader 5 installation is not linked to a macOS .app bundle; launch it directly or select the .app bundle in Sources.")}
             return {"alreadyRunning": False, "argv": ["/usr/bin/open", "-a", str(app_path)], "cwd": None,
                     "message": t("Started MetaTrader 5")}
         exe = Path(path)

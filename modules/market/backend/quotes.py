@@ -18,6 +18,11 @@ from talyx_sdk.i18n import t
 
 from .common import MarketError, now_ns
 from .live import BACKOFF, FATAL
+from .reference_close import (
+    enrich_quote_with_previous_close,
+    ensure_precious_previous_close,
+    lookup_cached_previous_close,
+)
 from .routing import in_worker
 
 log = logging.getLogger(__name__)
@@ -86,6 +91,24 @@ class Feed:
         await asyncio.sleep(delay)
         return False
 
+    async def _enrich_quote(self, quote: dict | None) -> dict | None:
+        if not quote or (quote.get("change") is not None and quote.get("changePercent") is not None):
+            return quote
+        if quote.get("price") is None and quote.get("last") is None:
+            return quote
+        raw_as_of = quote.get("asOf")
+        try:
+            as_of_ns = int(raw_as_of) if raw_as_of is not None else now_ns()
+        except (TypeError, ValueError):
+            as_of_ns = now_ns()
+        hit, cached = lookup_cached_previous_close(self.hub.market, self.instrument, as_of_ns)
+        if hit and cached is not None:
+            return enrich_quote_with_previous_close(quote, self.instrument, cached[0])
+        ref = await ensure_precious_previous_close(self.hub.market, self.instrument, as_of_ns)
+        if ref is None:
+            return quote
+        return enrich_quote_with_previous_close(quote, self.instrument, ref[0])
+
     async def run(self) -> None:
         market = self.hub.market
         ranked = market.registry.rank(self.instrument, "quotes", history=False)
@@ -109,7 +132,8 @@ class Feed:
                         elif event["type"] == "ticker":
                             attempt = 0
                             market.registry.reached(source_id)
-                            self.set(event["quote"], None)
+                            enriched = await self._enrich_quote(event["quote"])
+                            self.set(enriched, None)
                         elif event["type"] == "gap" and event.get("problem"):
                             problem = event["problem"]
                             if problem["code"] in FATAL:
@@ -120,7 +144,8 @@ class Feed:
                                       source_id=source_id)
                 result = await market.registry.call(source_id, "quotes", [target], "rolling_24h")
                 item = result.get(self.instrument["instrumentId"], {})
-                self.set(item.get("quote"), item.get("problem"))
+                enriched = await self._enrich_quote(item.get("quote"))
+                self.set(enriched, item.get("problem"))
                 await asyncio.sleep(15)
             except asyncio.CancelledError:
                 task = asyncio.current_task()
@@ -289,9 +314,25 @@ class Quotes:
                 for requested, _instrument in members:
                     items[requested] = {"quote": None, "problem": exc.problem()}
                 return
-            for requested, instrument in members:
+            async def enrich_one(requested: str, instrument: dict) -> None:
                 entry = result.get(instrument["instrumentId"], {})
-                items[requested] = {"quote": entry.get("quote"), "problem": entry.get("problem")}
+                q_obj = entry.get("quote")
+                if (
+                    q_obj is not None
+                    and (q_obj.get("change") is None or q_obj.get("changePercent") is None)
+                    and (q_obj.get("price") is not None or q_obj.get("last") is not None)
+                ):
+                    raw_as_of = q_obj.get("asOf")
+                    try:
+                        as_of_ns = int(raw_as_of) if raw_as_of is not None else now_ns()
+                    except (TypeError, ValueError):
+                        as_of_ns = now_ns()
+                    ref = await ensure_precious_previous_close(self.market, instrument, as_of_ns)
+                    if ref is not None:
+                        q_obj = enrich_quote_with_previous_close(q_obj, instrument, ref[0])
+                items[requested] = {"quote": q_obj, "problem": entry.get("problem")}
+
+            await asyncio.gather(*(enrich_one(requested, instrument) for requested, instrument in members))
 
         await asyncio.gather(*(ask(source_id, members) for source_id, members in groups.items()))
         return {"receivedAt": str(now_ns()),

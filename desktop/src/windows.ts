@@ -25,6 +25,7 @@ export interface ManagedWindow {
   zoomFactor: number;
   targetWorkspaceId: string | null;
   revealOnReady: boolean;
+  pendingFullScreenHide: boolean;
 }
 
 export interface WindowManagerOptions {
@@ -37,6 +38,9 @@ export interface WindowManagerOptions {
   createBrowserWindow?: (options: Electron.BrowserWindowConstructorOptions) => BrowserWindow;
   openExternal?: (url: string) => Promise<void>;
   attachContextMenu?: (win: BrowserWindow) => void;
+  showApp?: () => void;
+  focusApp?: (options?: Electron.FocusOptions) => void;
+  getFocusedWindow?: () => BrowserWindow | null;
 }
 
 function isBuiltInZoomShortcut(input: Electron.Input, platform: NodeJS.Platform): boolean {
@@ -77,6 +81,9 @@ export class WindowManager {
   private readonly createBrowserWindow: (options: Electron.BrowserWindowConstructorOptions) => BrowserWindow;
   private readonly openExternal: (url: string) => Promise<void>;
   private readonly attachContextMenu: (win: BrowserWindow) => void;
+  private readonly showApp: () => void;
+  private readonly focusApp: (options?: Electron.FocusOptions) => void;
+  private readonly getFocusedWindow: () => BrowserWindow | null;
   private readonly windows = new Map<number, ManagedWindow>();
   private readonly openingByWorkspace = new Map<string, Promise<ManagedWindow>>();
   private lastActiveId: string | null = null;
@@ -93,6 +100,9 @@ export class WindowManager {
     this.createBrowserWindow = options.createBrowserWindow ?? ((opts) => new (loadElectron().BrowserWindow)(opts));
     this.openExternal = options.openExternal ?? ((url) => loadElectron().shell.openExternal(url));
     this.attachContextMenu = options.attachContextMenu ?? (() => undefined);
+    this.showApp = options.showApp ?? (() => loadElectron().app.show());
+    this.focusApp = options.focusApp ?? ((opts) => loadElectron().app.focus(opts));
+    this.getFocusedWindow = options.getFocusedWindow ?? (() => loadElectron().BrowserWindow.getFocusedWindow());
   }
 
   all(): ManagedWindow[] {
@@ -130,6 +140,13 @@ export class WindowManager {
     managed.window.webContents.send("talyx:window-state-changed", this.getChromeState(managed));
   }
 
+  private syncTrafficLightPosition(managed: ManagedWindow): void {
+    if (this.platform !== "darwin") return;
+    const win = managed.window;
+    if (win.isDestroyed() || win.isFullScreen()) return;
+    win.setWindowButtonPosition(computeTrafficLightPosition(managed.zoomFactor));
+  }
+
   private applyZoomToWindow(managed: ManagedWindow, factor: number): void {
     if (managed.window.isDestroyed()) return;
     managed.zoomFactor = factor;
@@ -137,10 +154,27 @@ export class WindowManager {
     if (Math.abs(wc.getZoomFactor() - factor) > 0.0001) {
       wc.setZoomFactor(factor);
     }
-    if (this.platform === "darwin") {
-      managed.window.setWindowButtonPosition(computeTrafficLightPosition(factor));
-    }
+    this.syncTrafficLightPosition(managed);
     this.emitWindowState(managed);
+  }
+
+  private hideWindow(managed: ManagedWindow): void {
+    const win = managed.window;
+    if (win.isDestroyed()) return;
+    if (this.platform === "darwin" && win.isFullScreen()) {
+      if (managed.pendingFullScreenHide) return;
+      managed.pendingFullScreenHide = true;
+      win.once("leave-full-screen", () => {
+        if (!managed.pendingFullScreenHide) return;
+        managed.pendingFullScreenHide = false;
+        if (!win.isDestroyed() && !this.isQuitting()) {
+          win.hide();
+        }
+      });
+      win.setFullScreen(false);
+      return;
+    }
+    win.hide();
   }
 
   private handleNavigation(event: { preventDefault: () => void }, url: string, isMainFrame: boolean): void {
@@ -295,6 +329,7 @@ export class WindowManager {
       zoomFactor: this.zoomFactor,
       targetWorkspaceId: workspaceId,
       revealOnReady: !opts.hidden,
+      pendingFullScreenHide: false,
     };
     this.windows.set(managed.webContentsId, managed);
 
@@ -364,7 +399,14 @@ export class WindowManager {
     win.on("maximize", () => this.emitWindowState(managed));
     win.on("unmaximize", () => this.emitWindowState(managed));
     win.on("enter-full-screen", () => this.emitWindowState(managed));
-    win.on("leave-full-screen", () => this.emitWindowState(managed));
+    win.on("leave-full-screen", () => {
+      this.syncTrafficLightPosition(managed);
+      this.emitWindowState(managed);
+    });
+    win.on("restore", () => {
+      this.syncTrafficLightPosition(managed);
+      this.emitWindowState(managed);
+    });
 
     win.on("close", (event) => {
       if (this.isQuitting()) {
@@ -373,13 +415,14 @@ export class WindowManager {
       // Closing a secondary window destroys it; closing the last window hides to background (tray / Dock).
       if (this.all().length <= 1) {
         event.preventDefault();
-        win.hide();
+        this.hideWindow(managed);
       }
     });
 
     win.on("closed", () => {
       managed.ready = false;
       managed.listeningExit = false;
+      managed.pendingFullScreenHide = false;
       this.windows.delete(managed.webContentsId);
       this.onExitWindowReset(managed.id);
     });
@@ -396,7 +439,23 @@ export class WindowManager {
       managed.window.close();
       return;
     }
-    managed.window.hide();
+    this.hideWindow(managed);
+  }
+
+  /** Close or hide whichever managed window currently has focus (macOS `Cmd+W`). */
+  closeFocusedWindow(): void {
+    const focused = this.getFocusedWindow();
+    if (!focused || focused.isDestroyed()) return;
+    this.closeWindow(focused.webContents.id);
+  }
+
+  /** Forward a menu-driven undo/redo action to the currently focused managed window. */
+  sendEditActionToFocusedWindow(action: "undo" | "redo"): void {
+    const focused = this.getFocusedWindow();
+    if (!focused || focused.isDestroyed()) return;
+    const managed = this.byWebContentsId(focused.webContents.id);
+    if (!managed) return;
+    managed.window.webContents.send("talyx:edit-action", action);
   }
 
   minimizeWindow(webContentsId: number): void {
@@ -418,6 +477,11 @@ export class WindowManager {
   bringToFront(managed: ManagedWindow): void {
     const win = managed.window;
     if (win.isDestroyed()) return;
+    managed.pendingFullScreenHide = false;
+    if (this.platform === "darwin") {
+      this.showApp();
+      this.focusApp({ steal: true });
+    }
     if (win.isMinimized()) {
       win.restore();
     }

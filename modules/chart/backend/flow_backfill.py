@@ -43,11 +43,13 @@ class BackfillCoordinator:
         to: int | None,
         direction: str,
         in_replay: bool,
+        end: int | None = None,
     ) -> tuple[dict | None, bool]:
         """Determine whether a backfill is a no-op or requires a one-step ``jump_to``."""
         series_dict = getattr(base, "series", None) or {}
         tf_ms = timeframe_ms(series_dict.get("timeframe")) or 60_000
-        jump_dist = tf_ms * 10_000
+        cap = int(getattr(base, "cap", 10_000) or 10_000)
+        jump_dist = tf_ms * min(10_000, cap)
         has_more_after = bool(getattr(base, "has_more_after", False))
 
         if direction == "forward":
@@ -73,7 +75,8 @@ class BackfillCoordinator:
                         "hasMoreAfter": has_more_after,
                         "reattached": False,
                     }, False
-                if first_t <= to <= last_t:
+                end_covered = end is None or end <= last_t or not has_more_after
+                if first_t <= to <= last_t and end_covered:
                     return {
                         "loaded": 0,
                         "reachedStart": not base.has_more_before,
@@ -81,13 +84,17 @@ class BackfillCoordinator:
                         "hasMoreAfter": has_more_after,
                         "reattached": False,
                     }, False
-                if not in_replay and (to < first_t - jump_dist or (has_more_after and to > last_t + jump_dist)):
+                if not in_replay and (
+                    (base.has_more_before and to < first_t - jump_dist)
+                    or (has_more_after and (to > last_t + jump_dist or (end is not None and end > last_t + jump_dist)))
+                ):
                     need_jump = True
             elif not in_replay:
                 need_jump = True
 
-        can_slide_forward = not in_replay and to is not None and has_more_after and to > (
-            base.columns["time"][-1] if base.columns["time"] else -1
+        can_slide_forward = not in_replay and has_more_after and (
+            (to is not None and to > (base.columns["time"][-1] if base.columns["time"] else -1))
+            or (end is not None and end > (base.columns["time"][-1] if base.columns["time"] else -1))
         )
         if not need_jump and not base.has_more_before and not can_slide_forward:
             return {
@@ -188,7 +195,7 @@ class BackfillCoordinator:
                 if not self._is_generation_current(base, revision, spec):
                     raise flow.no_feed()
                 in_replay = flow.replay is not None
-                noop_result, need_jump = self._plan_backfill_locked(base, to, direction, in_replay)
+                noop_result, need_jump = self._plan_backfill_locked(base, to, direction, in_replay, end=end)
                 if noop_result is not None:
                     return noop_result
                 was_extended = await self._ensure_extended_feed_locked(need_jump, in_replay)

@@ -8,7 +8,7 @@ from typing import Any
 
 import numpy as np
 
-from ..common import MarketError, default_session_scope_for
+from ..common import MarketError, default_session_scope_for, now_ns
 from ..routing import in_worker
 from ..sources.precious import canonical_precious_code, precious_price_decimals
 from ..store import SeriesKey
@@ -166,9 +166,12 @@ class WatchlistMetricsService:
                 tasks.append(b._fetch_crypto_sparklines(targets["crypto_pairs"][:16], timeout=4.0))
             for cv, cmt in list(targets["crypto_venues"])[:3]:
                 tasks.append(b.refresh_crypto_snapshot_if_stale(cv, cmt, wait=True, timeout=4.5))
+        async def _fetch_precious_pair(code: str) -> None:
+            await b._fetch_precious_bbo(code)
+            await b._fetch_precious_context(code)
+
         for pcode in targets["precious"]:
-            tasks.append(b._fetch_precious_bbo(pcode))
-            tasks.append(b._fetch_precious_context(pcode))
+            tasks.append(_fetch_precious_pair(pcode))
         if flags["us"] and not b._us_all_snapshot:
             tasks.append(b.refresh_us_top_if_stale(wait=True, timeout=4.0))
         if flags["cn"] and not b._cn_all_snapshot:
@@ -222,8 +225,8 @@ class WatchlistMetricsService:
         lookups = {
             "cg": (cg._markets_cache or {}).get("bySymbol") or {} if cg is not None else {},
             "us": {str(r.get("code") or "").upper(): r for r in (b._us_all_snapshot or b._us_top_snapshot)},
-            "cn": {str(r.get("code") or "").upper(): r for r in (b._cn_all_snapshot or b._cn_csi300_snapshot)},
-            "hk": {str(r.get("code") or "").upper(): r for r in (b._hk_snapshot.get("rows") or [])},
+            "cn": {str(r.get("code") or "").upper(): r for r in (b._cn_all_snapshot or b._cn_all_sample_snapshot or b._cn_csi300_snapshot)},
+            "hk": {str(r.get("code") or "").upper(): r for r in (b._hk_all_snapshot.get("rows") or b._hk_snapshot.get("rows") or [])},
             "tw": {str(r.get("code") or r.get("symbol") or "").upper(): r for r in tw_rows},
             "cr": {str(r.get("symbol") or ""): r for rows in b._crypto_snapshots.values() for r in rows},
             "tc": live_tc,
@@ -338,20 +341,42 @@ class WatchlistMetricsService:
 
         p_code = canonical_precious_code(sym) if v.upper() == "FX" else None
         if p_code and p_code in lookups["precious"]:
-            self._overlay_precious_metric(item, p_code)
+            self._overlay_precious_metric(item, p_code, rec)
         if is_crypto:
             self._overlay_crypto_metric(item, rec, v, sym, lookups["cg"])
 
-    def _overlay_precious_metric(self, item: dict[str, Any], sym_u: str) -> None:
+    def _overlay_precious_metric(self, item: dict[str, Any], sym_u: str, rec: dict[str, Any] | None = None) -> None:
+        from .. import calendars
+        from ..reference_close import current_session_open_ns, previous_close_cached
+
         item["dp"] = precious_price_decimals(sym_u)
         pq = self.board._precious_quotes.get(sym_u)
         pctx = self.board._precious_context.get(sym_u) or {}
         if pq and pq.get("last") is not None:
             item["last"] = pq["last"]
-        if pctx.get("prev") is not None:
-            item["prev"] = pctx["prev"]
-            if item.get("last") is not None and float(pctx["prev"]) > 0:
-                item["pct"] = round((float(item["last"]) / float(pctx["prev"]) - 1.0) * 100.0, 2)
+        raw_as_of = pq.get("asOf") if pq else None
+        try:
+            as_of_ns = int(raw_as_of) if raw_as_of is not None else now_ns()
+        except (TypeError, ValueError):
+            as_of_ns = now_ns()
+        prev_val: float | None = None
+        if rec is not None:
+            ref = previous_close_cached(self.board.market, rec, as_of_ns)
+            if ref is not None:
+                prev_val = ref[0]
+        if prev_val is None and pctx.get("prev") is not None:
+            pctx_session = pctx.get("sessionOpen")
+            cal_id = str((rec or {}).get("calendarId") or calendars.FX_24_5)
+            if pctx_session is None or int(pctx_session) == current_session_open_ns(cal_id, as_of_ns):
+                prev_val = float(pctx["prev"])
+        if prev_val is not None:
+            item["prev"] = prev_val
+            if item.get("last") is not None and prev_val > 0:
+                item["pct"] = round((float(item["last"]) / prev_val - 1.0) * 100.0, 2)
+        elif pq and pq.get("last") is not None:
+            # Never reuse stale closes[-2] from local daily bars against a live BBO quote.
+            item["prev"] = None
+            item["pct"] = None
         if pctx.get("spark"):
             sp_pts = list(pctx["spark"])
             if item.get("last") is not None and (not sp_pts or sp_pts[-1] != item["last"]):

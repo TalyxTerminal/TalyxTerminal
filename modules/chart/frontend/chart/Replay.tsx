@@ -3,7 +3,7 @@ import { t } from "../i18n";
    from (a line follows the pointer, what comes after is shaded). A draggable bottom-center bar plays, pauses and steps
    the bars on, sets the speed, picks another bar or date, and exits replay in place. */
 import { useEffect, useRef, useState } from "react";
-import { TxButton, TxIcon, TxIconButton, TxMenu, TxTooltip, useTxToast, type ModuleContext } from "@talyx/sdk";
+import { isImeComposing, TxButton, TxIcon, TxIconButton, TxMenu, TxTooltip, useTxToast, type ModuleContext } from "@talyx/sdk";
 import { post } from "../api";
 import { chartAction, chartBarZone, message, openOverlay, replaySyncPeersOf, setUi, store, useStore } from "../store";
 import { barTimeText } from "../engine/timeZone";
@@ -109,7 +109,7 @@ export function ReplayPicker({ ctx, panelId, chartId, binding }: { ctx: ModuleCo
   // (Radix closes dialogs on `document` before `window` fires, setting `defaultPrevented`) or an overlay is open.
   useEffect(() => {
     const onKeyDown = (event: KeyboardEvent) => {
-      if (event.key !== "Escape" || event.defaultPrevented) return;
+      if (isImeComposing(event) || event.key !== "Escape" || event.defaultPrevented) return;
       if (store.getState().overlays[panelId]) return;
       if (event.target instanceof Element && event.target.closest("[role=dialog], [role=menu]")) return;
       event.preventDefault();

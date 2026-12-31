@@ -1,7 +1,7 @@
 import { t } from "../i18n";
 /* One chart of a layout: the engine's canvas with its legend over it. The binding does the drawing; React only places it. */
 import { useEffect, useRef, useState } from "react";
-import { surfacePolarity, TxButton, TxIcon, TxTooltip, useTxToast, type ModuleContext } from "@talyx/sdk";
+import { formatShortcut, surfacePolarity, TxButton, TxIcon, TxTooltip, useTxToast, type ModuleContext } from "@talyx/sdk";
 import type { PaneRect } from "../engine/paneLayout";
 import type { EventBadgeHit } from "../engine/eventMarksPrimitive";
 import { executeChartRemedy, openOverlay, retryChart, shownZone, useStore } from "../store";
@@ -334,7 +334,7 @@ export function ChartCell({ ctx, panelId, chartId, active, showActiveBorder, onA
     )}
     {awayFromLatest && barCount > 0 && !showRecovery && !loading && (
       <div className="chart-jump-latest">
-        <TxTooltip label={t("Jump to latest (Alt+Shift+Right)")}>
+        <TxTooltip label={t("Jump to latest ({shortcut})", { shortcut: formatShortcut("Alt+Shift+Right") })}>
           <TxButton variant="tool" size="sm" className="tx-glass chart-jump-latest-btn" aria-label={t("Jump to latest")} onClick={onJumpToLatest}>
             <ChartGlyph name="return-live" />
           </TxButton>

@@ -250,9 +250,17 @@ class PlatformClient:
         """One of the calling module's secrets. Backends only: windows and AI learn whether one is configured. Returns the result."""
         return await self.ctx.call("platform.secrets.get", input, workspace=workspace)
 
+    async def secrets_recover(self, input: dict, *, workspace: str | None = None) -> Any:
+        """Retry unlocking the system credential store or reset an unreadable local secret vault, then reload affected modules. Returns the result."""
+        return await self.ctx.call("platform.secrets.recover", input, workspace=workspace)
+
     async def secrets_set(self, input: dict, *, workspace: str | None = None) -> Any:
         """Store (or with null, delete) one of the calling module's secrets. Returns the result."""
         return await self.ctx.call("platform.secrets.set", input, workspace=workspace)
+
+    async def secrets_status(self, input: dict, *, workspace: str | None = None) -> Any:
+        """Whether the system credential store is currently readable, and any recovery problem. Returns the result."""
+        return await self.ctx.call("platform.secrets.status", input, workspace=workspace)
 
     async def settings_read(self, input: dict, *, workspace: str | None = None) -> Any:
         """Settings as they apply in a workspace (its own value, else the global one, else the default), or the global Returns the result."""

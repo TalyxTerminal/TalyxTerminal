@@ -19,7 +19,7 @@ import { Plot } from "../chart/Plot";
 import { RunPrice } from "../shared/RunPrice";
 import { nf, pc, pct, sgn, toneClass } from "../shared/format";
 import { CorrelationTable } from "./SignalWork";
-import { signalUniverseFlags } from "./SignalSetup";
+import { shouldShowSignalShortBorrow, signalUniverseFlags } from "./SignalSetup";
 import type { DataSettings } from "../objects";
 import {
   buildFeatureImportanceFigure,
@@ -148,7 +148,7 @@ function formatSignalSettingValue(key: string, v: unknown): string {
   }
   if (key === "negativeIc") return v === "clip_zero" ? t("Clip to zero") : t("Flip sign");
   if (key === "costBps" && typeof v === "number") return `${v} ${t("bps")}`;
-  if (key === "borrowPct" && typeof v === "number") return `${v}%`;
+  if (key === "borrowPct" && typeof v === "number") return `${v}${t("%/yr")}`;
   if ((key === "holding" || key === "delay") && typeof v === "number") return `${v} ${t("bars")}`;
   if (key === "filters.newListingDays" && typeof v === "number") return `${v}d`;
   if (key === "filters.illiquidPercentile" && typeof v === "number") return `${Math.round(v * 100)}%`;
@@ -184,7 +184,9 @@ export function flattenSignalSettings(
       if (stripped === "includeStampDuty" && !flags.hasStampDutyMarket) continue;
       if (stripped === "enforcePriceLimits" && !flags.hasPriceLimitMarket) continue;
       if (stripped === "filters.excludeSt" && !flags.hasCn) continue;
-      if (stripped === "borrowPct" && (pMode === "long_only" || flags.isPurePerp)) continue;
+      if (stripped === "filters.halted" && flags.isPureCryptoOrFx) continue;
+      if (stripped === "filters.newListingDays" && flags.isPureFxOrCfd) continue;
+      if (stripped === "borrowPct" && !shouldShowSignalShortBorrow(pMode, flags)) continue;
       if (stripped === "data.adjustment" && flags.isPureCryptoOrFx) continue;
     } else if (stripped === "borrowPct" && pMode === "long_only") {
       continue;

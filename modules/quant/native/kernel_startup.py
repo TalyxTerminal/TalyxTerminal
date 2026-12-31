@@ -8,11 +8,14 @@ Provides:
 - Pre-imported ``q`` (``talyx_quant``) with zero global state, system-TEMP side effects, or ipywidgets.
 """
 import json as _json
+import re as _re
 import sys as _sys
 import time as _time
 import types as _types
 
-_PIP = ("%pip", "%conda", "!pip", "!uv pip", "!python -m pip", "!conda")
+_PIP_RE = _re.compile(
+    r"^\s*(?:%%?pip3?\b|%%?conda\b|!pip3?\b|!uv\s+pip\b|!python(?:3(?:\.\d+)?)?\s+-m\s+pip\b|!conda\b)"
+)
 _HIDDEN = {"In", "Out", "exit", "quit", "get_ipython", "q", "open"}
 _seen = {}
 _STARTED = int(_time.time() * 1000)
@@ -103,7 +106,7 @@ def __talyx_table__(name, offset=0, limit=500):
 
 def _refuse_pip(lines):
     for line in lines:
-        if line.lstrip().startswith(_PIP):
+        if _PIP_RE.match(line):
             return [f"raise RuntimeError({_PIP_MESSAGE!r})\n"]
     return lines
 

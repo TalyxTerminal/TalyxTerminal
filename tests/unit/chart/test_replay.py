@@ -202,8 +202,9 @@ def test_recutting_replay_to_earlier_bar_never_emits_live_bars_or_stops_replay(t
 def test_stop_replay_after_deep_history_jump_stays_on_historical_window_until_jump_latest(tmp_path):
     async def main():
         step_ms = 3_600_000
-        # 7,500 bars so jump_to(index 100) leaves has_more_after=True (deep historical window).
-        history = _make_tf_bars(7_500, step_ms)
+        # 12,500 bars (> DEFAULT_WINDOW=10,000) so jump_to(index 100) promotes to a deep historical window
+        # with has_more_after=True instead of fitting inside the live feed's default window.
+        history = _make_tf_bars(12_500, step_ms)
         market = MultiTfMarket({(BTC["instrumentId"], "1h"): (history, step_ms)})
         app = ChartApp(market, tmp_path / "data", tmp_path / "indicators")
         try:

@@ -102,18 +102,60 @@ export function resolveTargetChartId(layout: Layout): string | null {
   return layout.charts.find(id => !layout.lockedCharts?.[id]) ?? null;
 }
 
-/** Handle an incoming `openTarget` for a mounted Chart panel: focus a chart pane, attach a user indicator, open an alert, or route an instrument jump. */
+export interface BlankChartTakeover {
+  canTakeover: () => boolean;
+  showLayout: (layout: Layout) => void;
+}
+
+/** Handle an incoming `openTarget` for a mounted Chart panel: focus a chart pane, attach a user indicator, open an alert,
+    take over an empty `<ChartStart mode="welcome">` panel, or route an instrument jump. */
 export function acceptChartTarget(
   ctx: ModuleContext,
   panelId: string,
   objectId: string,
   notify?: ChartPanelNotify,
+  blankTakeover?: BlankChartTakeover,
 ): boolean | Promise<boolean | PanelRef> {
   if (objectId.startsWith("watchlist:") || objectId.startsWith("screen:")) {
     return ctx.platform.panels.openTarget({ module: "market", panelType: "main", objectId });
   }
   const layout = store.getState().layouts[panelId];
-  if (!layout) return false;
+  if (!layout) {
+    if (!blankTakeover?.canTakeover()) return false;
+    const chartMatch = /^chart:(.+)$/.exec(objectId);
+    if (chartMatch) {
+      const chartId = chartMatch[1];
+      if (!store.getState().charts[chartId] && workspaceChartCount(panelId) >= MAX_WORKSPACE_CHARTS) {
+        notify?.(t("Workspace limit is 8 charts. Close a chart in another panel first."), true);
+        return true;
+      }
+      openChart(ctx, chartId);
+      blankTakeover.showLayout(
+        withLayoutDefaults({ arrangement: "1", charts: [chartId], active: chartId, sync: NO_SYNC, favorites: DEFAULT_FAVORITES }),
+      );
+      return true;
+    }
+    const target = parseTarget(objectId);
+    if (target) {
+      if (workspaceChartCount(panelId) >= MAX_WORKSPACE_CHARTS) {
+        notify?.(t("Workspace limit is 8 charts. Close a chart in another panel first."), true);
+        return true;
+      }
+      return createChart(ctx, {
+        instrumentId: target.instrumentId,
+        timeframe: target.timeframe,
+        priceBasis: target.priceBasis,
+        importId: target.importId,
+      }).then(chartId => {
+        if (target.date) focusChart(chartId, { at: Date.parse(`${target.date}T12:00:00Z`), instrumentId: target.instrumentId });
+        blankTakeover.showLayout(
+          withLayoutDefaults({ arrangement: "1", charts: [chartId], active: chartId, sync: NO_SYNC, favorites: DEFAULT_FAVORITES }),
+        );
+        return true;
+      });
+    }
+    return false;
+  }
   const userIndicatorId = parseUserIndicatorTarget(objectId);
   if (userIndicatorId) {
     const targetChartId = resolveTargetChartId(layout);
@@ -227,7 +269,11 @@ function objectTarget(input: Json) {
   return /^(chart|watchlist|alert|screen):(.+)$/.exec(input.objectId);
 }
 
-export async function initialLayout(ctx: ModuleContext): Promise<Layout> {
+export type InitialPanelResult =
+  | { kind: "layout"; layout: Layout }
+  | { kind: "welcome" };
+
+export async function resolveInitialPanel(ctx: ModuleContext): Promise<InitialPanelResult> {
   const input = ctx.initialState;
   if (isPanelState(input)) {
     // A copied workspace's panels name the original's charts; its own copies stand for them.
@@ -247,7 +293,7 @@ export async function initialLayout(ctx: ModuleContext): Promise<Layout> {
       ...(lockedCharts ? { lockedCharts } : {}),
     });
     for (const chartId of layout.charts) openChart(ctx, chartId);
-    return layout;
+    return { kind: "layout", layout };
   }
   const object = objectTarget(input);
   if (object?.[1] === "chart") {
@@ -256,16 +302,33 @@ export async function initialLayout(ctx: ModuleContext): Promise<Layout> {
       throw failure("invalid_input", t("Workspace limit is 8 charts. Close a chart in another panel first."));
     }
     openChart(ctx, chartId);
-    return withLayoutDefaults({ arrangement: "1", charts: [chartId], active: chartId, sync: NO_SYNC, favorites: DEFAULT_FAVORITES });
+    return {
+      kind: "layout",
+      layout: withLayoutDefaults({ arrangement: "1", charts: [chartId], active: chartId, sync: NO_SYNC, favorites: DEFAULT_FAVORITES }),
+    };
   }
   if (workspaceChartCount() >= MAX_WORKSPACE_CHARTS) {
     throw failure("invalid_input", t("Workspace limit is 8 charts. Close a chart in another panel first."));
   }
   const target = parseTarget(typeof input === "object" && input !== null && !Array.isArray(input) ? input.objectId : null);
-  const chartId = await createChart(ctx, target ? { instrumentId: target.instrumentId, timeframe: target.timeframe, priceBasis: target.priceBasis, importId: target.importId } : {});
-  // Noon UTC falls inside that day's bar on every exchange calendar.
-  if (target?.date) focusChart(chartId, { at: Date.parse(`${target.date}T12:00:00Z`), instrumentId: target.instrumentId });
-  return withLayoutDefaults({ arrangement: "1", charts: [chartId], active: chartId, sync: NO_SYNC, favorites: DEFAULT_FAVORITES });
+  if (target) {
+    const chartId = await createChart(ctx, { instrumentId: target.instrumentId, timeframe: target.timeframe, priceBasis: target.priceBasis, importId: target.importId });
+    // Noon UTC falls inside that day's bar on every exchange calendar.
+    if (target.date) focusChart(chartId, { at: Date.parse(`${target.date}T12:00:00Z`), instrumentId: target.instrumentId });
+    return {
+      kind: "layout",
+      layout: withLayoutDefaults({ arrangement: "1", charts: [chartId], active: chartId, sync: NO_SYNC, favorites: DEFAULT_FAVORITES }),
+    };
+  }
+  const cold = await post(ctx, "/charts/cold-start", {});
+  if (cold.instrument) {
+    const chartId = await createChart(ctx, { instrumentId: cold.instrument.instrumentId });
+    return {
+      kind: "layout",
+      layout: withLayoutDefaults({ arrangement: "1", charts: [chartId], active: chartId, sync: NO_SYNC, favorites: DEFAULT_FAVORITES }),
+    };
+  }
+  return { kind: "welcome" };
 }
 
 /** Serialize one mounted panel's state for workspace Save (preserving clean lockedCharts and finite chart revisions). */
@@ -334,10 +397,24 @@ function mountPanel(element: HTMLElement, ctx: ModuleContext) {
   stops.push(registerPanelEmptyHandler(panelId, () => {
     if (!disposed && ctx.panelRef) void ctx.platform.panels.close(ctx.panelRef).catch(() => undefined);
   }));
+  let panelMode: "loading" | "welcome" | "error" | "layout" = "loading";
+  let takingOver = false;
   const show = (rawLayout: Layout) => {
-    if (disposed) return;
+    if (disposed || panelMode === "layout") return;
+    panelMode = "layout";
+    takingOver = false;
     const layout = withLayoutDefaults(rawLayout);
-    const ui = newPanelUi(layout);
+    const prevUi = store.getState().ui[panelId];
+    const ui = {
+      ...newPanelUi(layout),
+      ...(prevUi ? {
+        rightPanel: prevUi.rightPanel,
+        rightWidth: prevUi.rightWidth,
+        bottomPanel: prevUi.bottomPanel,
+        bottomHeight: prevUi.bottomHeight,
+        script: prevUi.script,
+      } : {}),
+    };
     const object = objectTarget(ctx.initialState);
     if (object?.[1] === "alert") {
       ui.rightPanel = "alerts";
@@ -353,21 +430,50 @@ function mountPanel(element: HTMLElement, ctx: ModuleContext) {
     render(<ChartPanel ctx={ctx} panelId={panelId} />);
     void consumePendingIndicator(pendingIndicatorRef, ctx, layout.active, notify);
   };
-  // A chart that cannot open leaves the panel its recovery state: retry, symbol search, or network settings.
-  void initialLayout(ctx).then(show, error => {
-    if (disposed) return;
-    render(<ChartStart ctx={ctx} problem={error instanceof Error ? error.message : String((error as { message?: unknown })?.message ?? error)}
+  const blankTakeover: BlankChartTakeover = {
+    canTakeover: () => !disposed && !takingOver && panelMode === "welcome",
+    showLayout: nextLayout => show(nextLayout),
+  };
+  const pickFromStart = async (instrument: { instrumentId: string }) => {
+    if (disposed || panelMode === "layout" || takingOver) return;
+    takingOver = true;
+    try {
+      await pickChartStartInstrument(ctx, panelId, instrument, show);
+    } finally {
+      takingOver = false;
+    }
+  };
+  const applyInitial = (result: InitialPanelResult) => {
+    if (disposed || panelMode === "layout" || takingOver) return;
+    if (result.kind === "layout") {
+      show(result.layout);
+      return;
+    }
+    panelMode = "welcome";
+    render(<ChartStart key="welcome" ctx={ctx} panelId={panelId} mode="welcome" onPick={pickFromStart} />);
+  };
+  // Blank cold start renders full-chrome empty canvas; real errors render the recovery state.
+  void resolveInitialPanel(ctx).then(applyInitial, error => {
+    if (disposed || panelMode === "layout" || takingOver) return;
+    panelMode = "error";
+    render(<ChartStart key="error" ctx={ctx} panelId={panelId} mode="error" problem={error instanceof Error ? error.message : String((error as { message?: unknown })?.message ?? error)}
       onRetry={async () => {
-        const layout = await initialLayout(ctx);
-        show(layout);
+        if (disposed || panelMode === "layout" || takingOver) return;
+        const result = await resolveInitialPanel(ctx);
+        applyInitial(result);
       }}
-      onPick={async instrument => {
-        await pickChartStartInstrument(ctx, panelId, instrument, show);
-      }} />);
+      onPick={pickFromStart} />);
   });
 
   return {
-    acceptTarget: (objectId: string) => acceptChartTarget(ctx, panelId, objectId, notify),
+    acceptTarget: (objectId: string) => {
+      const accepted = acceptChartTarget(ctx, panelId, objectId, notify, blankTakeover);
+      if (accepted instanceof Promise && panelMode === "welcome") {
+        takingOver = true;
+        return accepted.finally(() => { takingOver = false; });
+      }
+      return accepted;
+    },
     prepareSave: async (): Promise<void> => {
       const layout = store.getState().layouts[panelId];
       if (layout) await settleCharts(layout.charts);

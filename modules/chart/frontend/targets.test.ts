@@ -381,4 +381,72 @@ describe("Chart target parser & imported-data selection routing", () => {
     expect((committed[0] as Array<{ value: { definition: { source: string; id: string } } }>)[0].value.definition)
       .toEqual({ source: "user", id: "rsi_plus.py" });
   });
+
+  it("takes over an empty <ChartStart mode='welcome'> panel on instrument:* and chart:* targets instead of opening a second panel (R2-M2)", async () => {
+    const createdDoc = {
+      id: "c-welcome-takeover",
+      instrument: { instrumentId: "us:NVDA", displaySymbol: "NVDA" },
+      series: { seriesId: "s-nvda", instrumentId: "us:NVDA", timeframe: "15m", priceBasis: "last", importId: null },
+    } as unknown as ChartDocument;
+
+    const ctx = {
+      routes: {
+        fetch: vi.fn(async (path: string) => {
+          if (path === "/charts/create") {
+            return {
+              ok: true,
+              json: async () => ({
+                chartId: "c-welcome-takeover",
+                revision: 1,
+                drawingGroup: "g",
+                canUndo: false,
+                canRedo: false,
+                document: createdDoc,
+              }),
+            };
+          }
+          return { ok: true, json: async () => ({}) };
+        }),
+        websocket: vi.fn(() => ({ close: vi.fn(), send: vi.fn(), addEventListener: vi.fn(), removeEventListener: vi.fn() })),
+      },
+    } as unknown as ModuleContext;
+
+    let inWelcome = true;
+    const shownLayouts: unknown[] = [];
+    const takeover = {
+      canTakeover: () => inWelcome,
+      showLayout: (layout: ReturnType<typeof withLayoutDefaults>) => {
+        inWelcome = false;
+        shownLayouts.push(layout);
+        store.setState(state => ({ layouts: { ...state.layouts, "p-welcome": layout } }));
+      },
+    };
+
+    // Instrument target takes over blank welcome panel and transitions it to a real layout.
+    const accepted = await acceptChartTarget(ctx, "p-welcome", "instrument:us:NVDA/15m", undefined, takeover);
+    expect(accepted).toBe(true);
+    expect(shownLayouts).toHaveLength(1);
+    expect(store.getState().layouts["p-welcome"]?.charts).toEqual(["c-welcome-takeover"]);
+
+    // When a panel is NOT in welcome mode (canTakeover() === false) and has no layout yet, acceptChartTarget returns false.
+    expect(acceptChartTarget(ctx, "p-loading", "instrument:us:NVDA/15m", undefined, {
+      canTakeover: () => false,
+      showLayout: vi.fn(),
+    })).toBe(false);
+
+    // chart:<id> target also takes over a blank welcome panel cleanly.
+    let chartWelcome = true;
+    const chartShown: unknown[] = [];
+    const acceptedChart = acceptChartTarget(ctx, "p-welcome-2", "chart:c-existing", undefined, {
+      canTakeover: () => chartWelcome,
+      showLayout: layout => {
+        chartWelcome = false;
+        chartShown.push(layout);
+        store.setState(state => ({ layouts: { ...state.layouts, "p-welcome-2": layout } }));
+      },
+    });
+    expect(acceptedChart).toBe(true);
+    expect(chartShown).toHaveLength(1);
+    expect(store.getState().layouts["p-welcome-2"]?.active).toBe("c-existing");
+  });
 });

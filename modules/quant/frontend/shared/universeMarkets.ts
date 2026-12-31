@@ -2,6 +2,8 @@
 import type { DataSettings } from "../objects";
 
 export const EQUITY_MARKETS = new Set(["CN", "US", "HK", "TW"]);
+export const FUND_ASSET_CLASSES = new Set(["etf", "fund"]);
+const FUNDAMENTALS_INELIGIBLE_CLASSES = new Set(["etf", "fund", "fixed_income", "bond", "warrant", "commodity"]);
 export const CN_VENUES = new Set(["XSHG", "XSHE", "BJSE", "SSE", "SZSE", "CN", "CN_A"]);
 export const HK_VENUES = new Set(["XHKG", "HKEX", "HK"]);
 export const TW_VENUES = new Set(["XTAI", "ROCO", "TWSE", "TPEX", "TW"]);
@@ -57,8 +59,31 @@ function scopeHasList(scope: unknown): boolean {
   return Boolean(rec.list || rec.listId);
 }
 
-/** Return true only when the universe can contain equities (hidden on pure crypto / FX / CFD universes). */
-export function isEquityUniverse(data: DataSettings | undefined, markets?: readonly string[]): boolean {
+function extractInstrumentRecord(entry: unknown): Record<string, unknown> | null {
+  if (!entry || typeof entry !== "object") return null;
+  const rec = entry as Record<string, unknown>;
+  const inst = rec.instrument && typeof rec.instrument === "object" ? rec.instrument : rec;
+  return inst as Record<string, unknown>;
+}
+
+/** True when all explicit symbols in `data` carry instrument metadata identifying them strictly as ETFs / funds. */
+function isExplicitPureFundSymbols(data: DataSettings | undefined): boolean {
+  if (!data) return false;
+  if (data.index || scopeHasList(data)) return false;
+  const scope = data.universe === "code" ? data.candidates : data;
+  if (!scope || scope.index || scopeHasList(scope)) return false;
+  const syms: readonly unknown[] = Array.isArray(scope.symbols) ? scope.symbols : [];
+  if (syms.length === 0) return false;
+  return syms.every(entry => {
+    const inst = extractInstrumentRecord(entry);
+    if (!inst) return false;
+    const ac = String(inst.assetClass ?? "").trim().toLowerCase();
+    return FUND_ASSET_CLASSES.has(ac);
+  });
+}
+
+/** Return true when the universe can contain equities OR ETFs/funds that have split/dividend adjustments. */
+export function isPriceAdjustableUniverse(data: DataSettings | undefined, markets?: readonly string[]): boolean {
   if (Array.isArray(markets) && markets.length > 0) {
     return markets.some(m => EQUITY_MARKETS.has(String(m).toUpperCase()));
   }
@@ -79,10 +104,7 @@ export function isEquityUniverse(data: DataSettings | undefined, markets?: reado
       if (upper.includes("/") || upper.endsWith("=X") || upper.endsWith("=F") || upper.startsWith("^")) return false;
       return true;
     }
-    const rec = entry && typeof entry === "object" ? (entry as Record<string, unknown>) : undefined;
-    const inst = (rec && typeof rec.instrument === "object" && rec.instrument !== null
-      ? rec.instrument
-      : rec) as Record<string, unknown> | undefined;
+    const inst = extractInstrumentRecord(entry);
     if (!inst) return false;
     const ac = String(inst.assetClass ?? "").toLowerCase();
     const mt = String(inst.marketType ?? "").toLowerCase();
@@ -95,6 +117,36 @@ export function isEquityUniverse(data: DataSettings | undefined, markets?: reado
   });
 }
 
+export interface EquityUniverseOptions {
+  hasFundamentalsEligible?: boolean | null;
+  capabilities?: unknown;
+}
+
+/** Return true only when the universe can contain corporate equities eligible for financial-statement fundamentals
+    (excludes pure crypto / FX / CFD universes AND pure ETF / fund universes). */
+export function isEquityUniverse(
+  data: DataSettings | undefined,
+  markets?: readonly string[],
+  opts?: EquityUniverseOptions,
+): boolean {
+  if (typeof opts?.hasFundamentalsEligible === "boolean") {
+    return opts.hasFundamentalsEligible;
+  }
+  if (Array.isArray(opts?.capabilities) && opts.capabilities.length > 0) {
+    return opts.capabilities.some(item => {
+      if (!item || typeof item !== "object") return false;
+      const rec = item as Record<string, unknown>;
+      const mkt = String(rec.market ?? "").trim().toUpperCase();
+      const ac = String(rec.assetClass ?? "").trim().toLowerCase();
+      return EQUITY_MARKETS.has(mkt) && !FUNDAMENTALS_INELIGIBLE_CLASSES.has(ac);
+    });
+  }
+  if (isExplicitPureFundSymbols(data)) {
+    return false;
+  }
+  return isPriceAdjustableUniverse(data, markets);
+}
+
 export interface SignalUniverseFlags {
   hasPerp: boolean;
   hasCn: boolean;
@@ -102,7 +154,9 @@ export interface SignalUniverseFlags {
   hasPriceLimitMarket: boolean;
   hasEquity: boolean;
   isPurePerp: boolean;
+  isAutoLongOnlyMarket: boolean;
   isPureCryptoOrFx: boolean;
+  isPureFxOrCfd: boolean;
   resolved: boolean;
 }
 
@@ -115,13 +169,17 @@ export function signalUniverseFlags(
     ? [...new Set(markets.map(m => String(m ?? "").trim().toUpperCase()).filter(Boolean))]
     : [];
   if (normMarkets.length > 0) {
+    const tradable = normMarkets.filter(m => m !== "INDEX");
+    const targetMarkets = tradable.length > 0 ? tradable : normMarkets;
     const hasPerp = normMarkets.includes("CRYPTO_PERP");
     const hasCn = normMarkets.includes("CN");
     const hasHk = normMarkets.includes("HK");
     const hasTw = normMarkets.includes("TW");
     const hasEquity = normMarkets.some(m => EQUITY_MARKETS.has(m));
-    const isPurePerp = normMarkets.every(m => m === "CRYPTO_PERP");
-    const isPureCryptoOrFx = normMarkets.every(m => m === "CRYPTO_SPOT" || m === "CRYPTO_PERP" || m === "FX" || m === "MT5_CFD");
+    const isPurePerp = targetMarkets.every(m => m === "CRYPTO_PERP");
+    const isAutoLongOnlyMarket = targetMarkets.every(m => m === "CN" || m === "CRYPTO_SPOT");
+    const isPureCryptoOrFx = targetMarkets.every(m => m === "CRYPTO_SPOT" || m === "CRYPTO_PERP" || m === "FX" || m === "MT5_CFD");
+    const isPureFxOrCfd = targetMarkets.every(m => m === "FX" || m === "MT5_CFD");
     return {
       hasPerp,
       hasCn,
@@ -129,7 +187,9 @@ export function signalUniverseFlags(
       hasPriceLimitMarket: hasCn || hasTw,
       hasEquity,
       isPurePerp,
+      isAutoLongOnlyMarket,
       isPureCryptoOrFx,
+      isPureFxOrCfd,
       resolved: true,
     };
   }
@@ -140,7 +200,9 @@ export function signalUniverseFlags(
     hasPriceLimitMarket: true,
     hasEquity: true,
     isPurePerp: false,
+    isAutoLongOnlyMarket: false,
     isPureCryptoOrFx: false,
+    isPureFxOrCfd: false,
     resolved: false,
   };
   if (!data) return unresolved;
@@ -156,6 +218,8 @@ export function signalUniverseFlags(
   let hasTw = false;
   let hasEquity = false;
   let hasNonCryptoOrFx = false;
+  let hasNonFxOrCfd = false;
+  let hasNonAutoLongOnly = false;
   let count = 0;
 
   // An index universe in Quant represents equity constituents (e.g. S&P 500, CSI 300, HSI, TAIEX).
@@ -164,6 +228,7 @@ export function signalUniverseFlags(
     hasEquity = true;
     hasNonPerp = true;
     hasNonCryptoOrFx = true;
+    hasNonFxOrCfd = true;
     const rawIdx: unknown = typeof scope.index === "object" && scope.index !== null && "instrument" in scope.index && scope.index.instrument
       ? scope.index.instrument
       : scope.index;
@@ -174,7 +239,9 @@ export function signalUniverseFlags(
     const idxVenue = idxRec
       ? String(idxRec.venueId ?? "").trim().toUpperCase()
       : (idxSym.includes(":") ? idxSym.split(":", 1)[0] : "");
-    if (CN_VENUES.has(idxVenue) || idxSym.endsWith(".SH") || idxSym.endsWith(".SS") || idxSym.endsWith(".SZ") || idxSym.endsWith(".BJ")) hasCn = true;
+    const idxIsCn = CN_VENUES.has(idxVenue) || idxSym.endsWith(".SH") || idxSym.endsWith(".SS") || idxSym.endsWith(".SZ") || idxSym.endsWith(".BJ");
+    if (idxIsCn) hasCn = true;
+    else hasNonAutoLongOnly = true;
     if (HK_VENUES.has(idxVenue) || idxSym.endsWith(".HK") || idxSym === "^HSI" || idxSym === "^HSCE" || idxSym === "^HSTECH") hasHk = true;
     if (TW_VENUES.has(idxVenue) || idxSym.endsWith(".TW") || idxSym.endsWith(".TWO") || idxSym === "^TWII") hasTw = true;
   }
@@ -188,22 +255,21 @@ export function signalUniverseFlags(
       const isPerp = looksLikePerpSymbol(up);
       if (isPerp) hasPerp = true;
       else hasNonPerp = true;
-      if (CN_VENUES.has(prefix) || up.endsWith(".SH") || up.endsWith(".SS") || up.endsWith(".SZ") || up.endsWith(".BJ")) hasCn = true;
+      const isCn = CN_VENUES.has(prefix) || up.endsWith(".SH") || up.endsWith(".SS") || up.endsWith(".SZ") || up.endsWith(".BJ");
+      if (isCn) hasCn = true;
       if (HK_VENUES.has(prefix) || up.endsWith(".HK") || up === "^HSI" || up === "^HSCE" || up === "^HSTECH") hasHk = true;
       if (TW_VENUES.has(prefix) || up.endsWith(".TW") || up.endsWith(".TWO") || up === "^TWII") hasTw = true;
-      const isCryptoOrFx = Boolean(
-        isPerp
-        || (prefix && (NON_EQUITY_VENUES.has(prefix) || prefix.startsWith("MT5")))
-        || up.includes("/")
-        || up.endsWith("=X"),
-      );
+      const isFxOrMt5 = prefix === "FX" || prefix.startsWith("MT5") || up.endsWith("=X");
+      const isCryptoSpot = !isPerp && !isFxOrMt5 && ((Boolean(prefix) && NON_EQUITY_VENUES.has(prefix)) || up.includes("/"));
+      const isCryptoOrFx = isPerp || isFxOrMt5 || isCryptoSpot;
+      if (!isCn && !isCryptoSpot) hasNonAutoLongOnly = true;
       if (!isCryptoOrFx) hasNonCryptoOrFx = true;
+      if (!isFxOrMt5) hasNonFxOrCfd = true;
       if (!isCryptoOrFx && !up.endsWith("=F") && !up.startsWith("^")) hasEquity = true;
       continue;
     }
-    const rec = raw && typeof raw === "object" ? (raw as Record<string, unknown>) : null;
-    if (!rec) continue;
-    const inst = (rec.instrument && typeof rec.instrument === "object" ? rec.instrument : rec) as Record<string, unknown>;
+    const inst = extractInstrumentRecord(raw);
+    if (!inst) continue;
     count += 1;
     const mt = String(inst.marketType ?? "").toLowerCase();
     const ac = String(inst.assetClass ?? "").toLowerCase();
@@ -212,22 +278,16 @@ export function signalUniverseFlags(
     const isPerp = mt === "swap" || mt === "perpetual" || mt === "perp" || ac === "crypto_perp" || (!mt && looksLikePerpSymbol(sym));
     if (isPerp) hasPerp = true;
     else hasNonPerp = true;
-    if (CN_VENUES.has(venue) || sym.endsWith(".SH") || sym.endsWith(".SS") || sym.endsWith(".SZ") || sym.endsWith(".BJ")) hasCn = true;
+    const isCn = CN_VENUES.has(venue) || sym.endsWith(".SH") || sym.endsWith(".SS") || sym.endsWith(".SZ") || sym.endsWith(".BJ");
+    if (isCn) hasCn = true;
     if (HK_VENUES.has(venue) || sym.endsWith(".HK") || sym === "^HSI" || sym === "^HSCE" || sym === "^HSTECH") hasHk = true;
     if (TW_VENUES.has(venue) || sym.endsWith(".TW") || sym.endsWith(".TWO") || sym === "^TWII") hasTw = true;
-    const isCryptoOrFx = Boolean(
-      isPerp
-      || ac === "crypto"
-      || ac === "fx"
-      || ac === "forex"
-      || ac === "precious_metal"
-      || ac === "cfd"
-      || NON_EQUITY_VENUES.has(venue)
-      || venue.startsWith("MT5")
-      || sym.includes("/")
-      || sym.endsWith("=X"),
-    );
+    const isFxOrMt5 = ac === "fx" || ac === "forex" || ac === "precious_metal" || ac === "cfd" || venue === "FX" || venue.startsWith("MT5") || sym.endsWith("=X");
+    const isCryptoSpot = !isPerp && !isFxOrMt5 && (ac === "crypto" || NON_EQUITY_VENUES.has(venue) || sym.includes("/"));
+    const isCryptoOrFx = isPerp || isFxOrMt5 || isCryptoSpot;
+    if (!isCn && !isCryptoSpot) hasNonAutoLongOnly = true;
     if (!isCryptoOrFx) hasNonCryptoOrFx = true;
+    if (!isFxOrMt5) hasNonFxOrCfd = true;
     const isNonEquity = NON_EQUITY_ASSET_CLASSES.has(ac) || mt === "swap" || mt === "cfd" || mt === "future" || mt === "option" || isCryptoOrFx;
     if (!isNonEquity) hasEquity = true;
   }
@@ -238,7 +298,21 @@ export function signalUniverseFlags(
     hasPriceLimitMarket: hasCn || hasTw,
     hasEquity,
     isPurePerp: hasPerp && !hasNonPerp,
+    isAutoLongOnlyMarket: !hasNonAutoLongOnly && count > 0,
     isPureCryptoOrFx: !hasNonCryptoOrFx && count > 0,
+    isPureFxOrCfd: !hasNonFxOrCfd && count > 0,
     resolved: count > 0,
   };
+}
+
+/** Hide Short borrow when running long-only, pure perp (funding applies), or auto mode on CN/Crypto Spot (long-only). */
+export function shouldShowSignalShortBorrow(
+  portfolioMode: string | undefined,
+  flags: SignalUniverseFlags,
+): boolean {
+  const mode = portfolioMode || "auto";
+  if (mode === "long_only") return false;
+  if (flags.isPurePerp) return false;
+  if (mode === "auto" && flags.isAutoLongOnlyMarket) return false;
+  return true;
 }

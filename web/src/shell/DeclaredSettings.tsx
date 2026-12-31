@@ -3,7 +3,7 @@
    "Reset to global"; global-only settings follow global there and cannot be changed. */
 import { useCallback, useEffect, useId, useRef, useState, type ReactNode } from "react";
 import {
-  normalizeHexColor, tokenValue, translator, TxButton, TxColorInput, TxInput, TxRow, TxSegmented, TxSelect, TxSlider,
+  isImeComposing, normalizeHexColor, tokenValue, translator, TxButton, TxColorInput, TxInput, TxRow, TxSegmented, TxSelect, TxSlider,
   TxSettingsGroup, TxSettingsNote, TxStatus, TxSwitch, TxTooltip, useThemeVersion, type Json, type Platform, type Translate,
 } from "@talyx/sdk";
 import { applyTheme, DEFAULT_THEME, type ThemePolarity } from "../design/theme";
@@ -322,6 +322,7 @@ function Control({ name, spec, words, value, disabled, error, errorId, resetKey,
     }}
     onBlur={commit}
     onKeyDown={event => {
+      if (isImeComposing(event)) return;
       if (event.key === "Enter") {
         commit();
       } else if (event.key === "Escape" && (draft !== String(value ?? "") || Boolean(error))) {

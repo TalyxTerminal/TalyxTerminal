@@ -443,6 +443,11 @@ class ConversationStore:
                         for step in running:
                             step.update(state="failed" if state == "budget_exceeded" else state, finishedAt=value["finishedAt"])
                         self.card(value["conversationId"], turn_id, card)
+            if state in TERMINAL:
+                for row in self.db.execute("SELECT value FROM cards WHERE turn_id=? AND json_extract(value,'$.type')='thinking' AND json_extract(value,'$.finishedAt') IS NULL", (turn_id,)).fetchall():
+                    card = json.loads(row[0])
+                    card["finishedAt"] = value["finishedAt"]
+                    self.card(value["conversationId"], turn_id, card)
             return result
 
     def active(self, conversation_id):
@@ -612,12 +617,16 @@ class ConversationStore:
                 value.update(state="interrupted", version=value["version"] + 1)
                 self.db.execute("UPDATE approvals SET state='interrupted',value=? WHERE id=?", (encode(value), value["id"]))
                 self.card(value["conversationId"], value["turnId"], {"type": "approval", **value})
-            for row in self.db.execute("SELECT conversation,turn_id,value FROM cards WHERE json_extract(value,'$.type') IN ('task','process_group')" + scope, values).fetchall():
+            for row in self.db.execute("SELECT conversation,turn_id,value FROM cards WHERE json_extract(value,'$.type') IN ('task','process_group','thinking')" + scope, values).fetchall():
                 value = json.loads(row["value"])
                 if conversations is None and self.turn(row["turn_id"])["state"] in {"waiting_approval","waiting_business"}:
                     continue
                 if value["type"] == "task":
                     value.update(type="result", state="interrupted")
+                elif value["type"] == "thinking":
+                    if value.get("finishedAt") is not None:
+                        continue
+                    value["finishedAt"] = time.time()
                 else:
                     pending = [step for step in value["steps"] if step["state"] in {"running", "waiting"}]
                     if not pending:

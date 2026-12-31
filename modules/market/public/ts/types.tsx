@@ -499,9 +499,41 @@ total: number
 rows: number
 bytes: number
 failed: number
+canRetry?: boolean
+failures?: Failure[]
 waitingFor: (string | null)
 waitingUntil: (string | null)
 interruption: (string | null)
+}
+export interface Failure {
+target: string
+instrumentId: (string | null)
+kind: string
+problem: Problem
+}
+export interface Problem {
+code: ("not_found" | "no_data" | "unsupported" | "source_unavailable" | "network_unreachable" | "rate_limited" | "unauthorized" | "forbidden" | "fill_too_large" | "disk_full" | "cancelled" | "local_program_off" | "payment_required" | "cost_exceeded")
+message: string
+program?: (string | null)
+sourceName?: (string | null)
+sourceId: (string | null)
+/**
+ * Source HTTP status when there was one (e.g. 451).
+ */
+status: (number | null)
+retryAt: (TimestampNs | null)
+remedy?: (Remedy | null)
+}
+export interface Remedy {
+label: string
+action: string
+input?: {
+[k: string]: unknown
+}
+view?: (string | null)
+props?: ({
+[k: string]: unknown
+} | null)
 }
 export interface DownloadState {
 state: string
@@ -633,36 +665,6 @@ conflicts?: ({
 [k: string]: unknown
 }[] | null)
 remedy?: (Remedy | null)
-}
-export interface Failure {
-target: string
-instrumentId: (string | null)
-kind: string
-problem: Problem
-}
-export interface Problem {
-code: ("not_found" | "no_data" | "unsupported" | "source_unavailable" | "network_unreachable" | "rate_limited" | "unauthorized" | "forbidden" | "fill_too_large" | "disk_full" | "cancelled" | "local_program_off" | "payment_required" | "cost_exceeded")
-message: string
-program?: (string | null)
-sourceName?: (string | null)
-sourceId: (string | null)
-/**
- * Source HTTP status when there was one (e.g. 451).
- */
-status: (number | null)
-retryAt: (TimestampNs | null)
-remedy?: (Remedy | null)
-}
-export interface Remedy {
-label: string
-action: string
-input?: {
-[k: string]: unknown
-}
-view?: (string | null)
-props?: ({
-[k: string]: unknown
-} | null)
 }
 export interface Export {
 /**
@@ -950,7 +952,7 @@ items: Match[]
 nextCursor: (string | null)
 }
 export interface Match {
-status: ("found" | "redirect" | "ambiguous" | "not_found")
+status: ("found" | "redirect" | "ambiguous" | "not_found" | "unavailable")
 symbol: string
 instrument?: (Instrument | null)
 previousId?: (string | null)
@@ -960,6 +962,7 @@ externalIds?: ({
 [k: string]: string
 } | null)
 conflicts?: (Conflict[] | null)
+problem?: (Problem | null)
 }
 export interface CodePeriod {
 code: string
@@ -1758,7 +1761,7 @@ nextCursor: (string | null)
 }
 export interface QuoteItem {
 symbol: string
-instrumentId: string
+instrumentId?: (string | null)
 quote: (Quote | null)
 problem: ({
 [k: string]: unknown
@@ -2487,9 +2490,7 @@ timeframe?: string
 /**
  * Structured filter predicates on supported fields (price/volume, order flow: buyVolume/sellVolume/delta, 37 canonical equity metrics, CN margin, crypto: market_cap/funding_8h/oi/fdv).
  */
-conditions?: ({
-[k: string]: unknown
-}[] | null)
+conditions?: (ScreenCondition[] | null)
 /**
  * Vectorized expression supporting technical indicators (sma, ema, rsi, macd, atr, bbands, etc.) and fields: open, high, low, close, volume, turnover, pct, buyVolume, sellVolume, delta, market_cap, pe_ttm, pb_mrq, roe_ttm, revenue_ttm, fdv, financing_net_buy, funding_8h, oi.
  */
@@ -2518,7 +2519,7 @@ groupBy?: (string | null)
 timeoutSeconds?: (number | null)
 }
 export interface ScreenScopeInput {
-kind?: (("market" | "watchlist" | "instruments") | null)
+kind?: (("market" | "watchlist" | "instruments" | "symbols") | null)
 market?: (string | null)
 universe?: (string | null)
 pool?: (string | null)
@@ -2528,6 +2529,14 @@ includeInactive?: boolean
 watchlistId?: (string | null)
 symbols?: (Symbol[] | null)
 instruments?: (Instrument[] | null)
+}
+export interface ScreenCondition {
+field: string
+op: (">" | ">=" | "<" | "<=" | "==" | "!=" | "gt" | "gte" | "lt" | "lte" | "eq" | "ne" | "between" | "in" | "not in" | "expr")
+rhs?: unknown
+lo?: unknown
+hi?: unknown
+label?: (string | null)
 }
 export interface ScreenResult {
 columns: TableColumn[]
@@ -2638,9 +2647,7 @@ scope: ScreenScopeInput
  * s seconds, m minutes, h hours, d days, w weeks, M or mo calendar months, y calendar years; aligned UTC unless instrument calendar specifies otherwise
  */
 timeframe?: string
-conditions?: ({
-[k: string]: unknown
-}[] | null)
+conditions?: (ScreenCondition[] | null)
 formula?: (string | null)
 sortBy?: (string | null)
 sortDir?: (("asc" | "desc") | null)
@@ -2685,9 +2692,7 @@ scope: {
  * s seconds, m minutes, h hours, d days, w weeks, M or mo calendar months, y calendar years; aligned UTC unless instrument calendar specifies otherwise
  */
 timeframe?: string
-conditions?: ({
-[k: string]: unknown
-}[] | null)
+conditions?: (ScreenCondition[] | null)
 formula?: (string | null)
 script?: (string | null)
 sortBy?: (string | null)

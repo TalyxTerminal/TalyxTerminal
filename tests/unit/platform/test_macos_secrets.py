@@ -78,6 +78,20 @@ class _FakeSecurityKeychain:
                 return subprocess.CompletedProcess(argv, 44, stdout="", stderr=self._msg("not_found"))
             return subprocess.CompletedProcess(argv, 0, stdout=f"{val}\n", stderr="")
 
+        if len(argv) >= 2 and argv[:2] == ["/usr/bin/security", "delete-generic-password"]:
+            assert stdin_text == ""
+            s_idx = argv.index("-s")
+            a_idx = argv.index("-a")
+            svc, acct = argv[s_idx + 1], argv[a_idx + 1]
+            if self.locked:
+                return subprocess.CompletedProcess(argv, 36, stdout="", stderr=self._msg("locked"))
+            if self.missing_keychain:
+                return subprocess.CompletedProcess(argv, 50, stdout="", stderr=self._msg("no_keychain"))
+            if (svc, acct) not in self.items:
+                return subprocess.CompletedProcess(argv, 44, stdout="", stderr=self._msg("not_found"))
+            del self.items[(svc, acct)]
+            return subprocess.CompletedProcess(argv, 0, stdout="", stderr="")
+
         if argv == ["/usr/bin/security", "-i"]:
             line = stdin_text.strip()
             assert line.startswith("add-generic-password "), f"Expected add-generic-password in -i mode, got {line!r}"
@@ -316,3 +330,58 @@ def test_secrets_wrapper_tracks_known_values_with_keychain_vault(tmp_path: Path)
     sec.write("demo", "api_key", None)
     assert sec.read("demo", "api_key") is None
     assert sec.known_values("demo") == []
+
+
+def test_keychain_vault_clear_cache_check_health_and_reset(tmp_path: Path):
+    kc = _FakeSecurityKeychain()
+    vault = KeychainVaultSecrets(tmp_path, security_runner=kc)
+    vault.write("k", "initial-secret")
+    assert vault._master_key is not None
+    vault.check_health()
+
+    # Locking keychain causes check_health to clear cached master key and fail with secret_store_failed.
+    kc.locked = True
+    with pytest.raises(ContractError) as exc_locked:
+        vault.check_health()
+    assert exc_locked.value.code == "secret_store_failed"
+    assert vault._master_key is None
+
+    # Unlocking restores check_health cleanly.
+    kc.locked = False
+    vault.check_health()
+    assert vault.read("k") == "initial-secret"
+
+    # Reset deletes secrets.enc, clears in-memory master key, removes keychain item, and allows fresh writes.
+    vault.reset()
+    assert not vault.vault_path.exists()
+    assert vault._master_key is None
+    assert (vault.service, "TALYX") not in kc.items
+
+    vault.write("k", "fresh-secret")
+    assert KeychainVaultSecrets(tmp_path, security_runner=kc).read("k") == "fresh-secret"
+
+
+def test_keychain_vault_check_health_probes_keychain_even_when_vault_does_not_exist(tmp_path: Path):
+    # Fresh empty data dir (no secrets.enc yet): item-not-found (exit 44) is healthy.
+    healthy_kc = _FakeSecurityKeychain()
+    empty_vault = KeychainVaultSecrets(tmp_path / "empty", security_runner=healthy_kc)
+    assert not empty_vault.vault_path.exists()
+    empty_vault.check_health()
+    assert len(healthy_kc.calls) == 1
+    assert healthy_kc.calls[0][0][:2] == ["/usr/bin/security", "find-generic-password"]
+
+    # Locked keychain (exit 36) MUST surface secret_store_failed even when secrets.enc does not exist yet.
+    locked_kc = _FakeSecurityKeychain(locked=True)
+    locked_empty = KeychainVaultSecrets(tmp_path / "empty-locked", security_runner=locked_kc)
+    assert not locked_empty.vault_path.exists()
+    with pytest.raises(ContractError) as exc_locked:
+        locked_empty.check_health()
+    assert exc_locked.value.code == "secret_store_failed"
+
+    # Missing keychain (exit 50) MUST surface secret_store_failed even when secrets.enc does not exist yet.
+    missing_kc = _FakeSecurityKeychain(missing_keychain=True)
+    missing_empty = KeychainVaultSecrets(tmp_path / "empty-missing", security_runner=missing_kc)
+    assert not missing_empty.vault_path.exists()
+    with pytest.raises(ContractError) as exc_missing:
+        missing_empty.check_health()
+    assert exc_missing.value.code == "secret_store_failed"

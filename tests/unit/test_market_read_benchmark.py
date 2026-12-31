@@ -1,8 +1,11 @@
 """Full-year Market benchmark checks the actual cohort and trading calendar outside the timed read."""
 
 import asyncio
+import sys
 
 import pytest
+
+pytestmark = pytest.mark.skipif(sys.platform != "win32", reason="scripts/perf_proc.py uses Windows kernel32 WinDLL")
 
 
 def test_year_benchmark_rejects_a_file_with_only_the_first_and_last_sessions(tmp_path, monkeypatch):

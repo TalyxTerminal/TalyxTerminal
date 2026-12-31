@@ -102,13 +102,17 @@ def test_okx_1s_sliding_window_rate_limit_no_3h_cliff_and_published_archive_pref
             loop = asyncio.get_running_loop()
             fake_clock = [100.0]
             call_times: list[float] = []
+            orig_loop_time = loop.time
+            orig_sleep = asyncio.sleep
+            bg_tasks = set(asyncio.all_tasks()) - {asyncio.current_task()}
 
-            monkeypatch.setattr(loop, "time", lambda: fake_clock[0])
-
-            async def fake_sleep(dt: float):
+            async def fake_sleep(dt: float, result=None):
+                # Exclude pre-existing Market background tasks (e.g. sleep(300)) so they cannot
+                # advance fake_clock past budget_s while allowing child gather tasks to advance it.
+                if asyncio.current_task() in bg_tasks:
+                    return await orig_sleep(dt, result=result)
                 fake_clock[0] += max(0.0, dt)
-
-            monkeypatch.setattr(asyncio, "sleep", fake_sleep)
+                return result
 
             class _FakeCcxtClient:
                 pass
@@ -138,9 +142,15 @@ def test_okx_1s_sliding_window_rate_limit_no_3h_cliff_and_published_archive_pref
                 return {"code": "0", "data": rows}
 
             crypto.egress = SimpleNamespace(json=fake_egress_json)
-            await crypto._okx_trades_history(
-                Target(okx_rec, []), stop_6h - 3600 * NS, stop_6h, max_pages=14, budget_s=4.5
-            )
+            monkeypatch.setattr(loop, "time", lambda: fake_clock[0])
+            monkeypatch.setattr(asyncio, "sleep", fake_sleep)
+            try:
+                await crypto._okx_trades_history(
+                    Target(okx_rec, []), stop_6h - 3600 * NS, stop_6h, max_pages=14, budget_s=4.5
+                )
+            finally:
+                monkeypatch.setattr(asyncio, "sleep", orig_sleep)
+                monkeypatch.setattr(loop, "time", orig_loop_time)
             assert len(call_times) >= 10
             for idx, ts in enumerate(call_times):
                 in_window = sum(1 for t2 in call_times if ts <= t2 < ts + 2.0)
@@ -706,69 +716,78 @@ def test_okx_pacer_enforced_on_429_retry_deadline_and_sequential_fallback(tmp_pa
             okx_rec = _crypto_record(market, "okx", "BTC/USDT", "BTC-USDT", "spot")
             loop = asyncio.get_running_loop()
             fake_clock = [200.0]
-            monkeypatch.setattr(loop, "time", lambda: fake_clock[0])
+            orig_loop_time = loop.time
+            orig_sleep = asyncio.sleep
+            bg_tasks = set(asyncio.all_tasks()) - {asyncio.current_task()}
 
-            async def fake_sleep(dt: float):
+            async def fake_sleep(dt: float, result=None):
+                if asyncio.current_task() in bg_tasks:
+                    return await orig_sleep(dt, result=result)
                 fake_clock[0] += max(0.0, dt)
+                return result
 
+            monkeypatch.setattr(loop, "time", lambda: fake_clock[0])
             monkeypatch.setattr(asyncio, "sleep", fake_sleep)
+            try:
+                # 1. Sequential fallback (custom publicGetMarketHistoryTrades client) MUST also stay <= 9 req / 2s.
+                seq_times: list[float] = []
 
-            # 1. Sequential fallback (custom publicGetMarketHistoryTrades client) MUST also stay <= 9 req / 2s.
-            seq_times: list[float] = []
+                class _SeqClient:
+                    async def publicGetMarketHistoryTrades(self, params: dict[str, str]):  # noqa: N802
+                        seq_times.append(fake_clock[0])
+                        base_id = 50_000 if params.get("type") == "2" else int(params["after"])
+                        return {
+                            "code": "0",
+                            "data": [
+                                {"tradeId": str(base_id - i), "ts": str((stop // 1_000_000) - (50_000 - (base_id - i)) * 20), "px": "50000", "sz": "0.1", "side": "buy"}
+                                for i in range(100)
+                            ],
+                        }
 
-            class _SeqClient:
-                async def publicGetMarketHistoryTrades(self, params: dict[str, str]):  # noqa: N802
-                    seq_times.append(fake_clock[0])
-                    base_id = 50_000 if params.get("type") == "2" else int(params["after"])
-                    return {
-                        "code": "0",
-                        "data": [
-                            {"tradeId": str(base_id - i), "ts": str((stop // 1_000_000) - (50_000 - (base_id - i)) * 20), "px": "50000", "sz": "0.1", "side": "buy"}
-                            for i in range(100)
-                        ],
-                    }
+                crypto.client = lambda *_a, **_kw: _SeqClient()
+                crypto.markets = AsyncMock(return_value={"BTC/USDT": {"id": "BTC-USDT"}})
+                await crypto._okx_trades_history(Target(okx_rec, []), stop - 3600 * NS, stop, max_pages=12, budget_s=4.5)
+                assert len(seq_times) >= 10
+                for idx, ts in enumerate(seq_times):
+                    in_win = sum(1 for t2 in seq_times if ts <= t2 < ts + 2.0)
+                    assert in_win <= 9, f"Sequential OKX exceeded 9 req/2s at idx={idx}: {in_win}"
 
-            crypto.client = lambda *_a, **_kw: _SeqClient()
-            crypto.markets = AsyncMock(return_value={"BTC/USDT": {"id": "BTC-USDT"}})
-            await crypto._okx_trades_history(Target(okx_rec, []), stop - 3600 * NS, stop, max_pages=12, budget_s=4.5)
-            assert len(seq_times) >= 10
-            for idx, ts in enumerate(seq_times):
-                in_win = sum(1 for t2 in seq_times if ts <= t2 < ts + 2.0)
-                assert in_win <= 9, f"Sequential OKX exceeded 9 req/2s at idx={idx}: {in_win}"
+                # 2. Fast-wave 429 retry whose pacer slot falls past deadline must NOT fire an unpaced retry call.
+                crypto._okx_hist_times.clear()
+                fake_clock[0] = 300.0
+                egress_calls = 0
 
-            # 2. Fast-wave 429 retry whose pacer slot falls past deadline must NOT fire an unpaced retry call.
-            crypto._okx_hist_times.clear()
-            fake_clock[0] = 300.0
-            egress_calls = 0
+                class _FastCcxt:
+                    pass
 
-            class _FastCcxt:
-                pass
+                _FastCcxt.__module__ = "ccxt.async_support.okx"
+                crypto.client = lambda *_a, **_kw: _FastCcxt()
 
-            _FastCcxt.__module__ = "ccxt.async_support.okx"
-            crypto.client = lambda *_a, **_kw: _FastCcxt()
+                # Wave 1 gets slots, triggers 429, then pacer is full for 2.05s > budget_s=1.5s!
+                async def wave_429_tight(_sid, _url, *, params=None, timeout=None):
+                    nonlocal egress_calls
+                    del timeout
+                    egress_calls += 1
+                    if (params or {}).get("type") == "2":
+                        return {
+                            "code": "0",
+                            "data": [
+                                {"tradeId": str(80_000 - i), "ts": str((stop // 1_000_000) - i * 10), "px": "50000", "sz": "0.1", "side": "buy"}
+                                for i in range(100)
+                            ],
+                        }
+                    # Saturate remaining slots so retry's _reserve_okx_slots returns 0 before deadline.
+                    while len(crypto._okx_hist_times) < 9:
+                        crypto._okx_hist_times.append(fake_clock[0])
+                    raise MarketError("rate_limited", "429", source_id="okx")
 
-            # Wave 1 gets slots, triggers 429, then pacer is full for 2.05s > budget_s=1.5s!
-            async def wave_429_tight(_sid, _url, *, params=None, timeout=None):
-                nonlocal egress_calls
-                del timeout
-                egress_calls += 1
-                if (params or {}).get("type") == "2":
-                    return {
-                        "code": "0",
-                        "data": [
-                            {"tradeId": str(80_000 - i), "ts": str((stop // 1_000_000) - i * 10), "px": "50000", "sz": "0.1", "side": "buy"}
-                            for i in range(100)
-                        ],
-                    }
-                # Saturate remaining slots so retry's _reserve_okx_slots returns 0 before deadline.
-                while len(crypto._okx_hist_times) < 9:
-                    crypto._okx_hist_times.append(fake_clock[0])
-                raise MarketError("rate_limited", "429", source_id="okx")
-
-            crypto.egress = SimpleNamespace(json=wave_429_tight)
-            await crypto._okx_trades_history(Target(okx_rec, []), stop - 3600 * NS, stop, max_pages=3, budget_s=1.5)
-            # 1 anchor + 2 wave calls; ZERO unpaced 429 retries fired when pacer denied slot!
-            assert egress_calls == 3
+                crypto.egress = SimpleNamespace(json=wave_429_tight)
+                await crypto._okx_trades_history(Target(okx_rec, []), stop - 3600 * NS, stop, max_pages=3, budget_s=1.5)
+                # 1 anchor + 2 wave calls; ZERO unpaced 429 retries fired when pacer denied slot!
+                assert egress_calls == 3
+            finally:
+                monkeypatch.setattr(asyncio, "sleep", orig_sleep)
+                monkeypatch.setattr(loop, "time", orig_loop_time)
         finally:
             await market.close()
 

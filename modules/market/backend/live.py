@@ -1177,6 +1177,7 @@ class Upstream:
                 self.observed_end = None
         else:
             spans = [(int(a), int(b)) for a, b in zip(rows["time"][~provisional], rows["close_time"][~provisional], strict=True)]
+            prov_spans = [(int(a), int(b)) for a, b in zip(rows["time"][provisional], rows["close_time"][provisional], strict=True)]
         def write():  # the revision lists the instrument's stored series (a directory): in the worker too
             revision = self.market.next_revision(self.instrument["instrumentId"])
             self.market.store.write(self.plan.key, rows, fetched=spans, none=[], provisional_spans=prov_spans,

@@ -10,6 +10,7 @@ from datetime import UTC, date, datetime
 from operator import itemgetter
 from typing import Any
 
+from talyx_sdk import ContractError
 from talyx_sdk.i18n import t
 
 from .catalog import (
@@ -495,7 +496,7 @@ def build_fundamentals_dataset(
     filing_date_mode = str(extra_meta.get("filingDateMode") or "strict")
     eff_raw_specs = list(raw_specs) if raw_specs is not None else list(extra_meta.get("rawSpecs") or ())
 
-    raw_by_metric: dict[str, list[tuple[str, str | None, str | None]]] = {}
+    parsed_raw_specs: list[tuple[str, str, str | None, str | None]] = []
     raw_alias_list: list[str] = []
     for spec in eff_raw_specs:
         if not isinstance(spec, dict):
@@ -507,7 +508,15 @@ def build_fundamentals_dataset(
         raw_alias_list.append(alias)
         src_f = str(spec.get("source") or "").strip() or None
         pk_f = str(spec.get("periodKind") or "").strip().upper() or None
-        raw_by_metric.setdefault(metric, []).append((alias, src_f, pk_f))
+        parsed_raw_specs.append((alias, metric, src_f, pk_f))
+    exact_raw_metrics = {metric for _a, metric, _s, _p in parsed_raw_specs}
+    short_raw_suffixes_cf = tuple(
+        dict.fromkeys(
+            f":{metric}".casefold()
+            for _a, metric, _s, _p in parsed_raw_specs
+            if not metric.startswith("raw:") and not metric.startswith(":")
+        )
+    )
 
     revisions = info.get("revisions") or {}
     fin_cov_by_id: dict[str, dict[str, Any]] = {}
@@ -535,7 +544,7 @@ def build_fundamentals_dataset(
 
     if financials_table is not None and getattr(financials_table, "num_rows", 0) > 0:
         n_rows = financials_table.num_rows
-        has_raw = bool(raw_by_metric)
+        has_raw = bool(parsed_raw_specs)
         isfinite = math.isfinite
         std_stored = STANDARD_STORED_SET
         vals_all_finite = False
@@ -643,6 +652,9 @@ def build_fundamentals_dataset(
                     if ccy and iid_s not in row_currency_by_id:
                         row_currency_by_id[iid_s] = str(ccy).upper().strip()
         else:
+            # Bucket candidate rows per instrument so exact and unambiguous colon-segment suffix
+            # matching run identically to Market reader without silently merging distinct concepts.
+            raw_candidates: dict[str, dict[str, list[tuple[str, str, FactRow, bool]]]] = {}
             for iid, sid, met, p_end_ns, pk, val, ccy, k_at_ns, rev, scope in zip(
                 iids, sources, metrics, p_ends_ns, period_kinds, values, currencies, k_ats_ns, revs, scopes,
                 strict=True,
@@ -667,7 +679,8 @@ def build_fundamentals_dataset(
                 if sid_s and iid_s not in row_source_by_id:
                     row_source_by_id[iid_s] = sid_s
 
-                if (scope is None or scope == "standard") and met_s in std_stored:
+                is_std = (scope is None or scope == "standard") and met_s in std_stored
+                if is_std:
                     if iid_s != last_iid:
                         last_iid = iid_s
                         last_std_map = std_facts.get(iid_s)
@@ -683,14 +696,81 @@ def build_fundamentals_dataset(
                     if ccy and iid_s not in row_currency_by_id:
                         row_currency_by_id[iid_s] = str(ccy).upper().strip()
 
-                raw_targets = raw_by_metric.get(met_s)
-                if raw_targets is not None:
-                    for alias, src_f, pk_f in raw_targets:
-                        if src_f and sid_s != src_f:
-                            continue
-                        if pk_f and pk_s != pk_f:
-                            continue
-                        raw_facts.setdefault(iid_s, {}).setdefault(alias, []).append(row_tuple)
+                is_raw_row = scope == "raw" or met_s.startswith("raw:")
+                matches_candidate = met_s in exact_raw_metrics
+                if not matches_candidate and is_raw_row and short_raw_suffixes_cf:
+                    met_cf = met_s.casefold()
+                    matches_candidate = any(met_cf.endswith(sfx) for sfx in short_raw_suffixes_cf)
+                if matches_candidate:
+                    raw_candidates.setdefault(iid_s, {}).setdefault(met_s, []).append(
+                        (sid_s, pk_s, row_tuple, is_raw_row)
+                    )
+
+            for alias, spec_metric, src_f, pk_f in parsed_raw_specs:
+                per_inst_filtered: dict[str, dict[str, list[FactRow]]] = {}
+                universe_raw_mets: set[str] = set()
+                has_exact_anywhere = False
+                for iid_s, by_met in raw_candidates.items():
+                    filtered_by_met: dict[str, list[FactRow]] = {}
+                    for met_name, entries in by_met.items():
+                        kept_rows: list[FactRow] = []
+                        kept_has_raw = False
+                        for sid_s, pk_s, rt, is_raw in entries:
+                            if (not src_f or sid_s == src_f) and (not pk_f or pk_s == pk_f):
+                                kept_rows.append(rt)
+                                if is_raw:
+                                    kept_has_raw = True
+                        if kept_rows:
+                            filtered_by_met[met_name] = kept_rows
+                            if kept_has_raw:
+                                universe_raw_mets.add(met_name)
+                    if filtered_by_met:
+                        per_inst_filtered[iid_s] = filtered_by_met
+                        if spec_metric in filtered_by_met:
+                            has_exact_anywhere = True
+
+                if not per_inst_filtered:
+                    continue
+
+                chosen_metric: str | None = None
+                if has_exact_anywhere:
+                    chosen_metric = spec_metric
+                elif not spec_metric.startswith("raw:") and not spec_metric.startswith(":"):
+                    suffix = f":{spec_metric}"
+                    exact_case = sorted(m for m in universe_raw_mets if m.endswith(suffix))
+                    if len(exact_case) == 1:
+                        chosen_metric = exact_case[0]
+                    elif len(exact_case) > 1:
+                        raise ContractError(
+                            "ambiguous",
+                            t(
+                                "Financial metric '{metric}' matches multiple raw fields ({matches}); specify the full metric name.",
+                                metric=spec_metric,
+                                matches=", ".join(exact_case[:10]),
+                            ),
+                            {"metric": spec_metric, "candidates": exact_case},
+                        )
+                    else:
+                        suffix_cf = suffix.casefold()
+                        ci_matches = sorted(m for m in universe_raw_mets if m.casefold().endswith(suffix_cf))
+                        if len(ci_matches) == 1:
+                            chosen_metric = ci_matches[0]
+                        elif len(ci_matches) > 1:
+                            raise ContractError(
+                                "ambiguous",
+                                t(
+                                    "Financial metric '{metric}' matches multiple raw fields ({matches}); specify the full metric name.",
+                                    metric=spec_metric,
+                                    matches=", ".join(ci_matches[:10]),
+                                ),
+                                {"metric": spec_metric, "candidates": ci_matches},
+                            )
+
+                if chosen_metric is not None:
+                    for iid_s, filtered_by_met in per_inst_filtered.items():
+                        rows_for_inst = filtered_by_met.get(chosen_metric)
+                        if rows_for_inst:
+                            raw_facts.setdefault(iid_s, {}).setdefault(alias, []).extend(rows_for_inst)
 
     shares_map = _extract_shares_map(shares_extra, inst_tz_by_id)
     splits_map, divs_map = _extract_actions_maps(ca_extra, info.get("factors"), inst_tz_by_id)

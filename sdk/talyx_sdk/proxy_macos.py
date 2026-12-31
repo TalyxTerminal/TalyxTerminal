@@ -2,7 +2,10 @@
 
 from __future__ import annotations
 
+import contextlib
 import ctypes
+import http.client
+import ssl
 import sys
 import threading
 import urllib.error
@@ -13,11 +16,18 @@ from ipaddress import ip_address, ip_network
 from typing import Any
 from urllib import parse
 
-from .network import NetworkConfigurationError, ProxyRoute, UnsupportedProxyScript, _proxy_url
+from .network import (
+    NetworkConfigurationError,
+    ProxyRoute,
+    UnsupportedProxyScript,
+    _proxy_url,
+    create_system_ssl_context,
+)
 
 _COREFOUNDATION_LIB = "/System/Library/Frameworks/CoreFoundation.framework/CoreFoundation"
 _SYSTEMCONFIGURATION_LIB = "/System/Library/Frameworks/SystemConfiguration.framework/SystemConfiguration"
 _CFNETWORK_LIB = "/System/Library/Frameworks/CFNetwork.framework/CFNetwork"
+_OBJC_LIB = "/usr/lib/libobjc.A.dylib"
 
 _K_CF_STRING_ENCODING_UTF8 = 0x08000100
 _K_CF_NUMBER_SINT64_TYPE = 4
@@ -64,6 +74,7 @@ class _MacOSProxyBindings:
         self.cf = ctypes.CDLL(_COREFOUNDATION_LIB)
         self.sc = ctypes.CDLL(_SYSTEMCONFIGURATION_LIB)
         self.cfn = ctypes.CDLL(_CFNETWORK_LIB)
+        self.objc = ctypes.CDLL(_OBJC_LIB)
 
         p = ctypes.c_void_p
 
@@ -72,6 +83,9 @@ class _MacOSProxyBindings:
             fn.argtypes = list(argtypes)
             fn.restype = restype
             return fn
+
+        self.objc_autoreleasePoolPush = bind(self.objc, "objc_autoreleasePoolPush", p)
+        self.objc_autoreleasePoolPop = bind(self.objc, "objc_autoreleasePoolPop", None, p)
 
         self.CFRelease = bind(self.cf, "CFRelease", None, p)
         self.CFGetTypeID = bind(self.cf, "CFGetTypeID", ctypes.c_ulong, p)
@@ -106,6 +120,7 @@ class _MacOSProxyBindings:
         self.CFErrorCopyDescription = bind(self.cf, "CFErrorCopyDescription", p, p)
 
         self.SCDynamicStoreCopyProxies = bind(self.sc, "SCDynamicStoreCopyProxies", p, p)
+        self.SCDynamicStoreCopyValue = bind(self.sc, "SCDynamicStoreCopyValue", p, p, p)
         self.CFNetworkCopyProxiesForURL = bind(self.cfn, "CFNetworkCopyProxiesForURL", p, p, p)
         self.CFNetworkCopyProxiesForAutoConfigurationScript = bind(
             self.cfn,
@@ -151,13 +166,21 @@ class _MacOSProxyBindings:
         for entry in entries:
             if not isinstance(entry, dict):
                 continue
-            remapped = {self._cf_key_map.get(k, k): v for k, v in entry.items()}
+            remapped: dict[str, Any] = {str(self._cf_key_map.get(k, k)): v for k, v in entry.items()}
             if _CF_PROXY_TYPE_KEY in remapped and isinstance(remapped[_CF_PROXY_TYPE_KEY], str):
                 remapped[_CF_PROXY_TYPE_KEY] = self._cf_type_map.get(
                     remapped[_CF_PROXY_TYPE_KEY], remapped[_CF_PROXY_TYPE_KEY]
                 )
             normalized.append(remapped)
         return normalized
+
+    @contextlib.contextmanager
+    def _autorelease_pool(self):
+        pool = self.objc_autoreleasePoolPush()
+        try:
+            yield
+        finally:
+            self.objc_autoreleasePoolPop(pool)
 
     def make_cf_string(self, text: str) -> ctypes.c_void_p:
         ref = self.CFStringCreateWithCString(None, text.encode("utf-8"), _K_CF_STRING_ENCODING_UTF8)
@@ -166,7 +189,7 @@ class _MacOSProxyBindings:
         return ctypes.c_void_p(ref)
 
     def make_cf_url(self, url: str) -> ctypes.c_void_p:
-        cf_str = self.make_cf_string(url)
+        cf_str = self.make_cf_string(canonicalize_cf_url(url))
         try:
             ref = self.CFURLCreateWithString(None, cf_str, None)
             if not ref:
@@ -222,39 +245,61 @@ class _MacOSProxyBindings:
         return None
 
     def copy_proxies(self) -> dict[str, Any]:
-        raw = self.SCDynamicStoreCopyProxies(None)
-        if not raw:
-            return {}
-        try:
-            converted = self.cf_to_python(raw)
-            return converted if isinstance(converted, dict) else {}
-        finally:
-            self.CFRelease(raw)
+        with self._autorelease_pool():
+            raw = self.SCDynamicStoreCopyProxies(None)
+            if not raw:
+                return {}
+            try:
+                converted = self.cf_to_python(raw)
+                return converted if isinstance(converted, dict) else {}
+            finally:
+                self.CFRelease(raw)
+
+    def copy_primary_interface(self) -> str | None:
+        with self._autorelease_pool():
+            for key_name in ("State:/Network/Global/IPv4", "State:/Network/Global/IPv6"):
+                cf_key = self.make_cf_string(key_name)
+                raw = None
+                try:
+                    raw = self.SCDynamicStoreCopyValue(None, cf_key)
+                    if not raw:
+                        continue
+                    converted = self.cf_to_python(raw)
+                    if isinstance(converted, dict):
+                        iface = converted.get("PrimaryInterface")
+                        if isinstance(iface, str) and iface.strip():
+                            return iface.strip()
+                finally:
+                    if raw:
+                        self.CFRelease(raw)
+                    self.CFRelease(cf_key)
+            return None
 
     def proxies_for_url(self, url: str) -> list[dict[str, Any]]:
-        cf_url = self.make_cf_url(url)
-        cf_settings = None
-        cf_array = None
-        try:
-            cf_settings = self.SCDynamicStoreCopyProxies(None)
-            if not cf_settings:
-                return []
-            cf_array = self.CFNetworkCopyProxiesForURL(cf_url, cf_settings)
-            if not cf_array:
-                return []
-            converted = self.cf_to_python(cf_array)
-            if not isinstance(converted, list):
-                return []
-            return self._normalize_cf_proxy_entries(converted)
-        finally:
-            if cf_array:
-                self.CFRelease(cf_array)
-            if cf_settings:
-                self.CFRelease(cf_settings)
-            self.CFRelease(cf_url)
+        with self._autorelease_pool():
+            cf_url = self.make_cf_url(url)
+            cf_settings = None
+            cf_array = None
+            try:
+                cf_settings = self.SCDynamicStoreCopyProxies(None)
+                if not cf_settings:
+                    return []
+                cf_array = self.CFNetworkCopyProxiesForURL(cf_url, cf_settings)
+                if not cf_array:
+                    return []
+                converted = self.cf_to_python(cf_array)
+                if not isinstance(converted, list):
+                    return []
+                return self._normalize_cf_proxy_entries(converted)
+            finally:
+                if cf_array:
+                    self.CFRelease(cf_array)
+                if cf_settings:
+                    self.CFRelease(cf_settings)
+                self.CFRelease(cf_url)
 
     def evaluate_pac_script(self, script: str, target_url: str) -> list[dict[str, Any]]:
-        with self._pac_lock:
+        with self._pac_lock, self._autorelease_pool():
             cf_script = self.make_cf_string(script)
             cf_url = None
             err_ref = ctypes.c_void_p()
@@ -300,8 +345,35 @@ def _get_bindings() -> _MacOSProxyBindings:
         return _bindings
 
 
-def normalize_macos_proxy_settings(raw: dict[str, Any]) -> dict[str, Any]:
-    """Extract and normalize hashable SystemConfiguration proxy settings."""
+def canonicalize_cf_url(url: str) -> str:
+    """Percent-encode non-ASCII and RFC 3986 unsafe characters so ``CFURLCreateWithString`` accepts the URL."""
+    parts = parse.urlsplit(url)
+    netloc = parts.netloc
+    if parts.hostname:
+        raw_host = parts.hostname
+        try:
+            ascii_host = raw_host.encode("idna").decode("ascii")
+        except UnicodeError:
+            ascii_host = raw_host
+        if ":" in ascii_host and not ascii_host.startswith("["):
+            ascii_host = f"[{ascii_host}]"
+        user_prefix = ""
+        if parts.username is not None:
+            user = parse.quote(parts.username, safe="")
+            if parts.password is not None:
+                pwd = parse.quote(parts.password, safe="")
+                user_prefix = f"{user}:{pwd}@"
+            else:
+                user_prefix = f"{user}@"
+        port_suffix = f":{parts.port}" if parts.port is not None else ""
+        netloc = f"{user_prefix}{ascii_host}{port_suffix}"
+    path = parse.quote(parts.path, safe="/:@!$&'()*+,;=-._~%")
+    query = parse.quote(parts.query, safe="/?:@!$&'()*+,;=-._~%")
+    fragment = parse.quote(parts.fragment, safe="/?:@!$&'()*+,;=-._~%")
+    return parse.urlunsplit((parts.scheme, netloc, path, query, fragment))
+
+
+def _normalize_single_proxy_dict(raw: dict[str, Any]) -> dict[str, Any]:
     result: dict[str, Any] = {}
     for key in _SC_PROXY_KEYS:
         if key not in raw or raw[key] is None:
@@ -328,12 +400,60 @@ def normalize_macos_proxy_settings(raw: dict[str, Any]) -> dict[str, Any]:
     return result
 
 
+def _has_active_proxy(settings: dict[str, Any]) -> bool:
+    return bool(
+        (
+            settings.get("ProxyAutoConfigEnable")
+            and (settings.get("ProxyAutoConfigURLString") or settings.get("ProxyAutoConfigJavaScript"))
+        )
+        or settings.get("ProxyAutoDiscoveryEnable")
+        or (settings.get("HTTPEnable") and settings.get("HTTPProxy"))
+        or (settings.get("HTTPSEnable") and settings.get("HTTPSProxy"))
+        or (settings.get("SOCKSEnable") and settings.get("SOCKSProxy"))
+    )
+
+
+def normalize_macos_proxy_settings(
+    raw: dict[str, Any],
+    *,
+    primary_interface: str | None = None,
+) -> dict[str, Any]:
+    """Extract and normalize hashable SystemConfiguration proxy settings, including ``__SCOPED__`` interfaces."""
+    result = _normalize_single_proxy_dict(raw)
+    scoped = raw.get("__SCOPED__")
+    if not _has_active_proxy(result) and isinstance(scoped, dict):
+        ordered_ifaces: list[str] = []
+        if primary_interface and primary_interface in scoped:
+            ordered_ifaces.append(primary_interface)
+        ordered_ifaces.extend(name for name in sorted(scoped) if name not in ordered_ifaces)
+        for iface in ordered_ifaces:
+            entry = scoped.get(iface)
+            if not isinstance(entry, dict):
+                continue
+            candidate = _normalize_single_proxy_dict(entry)
+            if not _has_active_proxy(candidate):
+                continue
+            merged = dict(candidate)
+            top_exc = result.get("ExceptionsList") or ()
+            scoped_exc = candidate.get("ExceptionsList") or ()
+            combined_exc = tuple(dict.fromkeys((*scoped_exc, *top_exc)))
+            if combined_exc:
+                merged["ExceptionsList"] = combined_exc
+            if "ExcludeSimpleHostnames" not in merged and "ExcludeSimpleHostnames" in result:
+                merged["ExcludeSimpleHostnames"] = result["ExcludeSimpleHostnames"]
+            return merged
+    return result
+
+
 def read_proxy_settings() -> dict[str, Any]:
-    """Read current macOS proxy settings via ``SCDynamicStoreCopyProxies``."""
+    """Read current macOS proxy settings via ``SCDynamicStoreCopyProxies`` (including ``__SCOPED__``)."""
     if sys.platform != "darwin":
         return {}
     try:
-        return normalize_macos_proxy_settings(_get_bindings().copy_proxies())
+        bindings = _get_bindings()
+        raw = bindings.copy_proxies()
+        primary = bindings.copy_primary_interface() if isinstance(raw.get("__SCOPED__"), dict) else None
+        return normalize_macos_proxy_settings(raw, primary_interface=primary)
     except OSError as exc:
         raise NetworkConfigurationError("Cannot read macOS system proxy settings") from exc
 
@@ -429,9 +549,32 @@ def _parse_valid_port(raw_port: Any) -> int | None:
 def _format_proxy_endpoint(scheme: str, host: str, port: int | None) -> str:
     clean_host = host.strip()
     if "://" in clean_host:
+        parsed = parse.urlsplit(clean_host)
+        if parsed.port is None and port is not None:
+            if (
+                not parsed.hostname
+                or parsed.username is not None
+                or parsed.password is not None
+                or parsed.path not in {"", "/"}
+                or parsed.query
+                or parsed.fragment
+                or any(ch.isspace() for ch in clean_host)
+            ):
+                return _proxy_url(clean_host, scheme)
+            valid_port = _parse_valid_port(port)
+            if valid_port is None:
+                raise NetworkConfigurationError("Invalid macOS proxy port")
+            bare_host = parsed.hostname
+            formatted_host = f"[{bare_host}]" if ":" in bare_host else bare_host
+            return _proxy_url(f"{parsed.scheme}://{formatted_host}:{valid_port}", scheme)
         return _proxy_url(clean_host, scheme)
     bare = clean_host[1:-1] if clean_host.startswith("[") and clean_host.endswith("]") else clean_host
-    formatted_host = f"[{bare}]" if ":" in bare else bare
+    is_ipv6 = False
+    try:
+        is_ipv6 = ip_address(bare).version == 6
+    except ValueError:
+        pass
+    formatted_host = f"[{bare}]" if is_ipv6 else bare
     if port is not None:
         valid_port = _parse_valid_port(port)
         if valid_port is None:
@@ -469,11 +612,19 @@ def fetch_pac_script(
     timeout: float = _PAC_FETCH_TIMEOUT_S,
     max_bytes: int = _MAX_PAC_BYTES,
 ) -> str | None:
-    """Download a PAC script without using a proxy. Returns None when unreachable; raises UnsupportedProxyScript on invalid content."""
+    """Download a PAC script without using a proxy.
+
+    Returns None when the PAC host is unreachable; raises ``UnsupportedProxyScript`` (fail-closed) on TLS/certificate
+    errors, HTTP protocol errors, disallowed schemes, HTML responses, oversized payloads, or empty scripts.
+    """
     parsed = parse.urlsplit(pac_url)
     if parsed.scheme.lower() not in {"http", "https", "file"}:
         raise UnsupportedProxyScript("Unsupported PAC URL scheme")
-    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+    ssl_ctx = create_system_ssl_context()
+    opener = urllib.request.build_opener(
+        urllib.request.ProxyHandler({}),
+        urllib.request.HTTPSHandler(context=ssl_ctx),
+    )
     try:
         with opener.open(pac_url, timeout=timeout) as response:
             headers = getattr(response, "headers", None)
@@ -483,7 +634,13 @@ def fetch_pac_script(
             raw = response.read(max_bytes + 1)
     except UnsupportedProxyScript:
         raise
-    except (urllib.error.URLError, TimeoutError, OSError):
+    except (ssl.SSLError, http.client.HTTPException) as exc:
+        raise UnsupportedProxyScript(f"PAC TLS or protocol verification failed: {exc}") from exc
+    except urllib.error.URLError as exc:
+        if isinstance(exc.reason, (ssl.SSLError, http.client.HTTPException)):
+            raise UnsupportedProxyScript(f"PAC TLS or protocol verification failed: {exc.reason}") from exc
+        return None
+    except (TimeoutError, OSError):
         return None
     if len(raw) > max_bytes:
         raise UnsupportedProxyScript("PAC script exceeds size limit")

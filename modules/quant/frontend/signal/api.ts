@@ -51,6 +51,7 @@ export interface SignalOptions {
   fields: string[];
   fieldSpecs?: FieldSpec[];
   markets?: string[];
+  hasFundamentalsEligible?: boolean | null;
   universeResolved?: boolean;
   alpha158Count: number;
   returnClocks: ("close_to_close" | "next_open_to_next_open")[];

@@ -437,6 +437,22 @@ async def check_missing_history(
     if not missing_recs:
         return None
 
+    if fill == "none":
+        # Lightweight local-only count: do not prepare remote download jobs or fetch.
+        est_bytes = len(missing_recs) * (lookback_days * 32 + 2300)
+        est_seconds = (len(missing_recs) * max(lookback_days, 1)) / 700.0
+        return {
+            "needed": len(missing_recs),
+            "have": have,
+            "total": len(records),
+            "lookbackDays": lookback_days,
+            "estimatedBytes": est_bytes,
+            "estimatedSeconds": round(est_seconds, 1),
+            "start": start_date,
+            "end": end_date,
+            "symbols": [r["instrumentId"] for r in missing_recs[:200]],
+        }
+
     params = {
         "targets": [{"instrument": r} for r in missing_recs],
         "kinds": [{"kind": "bars", "timeframe": "1d"}],

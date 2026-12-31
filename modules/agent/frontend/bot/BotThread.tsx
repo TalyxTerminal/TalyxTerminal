@@ -1,5 +1,5 @@
 import { t } from "../i18n";
-import { useLayoutEffect, useRef, type ReactNode } from "react";
+import { useLayoutEffect, useRef, useState, type ReactNode } from "react";
 import { TxButton, TxIcon, TxIconButton, TxMenu, type TxMenuItem } from "@talyx/sdk";
 import { Composer, type Mention } from "../chat/Composer";
 import { AnswerReference, ItemView, Working, type ItemActions } from "../chat/Items";
@@ -101,9 +101,34 @@ export function BotThread({
   reply, prefill, actions, findFiles, onReply, onSend, onStop, onManageModels,
 }: BotThreadProps) {
   const stream = useRef<HTMLDivElement>(null);
+  const [away, setAway] = useState(false);
+
+  const lastBlock = thread.blocks.at(-1);
+  const itemTailLength = (item: Block["items"][number] | undefined): number =>
+    item?.kind === "answer"
+      ? item.text.length
+      : item?.kind === "work"
+      ? item.steps.reduce((sum, step) => sum + step.label.length + (step.detail?.length ?? 0), item.steps.length)
+      : 0;
+  let streamTail = itemTailLength(lastBlock?.items.at(-1));
+  let hasLiveWork = false;
+  for (const block of thread.blocks) {
+    for (const item of block.items) {
+      if ((item.kind === "work" && item.running) || (item.kind === "answer" && item.streaming)) {
+        hasLiveWork = true;
+        streamTail += itemTailLength(item);
+      }
+    }
+  }
+
   useLayoutEffect(() => {
     stream.current?.scrollTo({ top: stream.current.scrollHeight });
-  }, [current, thread.blocks.length]);
+    setAway(false);
+  }, [current]);
+
+  useLayoutEffect(() => {
+    if (!away && stream.current) stream.current.scrollTo({ top: stream.current.scrollHeight });
+  }, [away, thread.blocks.length, lastBlock?.id, lastBlock?.items.length, streamTail, running]);
 
   const looks = (members: string[]) => members.flatMap(id => { const item = byId.get(id); return item ? [item.look] : []; });
   const memberMentions: Mention[] = group ? [
@@ -114,23 +139,34 @@ export function BotThread({
     { id: "everyone", name: "everyone", detail: t("Every bot in this group"), lead: <GroupAvatar looks={looks(group.members)} size="sm" /> },
   ] : [];
 
+  const sendAndScroll = (text: string, includeView?: boolean, paths?: string[], uploads?: File[]) => {
+    setAway(false);
+    requestAnimationFrame(() => stream.current?.scrollTo({ top: stream.current.scrollHeight }));
+    return onSend(text, includeView, paths, uploads);
+  };
+
   return <>
-    <div className="bot-stream" ref={stream}>
+    <div className="bot-stream" ref={stream} onScroll={event => {
+      const element = event.currentTarget;
+      setAway(element.scrollHeight - element.scrollTop - element.clientHeight > 120);
+    }}>
       <div className="bot-column">
         {thread.blocks.length === 0 && <p className="bot-empty">{group ? t("Say something to the group, or @ a bot") : t("No messages yet")}</p>}
         {thread.blocks.map((block, index) => <BlockView key={block.id} block={block} previous={thread.blocks[index - 1]} bots={byId} self={bot?.id} inGroup={group !== null} actions={actions}
           onReply={(speaker, text) => onReply({ bot: speaker, text })} />)}
-        {running && <Working since={Math.max(0, Math.floor(Date.now() / 1000 - (lastStartedAt ?? Date.now() / 1000)))} />}
+        {running && !hasLiveWork && <Working since={Math.max(0, Math.floor(Date.now() / 1000 - (lastStartedAt ?? Date.now() / 1000)))} />}
       </div>
     </div>
     <div className="bot-column bot-foot">
+      {away && <div className="chat-jump-bar"><TxIconButton className="chat-jump" variant="outline" icon="arrow-down" label={t("Jump to latest")}
+        onClick={() => stream.current?.scrollTo({ top: stream.current.scrollHeight, behavior: "smooth" })} /></div>}
       <Composer key={current} bare placeholder={t("Message {name}", { name: head.name })} mentions={group ? memberMentions : undefined} prefill={prefill}
         extra={reply && <span className="chat-strip-item bot-replying"><TxIcon name="message" />{t("Replying to")} {byId.get(reply.bot)?.name}
           <span className="bot-replying-text">{reply.text}</span>
           <TxIconButton size="sm" icon="close" label={t("Don't reply")} onClick={() => onReply(null)} /></span>}
         choices={{ model: bot?.model ?? models[0]?.id ?? "", thinking: bot?.thinking ?? "", subagents: false, permission: bot?.permission ?? "auto", plan: false }}
         models={models} commands={[]} findFiles={findFiles} view={viewSummary} running={running} queued={[]} allowedCount={0}
-        onChoices={() => undefined} onSend={onSend} onQueue={onSend} onQueued={() => undefined} onStop={onStop}
+        onChoices={() => undefined} onSend={sendAndScroll} onQueue={sendAndScroll} onQueued={() => undefined} onStop={onStop}
         onManageModels={onManageModels} />
     </div>
   </>;
@@ -164,7 +200,7 @@ function BlockView({ block, previous, bots, self, inGroup, actions, onReply }: {
       <div className="bot-said-items">
         {inGroup && (speaker || block.bot?.startsWith("former:")) && <span className="bot-said-name">{speaker?.name ?? block.bot?.slice(7)}</span>}
         {own.map(item => item.kind === "answer"
-          ? <div key={item.id} className="bot-bubble-wrap">
+          ? <div key={item.id} className="bot-bubble-wrap" data-streaming={item.streaming || undefined}>
             <Bubble>
               <Markdown text={item.text} renderers={{
                 reference: (id, key) => bots.has(id) ? mention(id, key) : item.refs[id] ? <AnswerReference key={key} reference={item.refs[id]} open={actions.open} /> : id,
@@ -173,10 +209,10 @@ function BlockView({ block, previous, bots, self, inGroup, actions, onReply }: {
               {item.sources && <ol className="chat-sources">{item.sources.map(source => <li key={source.n}><a className="chat-link" href={"url" in source && typeof source.url === "string" ? source.url : undefined} target="_blank" rel="noreferrer">{source.title}</a> <span className="chat-meta">{source.site} · {source.published}</span></li>)}</ol>}
             </Bubble>
             {/* Grok Bot's Reply on a message: what you send next quotes it */}
-            <span className="bot-bubble-actions">
+            {!item.streaming && <span className="bot-bubble-actions">
               <TxIconButton size="sm" icon="message" label={t("Reply")} onClick={() => onReply(block.bot ?? self ?? "", plain(item.text))} />
               <TxIconButton size="sm" icon="copy" label={t("Copy")} onClick={() => actions.copy(item.text)} />
-            </span>
+            </span>}
           </div>
           : <div key={item.id} className="bot-item" data-kind={item.kind}><ItemView item={item} actions={actions} owner="bot" /></div>)}
       </div>

@@ -349,3 +349,88 @@ def test_native_recycling_rejects_replaced_root_before_next_attempt(tmp_path, mo
     assert calls[0] == calls[1]
     assert (directory / "replacement.txt").read_text() == "preserve me"
     assert (tmp_path / "original").is_dir()
+
+
+def test_recycle_file_passes_unresolved_path_and_rejects_symlinks(tmp_path, monkeypatch):
+    target_file = tmp_path / "real.txt"
+    target_file.write_text("keep", encoding="utf-8")
+    link = tmp_path / "link.txt"
+    try:
+        link.symlink_to(target_file)
+    except OSError:
+        pytest.skip("Symlink creation requires elevated privileges on this Windows machine")
+
+    seen: list[Path] = []
+
+    def fake_recycle(path: Path, *, allow_file: bool = True, **_kwargs):
+        assert allow_file is True
+        seen.append(path)
+        if path.is_symlink():
+            raise OSError("Refusing to move a symbolic link to Trash.")
+
+    monkeypatch.setattr(implementation, "recycle_path", fake_recycle)
+    service = ProjectService(tmp_path / "state")
+
+    with pytest.raises(OSError, match="symbolic link"):
+        service.recycle_file(link)
+    assert seen == [link]
+    assert target_file.exists()
+
+    seen.clear()
+    service.recycle_file(target_file)
+    assert seen == [target_file]
+
+
+def test_macos_protected_paths_include_system_directories(tmp_path, monkeypatch):
+    monkeypatch.setattr(implementation.sys, "platform", "darwin")
+    fake_home = tmp_path / "home"
+    fake_home.mkdir()
+    monkeypatch.setattr(implementation.Path, "home", classmethod(lambda cls: fake_home))
+    service = ProjectService(tmp_path / "state")
+    expected = {
+        Path("/Applications").resolve(),
+        (fake_home / "Library").resolve(),
+        Path("/Library").resolve(),
+        Path("/System").resolve(),
+        Path("/usr").resolve(),
+    }
+    assert expected.issubset(set(service.protected_paths))
+
+
+def test_children_converts_iterdir_permission_error_to_contract_error(tmp_path, monkeypatch):
+    directory, service, summary = project(tmp_path)
+    original_iterdir = Path.iterdir
+
+    def denied_iterdir(self: Path):
+        if self == directory.resolve():
+            raise PermissionError("Operation not permitted")
+        return original_iterdir(self)
+
+    monkeypatch.setattr(Path, "iterdir", denied_iterdir)
+    with pytest.raises(ContractError) as exc:
+        service.children(summary["projectId"])
+    assert exc.value.code == "permission_denied"
+
+
+def test_recycle_file_never_resolves_target_path(tmp_path, monkeypatch):
+    target_file = tmp_path / "draft.py"
+    target_file.write_text("x = 1\n", encoding="utf-8")
+
+    orig_resolve = Path.resolve
+
+    def guard_resolve(self: Path, *args, **kwargs):
+        if self == target_file:
+            raise AssertionError("recycle_file must not call .resolve() on the target path before recycling")
+        return orig_resolve(self, *args, **kwargs)
+
+    seen: list[Path] = []
+
+    def fake_recycle(path: Path, *, allow_file: bool = True, **_kwargs):
+        assert allow_file is True
+        seen.append(path)
+
+    monkeypatch.setattr(Path, "resolve", guard_resolve)
+    monkeypatch.setattr(implementation, "recycle_path", fake_recycle)
+    service = ProjectService(tmp_path / "state")
+    service.recycle_file(target_file)
+    assert seen == [target_file]

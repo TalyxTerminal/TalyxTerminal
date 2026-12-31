@@ -152,7 +152,9 @@ export function HkPage({ keys, go, refreshNonce = 0, onSelectScreen, onSelectWat
         <TxButton size="sm" variant="quiet" onClick={() => load(true)}><span>{t("Retry")}</span></TxButton>
       </div>}
       <LeftColumn bench={benchmarks} chartH={140} current={current} onCurrent={setCurrent}
-        breadthTotal={breadth.total} onSaveBenchmarks={saveBenchmarks} loading={loading}
+        breadthTotal={breadth.total} breadthScope={breadth.scope}
+        breadthSampleSize={breadth.sampleSize} breadthDegradedReason={breadth.degradedReason || errorsMap.hk_snapshot}
+        onSaveBenchmarks={saveBenchmarks} loading={loading}
         detail={picked && <Detail place="inplace" r={picked} w={384} onClose={() => setPicked(null)} />}
         top={<>
           <span>{t("declining")} <span className="mkb-num mkb-down">{num(breadth.down, 0)}</span></span>
@@ -161,7 +163,13 @@ export function HkPage({ keys, go, refreshNonce = 0, onSelectScreen, onSelectWat
         </>}
         dist={breadth.buckets.length ? { buckets: breadth.buckets, edges: breadth.edges } : undefined}>
         <div className="mkb-line" data-foot="">
-          <span title={t("Total session turnover across HKEX equities")}>{t("Turnover (HKEX)")} <span className="mkb-num">{breadth.turnover != null && breadth.turnover > 0 ? `HK$${compact(breadth.turnover)}` : "—"}</span></span>
+          {breadth.scope === "sample" ? (
+            <span title={breadth.degradedReason || errorsMap.hk_snapshot || undefined}>
+              {t("Sample turnover")} <span className="mkb-num">{breadth.turnover != null && breadth.turnover > 0 ? `HK$${compact(breadth.turnover)}` : "—"}</span>
+            </span>
+          ) : (
+            <span title={t("Total session turnover across HKEX equities")}>{t("Turnover (HKEX)")} <span className="mkb-num">{breadth.turnover != null && breadth.turnover > 0 ? `HK$${compact(breadth.turnover)}` : "—"}</span></span>
+          )}
         </div>
       </LeftColumn>
     </section>

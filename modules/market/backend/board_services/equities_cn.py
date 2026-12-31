@@ -3,12 +3,14 @@
 from __future__ import annotations
 
 import logging
+import time
 from typing import Any
 
 from talyx_sdk.i18n import t
 
 from ..common import MarketError, iso_of_ns, now_ns
 from ..routing import in_worker
+from .cache import SoftDegraded
 from .common import _opt_float, shanghai_trade_dates
 from .parsers import (
     parse_eastmoney_boards,
@@ -90,6 +92,8 @@ _CN_CSI300_FALLBACK: tuple[tuple[str, str, str], ...] = (
     ("600309.SH", "万华化学", "化学制品"),
     ("600760.SH", "中航沈飞", "航天航空"),
 )
+_CN_CSI300_CODES: frozenset[str] = frozenset(c for c, _n, _ind in _CN_CSI300_FALLBACK)
+_FULL_SNAPSHOT_GRACE_SECONDS = 300.0
 
 
 class CnEquitiesService:
@@ -142,13 +146,23 @@ class CnEquitiesService:
 
         return await b._run_refresh("cn_boards", ttl_seconds, _fetch, wait=wait, force=force, timeout=timeout)
 
-    async def _fetch_cn_tencent_fallback(self) -> list[dict[str, Any]]:
-        """Build CN CSI 300 snapshot from Tencent batch quotes when Eastmoney push2delay is unreachable."""
+    async def _fetch_cn_tencent_rows(
+        self,
+        entries: list[tuple[str | None, str, str, str]],
+        *,
+        chunk_size: int = 200,
+        concurrency: int = 6,
+    ) -> list[dict[str, Any]]:
+        """Fetch CN quotes via Tencent for ``[(instrument_id, code, fallback_name, fallback_industry), ...]``."""
         b = self.board
-        if not b._source_enabled("tencent") or not b._can_refresh(b.tencent_quote_url):
+        if not entries or not b._source_enabled("tencent") or not b._can_refresh(b.tencent_quote_url):
             return []
-        meta_by_code = {c: (n, ind) for c, n, ind in _CN_CSI300_FALLBACK}
-        tc_map = await b._fetch_tencent_batch([("CN", c) for c, _, _ in _CN_CSI300_FALLBACK])
+        meta_by_code = {code: (iid, name, ind) for iid, code, name, ind in entries}
+        tc_map = await b._fetch_tencent_batch(
+            [("CN", code) for _iid, code, _n, _ind in entries],
+            chunk_size=chunk_size,
+            concurrency=concurrency,
+        )
         if not tc_map:
             return []
 
@@ -166,9 +180,9 @@ class CnEquitiesService:
                 to = _opt_float(q.get("turnover"))
                 if to is None and vol is not None:
                     to = vol * last
-                fb_name, fb_ind = meta_by_code.get(code, (code, ""))
+                iid, fb_name, fb_ind = meta_by_code.get(code, (None, code, ""))
                 out.append({
-                    "instrumentId": b.market.identity.find_code("CN", code),
+                    "instrumentId": iid or b.market.identity.find_code("CN", code),
                     "code": code, "symbol": code,
                     "name": str(q.get("name") or fb_name).strip() or fb_name,
                     "market": "CN", "venue": "CN", "ccy": "CNY",
@@ -181,6 +195,13 @@ class CnEquitiesService:
             return out
 
         return await in_worker(_build_rows)
+
+    async def _fetch_cn_tencent_fallback(self) -> list[dict[str, Any]]:
+        """Build CN core sample snapshot from Tencent batch quotes when Eastmoney push2delay is unreachable."""
+        entries: list[tuple[str | None, str, str, str]] = [
+            (None, c, n, ind) for c, n, ind in _CN_CSI300_FALLBACK
+        ]
+        return await self._fetch_cn_tencent_rows(entries)
 
     async def refresh_cn_csi300_if_stale(
         self, *, ttl_seconds: float = 15.0, wait: bool = False, force: bool = False, timeout: float | None = 8.0
@@ -215,8 +236,7 @@ class CnEquitiesService:
                 fb_rows = await self.board._fetch_cn_tencent_fallback()
                 if fb_rows:
                     b._cn_csi300_snapshot = fb_rows
-                    if not b._cn_all_snapshot:
-                        b._cn_all_snapshot = fb_rows
+                    # NEVER poison full-market _cn_all_snapshot with the 70-stock CSI 300 sample!
                     return
             if em_err is not None:
                 raise em_err
@@ -233,8 +253,17 @@ class CnEquitiesService:
         if not can_em and not can_tc:
             return False
 
-        async def _fetch() -> None:
+        async def _fetch() -> SoftDegraded | None:
             em_err: Exception | None = None
+            em_partial_rows: list[dict[str, Any]] = []
+            em_partial_reason: str | None = None
+            catalog = await in_worker(b._active_equity_catalog, "CN")
+            catalog_size = len(catalog)
+            has_recent_full = (
+                bool(b._cn_all_snapshot)
+                and b._cn_all_full_at > 0.0
+                and (time.monotonic() - b._cn_all_full_at) < _FULL_SNAPSHOT_GRACE_SECONDS
+            )
             if can_em:
                 try:
                     payload = await b.market.egress.json(
@@ -249,17 +278,105 @@ class CnEquitiesService:
                     )
                     rows = parse_eastmoney_stock_clist(payload, market="CN")
                     if rows:
-                        b._cn_all_snapshot = rows
-                        return
+                        is_full = catalog_size == 0 or len(rows) >= 0.9 * catalog_size
+                        if is_full:
+                            b._cn_all_snapshot = rows
+                            b._cn_all_sample_snapshot = []
+                            b._cn_all_full_at = time.monotonic()
+                            b._cn_all_meta = {
+                                "scope": "full",
+                                "sampleSize": len(rows),
+                                "catalogSize": catalog_size or len(rows),
+                                "degradedReason": None,
+                            }
+                            return None
+                        em_partial_rows = rows
+                        em_partial_reason = t(
+                            "Eastmoney returned {got} of {total} A-shares; showing sample",
+                            got=len(rows),
+                            total=catalog_size,
+                        )
+                        em_err = MarketError(
+                            "source_unavailable",
+                            em_partial_reason,
+                            source_id="eastmoney",
+                        )
                 except (MarketError, OSError, TimeoutError, ValueError, RuntimeError) as exc:
                     em_err = exc
             if can_tc:
-                fb_rows = await self.board._fetch_cn_tencent_fallback()
+                ind_fallback = {c: ind for c, _n, ind in _CN_CSI300_FALLBACK}
+                if catalog_size > 0:
+                    ind_map = await in_worker(
+                        b.market.identity.industries, [iid for iid, _c, _n in catalog]
+                    )
+                    entries: list[tuple[str | None, str, str, str]] = [
+                        (iid, code, name, ind_map.get(iid) or ind_fallback.get(code, ""))
+                        for iid, code, name in catalog
+                    ]
+                    fb_rows = await self._fetch_cn_tencent_rows(entries, chunk_size=200, concurrency=6)
+                else:
+                    fb_rows = await self.board._fetch_cn_tencent_fallback()
                 if fb_rows:
-                    b._cn_all_snapshot = fb_rows
                     if not b._cn_csi300_snapshot:
-                        b._cn_csi300_snapshot = fb_rows
-                    return
+                        csi_rows = [r for r in fb_rows if r.get("code") in _CN_CSI300_CODES]
+                        if csi_rows:
+                            b._cn_csi300_snapshot = csi_rows
+                    if catalog_size > 0 and len(fb_rows) >= 0.9 * catalog_size:
+                        b._cn_all_snapshot = fb_rows
+                        b._cn_all_sample_snapshot = []
+                        b._cn_all_full_at = time.monotonic()
+                        b._cn_all_meta = {
+                            "scope": "full",
+                            "sampleSize": len(fb_rows),
+                            "catalogSize": catalog_size,
+                            "degradedReason": None,
+                        }
+                        return None
+                    if em_partial_rows and len(em_partial_rows) > len(fb_rows) and em_err is not None:
+                        b._cn_all_sample_snapshot = em_partial_rows
+                        if has_recent_full:
+                            return SoftDegraded(em_err, update_refreshed_at=False)
+                        b._cn_all_snapshot = []
+                        b._cn_all_meta = {
+                            "scope": "sample",
+                            "sampleSize": len(em_partial_rows),
+                            "catalogSize": catalog_size,
+                            "degradedReason": em_partial_reason,
+                        }
+                        return SoftDegraded(em_err)
+                    reason = (
+                        t("Eastmoney unavailable; showing core sample ({n} stocks)", n=len(fb_rows))
+                        if catalog_size == 0
+                        else t(
+                            "Eastmoney unavailable; Tencent returned {got} of {total} A-shares",
+                            got=len(fb_rows),
+                            total=catalog_size,
+                        )
+                    )
+                    b._cn_all_sample_snapshot = fb_rows
+                    degraded_err = em_err or MarketError("source_unavailable", reason, source_id="eastmoney")
+                    if has_recent_full:
+                        return SoftDegraded(degraded_err, update_refreshed_at=False)
+                    b._cn_all_snapshot = []
+                    b._cn_all_meta = {
+                        "scope": "sample",
+                        "sampleSize": len(fb_rows),
+                        "catalogSize": catalog_size,
+                        "degradedReason": reason,
+                    }
+                    return SoftDegraded(degraded_err)
+            if em_partial_rows and em_err is not None:
+                b._cn_all_sample_snapshot = em_partial_rows
+                if has_recent_full:
+                    return SoftDegraded(em_err, update_refreshed_at=False)
+                b._cn_all_snapshot = []
+                b._cn_all_meta = {
+                    "scope": "sample",
+                    "sampleSize": len(em_partial_rows),
+                    "catalogSize": catalog_size,
+                    "degradedReason": em_partial_reason,
+                }
+                return SoftDegraded(em_err)
             if em_err is not None:
                 raise em_err
             raise MarketError("source_unavailable", t("Empty CN full-market snapshot"))
@@ -346,7 +463,7 @@ class CnEquitiesService:
             await b._run_refresh(key, 20.0, _fetch, wait=True, force=force, timeout=timeout)
         constituents = list(b._cn_sector_constituents.get(clean, []))
         if not constituents and board_kind not in ("concept", "concepts"):
-            snap = b._cn_all_snapshot or b._cn_csi300_snapshot
+            snap = b._cn_all_snapshot or b._cn_all_sample_snapshot or b._cn_csi300_snapshot
             if snap:
                 constituents = [dict(r) for r in snap if str(r.get("industry") or "").strip() == sector_name]
                 constituents.sort(key=lambda r: -(r.get("pct") if r.get("pct") is not None else -9999.0))
@@ -389,7 +506,13 @@ class CnEquitiesService:
         self, fallback_items: list[dict[str, Any]] | None = None, *, limit: int = 40
     ) -> list[dict[str, Any]]:
         """Synthesize CN industry board rankings from stock snapshots when Eastmoney ``cn_boards`` is unavailable."""
-        source_rows = self.board._cn_all_snapshot or self.board._cn_csi300_snapshot or fallback_items or []
+        source_rows = (
+            self.board._cn_all_snapshot
+            or self.board._cn_all_sample_snapshot
+            or self.board._cn_csi300_snapshot
+            or fallback_items
+            or []
+        )
         if not source_rows:
             return []
         skip_names = {"", "-", "Other", "Equities", t("Other"), t("Equities")}

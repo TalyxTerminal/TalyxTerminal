@@ -9,8 +9,10 @@ export const chartStyles = `
 .chart-tree-layer-owner { flex: 0 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--tx-text-3); font-size: var(--tx-size-xs); }
 .chart-panel { display: flex; flex-direction: column; height: 100%; min-height: 0; min-width: 0; overflow: hidden; background: var(--tx-panel); }
 .chart-loading { display: flex; align-items: center; justify-content: center; height: 100%; color: var(--tx-text-3); font-size: var(--tx-size-sm); }
-.chart-start-body { flex: 1 1 auto; min-height: 0; display: flex; align-items: center; justify-content: center; padding: var(--tx-space-4); }
+.chart-empty-canvas { flex: 1 1 auto; min-width: 0; min-height: 0; display: flex; align-items: center; justify-content: center; padding: var(--tx-space-4); background: var(--tx-panel); outline: none; }
+.chart-empty-prompt { display: flex; flex-direction: column; align-items: center; text-align: center; gap: var(--tx-space-1-half); max-width: 360px; }
 .chart-start-card { display: flex; flex-direction: column; align-items: center; text-align: center; gap: var(--tx-space-2); max-width: 420px; padding: var(--tx-space-4); border-radius: var(--tx-radius); background: var(--tx-card); border: var(--tx-hairline) solid var(--tx-line); }
+.chart-start-error { margin: 0; font-size: var(--tx-size-xs); }
 .chart-start-icon { width: 24px; height: 24px; color: var(--tx-state-fix); }
 .chart-start-title { margin: 0; font-size: var(--tx-size); font-weight: var(--tx-weight-strong); color: var(--tx-text); }
 .chart-start-problem { margin: 0; color: var(--tx-text-2); font-size: var(--tx-size-sm); line-height: 1.5; }

@@ -131,7 +131,20 @@ class AgentService:
 
     async def credential(self, reference):
         """Whether a key is stored, and its last characters for the settings page; the key stays here."""
-        value = await self.ctx.platform.secret(reference) if reference else None
+        if not reference:
+            return {"configured": False, "mask": None}
+        try:
+            value = await self.ctx.platform.secret(reference)
+        except ContractError as exc:
+            if exc.code == "secret_store_failed":
+                LOG.warning("System credential store is unavailable while reading %s: %s", reference, exc.message)
+                return {
+                    "configured": False,
+                    "mask": None,
+                    "locked": True,
+                    "problem": {"code": exc.code, "message": exc.message},
+                }
+            raise
         return {"configured": False, "mask": None} if value is None else {"configured": True, "mask": "••••" + value[-4:]}
 
     async def catalog(self, index):

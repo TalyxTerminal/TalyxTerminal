@@ -243,11 +243,9 @@ class SignalAdapter(DomainAdapter):
         raw_specs = data_cfg.get("rawFinancials") or []
         derived_specs = data_cfg.get("derivedSeries") or []
         insts = await strategy_capabilities.resolve_object_instruments(obj, services, include_index_fallback=True)
-        resolved_markets = list(dict.fromkeys(
-            CAP.classify_instrument(item).market
-            for item in insts
-            if isinstance(item, dict)
-        ))
+        inst_caps = [CAP.classify_instrument(item) for item in insts if isinstance(item, dict)]
+        resolved_markets = list(dict.fromkeys(c.market for c in inst_caps))
+        has_fundamentals_eligible = CAP.has_fundamentals_eligible(inst_caps)
         return {
             "kind": self.kind,
             "mode": mode,
@@ -257,6 +255,7 @@ class SignalAdapter(DomainAdapter):
             "fields": list(SIGNAL_FIELDS),
             "fieldSpecs": signal_field_specs(raw_specs, derived_series=derived_specs, markets=resolved_markets or None),
             "markets": resolved_markets,
+            "hasFundamentalsEligible": has_fundamentals_eligible,
             "universeResolved": bool(resolved_markets),
             "alpha158Count": len(ALPHA158_NAMES),
             "returnClocks": ["close_to_close", "next_open_to_next_open"],

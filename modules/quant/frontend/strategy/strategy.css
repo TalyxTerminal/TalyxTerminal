@@ -271,7 +271,7 @@
   z-index: 1;
 }
 
-.qx-exit-select {
+.qx-exit-select.tx-select {
   width: auto;
   max-width: 160px;
 }

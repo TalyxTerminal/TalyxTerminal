@@ -193,7 +193,8 @@ class ConversationEngine:
                     source for item in [*projection.completed.values(), projected] for source in item["sources"]])
                 if conversation.get("planMode"):
                     service.runtime_card(turn, {"id": "plan_" + turn["id"], "type": "plan",
-                                                "text": references["text"], "state": "waiting"})
+                                                "text": references["text"], "modelStepId": projected.get("modelStepId"),
+                                                "state": "waiting"})
                     return True
                 service.runtime_card(turn, {"id": "answer_" + turn["id"], "type": "answer", "role": "assistant",
                     "text": references["text"], "modelStepId": projected.get("modelStepId"), "sources": projected["sources"], "references": references["references"],

@@ -3,7 +3,7 @@ import { t } from "../i18n";
 /* The timeframes: starred ones sit on the top bar, every one in a grouped picker with stars and custom intervals (TradingView).
    Seconds group (1s..59s) is gated per instrument + priceBasis by Market's declared coverage capabilities. */
 import { useState } from "react";
-import { TxButton, TxIcon, TxInput, TxPopover, TxSelect, TxTooltip, type ModuleContext } from "@talyx/sdk";
+import { isImeComposing, TxButton, TxIcon, TxInput, TxPopover, TxSelect, TxTooltip, type ModuleContext } from "@talyx/sdk";
 import { addCustomTimeframe, commit, removeCustomTimeframe, store, toggleFavorite, useStore } from "../store";
 import { ensureInstrumentCapabilities, useInstrumentCapabilities } from "../chart/capabilities";
 import {
@@ -189,7 +189,7 @@ export function Timeframes({ ctx, panelId, chartId, current }: { ctx: ModuleCont
               placeholder="1"
               value={customCount}
               onChange={e => { setCustomCount(e.target.value); if (customError) setCustomError(""); }}
-              onKeyDown={e => { if (e.key === "Enter") { e.preventDefault(); submitCustom(); } }}
+              onKeyDown={e => { if (!isImeComposing(e) && e.key === "Enter") { e.preventDefault(); submitCustom(); } }}
             />
             <TxSelect
               className="chart-tf-custom-unit"

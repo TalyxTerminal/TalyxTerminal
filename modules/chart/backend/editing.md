@@ -12,12 +12,12 @@
   - Omit `panelId` to target the workspace's open Chart panel.
 - `chart.navigate_chart {chartId, op, ...}` controls an open chart's viewport:
   - `op:"goto_time"` with `at` (ISO-8601 UTC or epoch ms);
-  - `op:"goto_range"` with `from` and optional `to` (ISO-8601 UTC or epoch ms);
+  - `op:"goto_range"` with `from` and optional `to` (ISO-8601 UTC or epoch ms); awaits historical range backfill (capped at 50,000 bars and reporting `clampedReason` if clamped) before returning the applied visible range;
   - `op:"jump_latest"`, `op:"reset_view"`, or `op:"set_auto_scale"` with `autoScale: true|false`.
 
 ## Chart CRUD, undo/redo, retry & panel commands
 
-- `chart.write_chart {operation:{op:"create", symbol, timeframe, chartType?, priceBasis?, adjustment?, indicators?}}` creates a chart (also accepts `importId`, `layers`, or `copyOf` alone).
+- `chart.write_chart {operation:{op:"create", symbol, timeframe, chartType?, priceBasis?, adjustment?, indicators?}}` creates a chart (also accepts `importId`, `layers`, or `copyOf` alone). When `symbol` and `layers` are omitted, Chart resolves only from a healthy workspace watchlist instrument; if none exists, `create` returns `invalid_input` asking for `symbol`.
 - `op:"delete"` with `{chartId}` deletes a chart document and closes its slot in mounted panels (undoable via platform change history).
 - `op:"undo"` / `op:"redo"` with `{chartId}` steps the chart's in-memory undo stack.
 - `chart.retry_indicator {chartId, instanceId?}` recomputes one indicator (or all indicators) on an open chart.

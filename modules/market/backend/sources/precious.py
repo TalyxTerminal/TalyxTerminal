@@ -388,7 +388,7 @@ def combine_bid_ask_candles(
             lo = round(a[2], mid_decimals)
             c = round(a[3], mid_decimals)
             v = a[4]
-        if filter_weekend_zero and v <= 0.0 and is_weekend_fx(ts):
+        if filter_weekend_zero and v <= 0.0 and (is_weekend_fx(ts) or (o == h == lo == c)):
             continue
         if h < max(o, c):
             h = max(o, c)
@@ -899,9 +899,9 @@ class DukascopySource(Source):
             )
             prob = MarketError("no_data", t("Fills in later"), source_id=self.id, retry_at=retry_at).problem()
             unavail_lo = (
-                min(published_end, resume_today)
-                if resume_today is not None
-                else (published_end if bars.length(cols) else win_start)
+                (min(published_end, resume_today) if resume_today is not None else published_end)
+                if bars.length(cols)
+                else win_start
             )
             unavail = [(unavail_lo, end, retry_at, prob)] if end > unavail_lo else []
             return History(
@@ -1032,18 +1032,17 @@ class DukascopySource(Source):
 
     async def _synthesize_daily_from_1m(
         self, code: str, scale: float, start: int, end: int, *, max_days: int = 90
-    ) -> tuple[bars.Columns, int, bool]:
+    ) -> tuple[bars.Columns, int, bool, list[tuple[int, int, int, dict]]]:
         """Build FX_24_5 daily bars by aggregating Dukascopy 1m daily files when the current-year day_1.bi5 is 404/lagging.
 
-        Returns ``(daily_columns, synth_start_ns, truncated)`` where ``synth_start_ns`` is the exact
-        FX_24_5 open of the earliest complete trading day covered so callers never mark unfetched
-        earlier history as empty ``"have"``. Propagates transient network errors if no day succeeded
-        instead of silently poisoning the year as ``"none"``.
+        Returns ``(daily_columns, synth_start_ns, truncated, unavailable_spans)`` where ``synth_start_ns`` is
+        the exact FX_24_5 open of the earliest complete trading day covered and ``unavailable_spans`` explicitly
+        records any individual failed trading days (e.g. HTTP 503) so callers never silently mark them ``"have"``.
         """
         now = now_ns()
         eff_end = min(end, now)
         if eff_end <= start:
-            return bars.empty(), start, False
+            return bars.empty(), start, False, []
         cap_start = eff_end - max_days * DAY_NS
         truncated = cap_start > start
         eff_start = max(start, cap_start)
@@ -1064,9 +1063,9 @@ class DukascopySource(Source):
                 days_to_fetch.append(d)
             d -= timedelta(days=1)
         if not days_to_fetch:
-            return bars.empty(), synth_start_ns, truncated
+            return bars.empty(), synth_start_ns, truncated, []
         sem = asyncio.Semaphore(DUKASCOPY_MAX_CONCURRENCY)
-        errors: list[MarketError] = []
+        failed_days: list[tuple[date, MarketError]] = []
 
         async def _one(day_obj: date) -> bars.Columns | None:
             async with sem:
@@ -1074,20 +1073,57 @@ class DukascopySource(Source):
                     return await self._day_1m(code, scale, day_obj, use_http=True)
                 except MarketError as exc:
                     if exc.code != "not_found":
-                        errors.append(exc)
+                        failed_days.append((day_obj, exc))
                     return None
 
         parts = [c for c in await asyncio.gather(*(_one(day_obj) for day_obj in days_to_fetch)) if c and bars.length(c)]
         if not parts:
-            if errors:
-                raise errors[0]
-            return bars.empty(), synth_start_ns, truncated
+            if failed_days:
+                raise failed_days[0][1]
+            return bars.empty(), synth_start_ns, truncated, []
         merged_1m = bars.sort_unique(bars.concat(parts))
         daily = bars.aggregate(merged_1m, "1m", "1d", calendars.FX_24_5)
         # Drop any partial bar belonging to fetch_lo_day before synth_start_ns.
         if bars.length(daily):
             daily = bars.window(daily, synth_start_ns, None)
-        return daily, synth_start_ns, truncated
+
+        unavail_by_open: dict[int, tuple[int, int, int, dict]] = {}
+        bad_day_opens: set[int] = set()
+        for fday, exc in failed_days:
+            utc_start = int(datetime(fday.year, fday.month, fday.day, tzinfo=UTC).timestamp()) * NS
+            utc_end = utc_start + DAY_NS
+            # Each UTC day [00:00Z, 24:00Z) carries the tail of FX_24_5 day `fday` (00:00Z..21/22:00Z)
+            # AND the opening 2–3h of `fday + 1` (21/22:00Z..24:00Z). Mark every overlapping FX trading
+            # day incomplete so we never emit a truncated daily bar missing its opening hours.
+            for candidate_fx_day in (fday, fday + timedelta(days=1)):
+                if candidate_fx_day.weekday() >= 5:
+                    continue
+                opens, closes = calendars.daily_times(
+                    calendars.FX_24_5, np.asarray([np.datetime64(candidate_fx_day, "D")])
+                )
+                d_open, d_close = int(opens[0]), int(closes[0])
+                if not (d_open < utc_end and d_close > utc_start):
+                    continue
+                lo_clip = max(d_open, synth_start_ns)
+                hi_clip = min(d_close, eff_end)
+                if hi_clip > lo_clip:
+                    bad_day_opens.add(d_open)
+                    retry_at = exc.retry_at or (now + 300 * NS)
+                    prev_span = unavail_by_open.get(d_open)
+                    if prev_span is None:
+                        unavail_by_open[d_open] = (lo_clip, hi_clip, retry_at, exc.problem())
+                    else:
+                        unavail_by_open[d_open] = (
+                            min(prev_span[0], lo_clip),
+                            max(prev_span[1], hi_clip),
+                            min(prev_span[2], retry_at),
+                            prev_span[3],
+                        )
+        unavail_spans = sorted(unavail_by_open.values(), key=lambda item: item[0])
+        if bad_day_opens and bars.length(daily):
+            keep = ~np.isin(daily["time"], np.asarray(sorted(bad_day_opens), dtype=np.int64))
+            daily = bars.take(daily, keep)
+        return daily, synth_start_ns, truncated, unavail_spans
 
     async def _daily_history(
         self, code: str, scale: float, start: int, end: int, *, max_synth_days: int = 90
@@ -1115,7 +1151,7 @@ class DukascopySource(Source):
         )
         if bid_body is None and ask_body is None:
             if can_synth_1m:
-                synth, synth_start_ns, truncated = await self._synthesize_daily_from_1m(
+                synth, synth_start_ns, truncated, synth_unavail = await self._synthesize_daily_from_1m(
                     code, scale, max(start, year_fx_open), min(end, now), max_days=max_synth_days
                 )
                 eff_fetched_start = fetched_start_out
@@ -1129,14 +1165,23 @@ class DukascopySource(Source):
                         return History(bars.empty(), fetched_start=end)
                 if bars.length(synth):
                     win_start = eff_fetched_start if eff_fetched_start is not None else start
-                    return History(bars.window(synth, win_start, end), fetched_start=eff_fetched_start)
+                    clipped_unavail = [
+                        (max(a, win_start), min(b, end), r, p)
+                        for a, b, r, p in synth_unavail
+                        if min(b, end) > max(a, win_start)
+                    ]
+                    return History(
+                        bars.window(synth, win_start, end),
+                        fetched_start=eff_fetched_start,
+                        unavailable=clipped_unavail,
+                    )
                 retry_at = now + 3600 * NS
                 prob = MarketError("no_data", t("Fills in later"), source_id=self.id, retry_at=retry_at).problem()
                 unavail_start = eff_fetched_start if eff_fetched_start is not None else start
                 return History(
                     bars.empty(),
                     fetched_start=eff_fetched_start if eff_fetched_start is not None else end,
-                    unavailable=[(unavail_start, end, retry_at, prob)],
+                    unavailable=synth_unavail or [(unavail_start, end, retry_at, prob)],
                 )
             return History(
                 bars.empty(),
@@ -1146,11 +1191,12 @@ class DukascopySource(Source):
         cols = await in_worker(self._decode_pair, bid_body, ask_body, year_start_ns, DAY_NS, scale, True)
         if bars.length(cols):
             cols = _align_dukascopy_daily_fx(cols)
+        tail_unavail: list[tuple[int, int, int, dict]] = []
         if can_synth_1m:
             last_daily = int(cols["close_time"][-1]) if bars.length(cols) else max(start, year_fx_open)
             # Synthesize lagging tail whenever day_1.bi5 lags by >= 1 trading day (not just >= 3 days).
             if min(end, now) - last_daily >= DAY_NS:
-                tail, tail_start_ns, tail_truncated = await self._synthesize_daily_from_1m(
+                tail, tail_start_ns, tail_truncated, tail_unavail = await self._synthesize_daily_from_1m(
                     code, scale, last_daily, min(end, now), max_days=max_synth_days
                 )
                 if tail_truncated and tail_start_ns > last_daily and tail_start_ns > start:
@@ -1161,11 +1207,29 @@ class DukascopySource(Source):
                     )
                     if eff_tail_start >= end:
                         return History(bars.empty(), fetched_start=end)
-                    return History(bars.window(tail, eff_tail_start, end), fetched_start=eff_tail_start)
+                    clipped_tail_unavail = [
+                        (max(a, eff_tail_start), min(b, end), r, p)
+                        for a, b, r, p in tail_unavail
+                        if min(b, end) > max(a, eff_tail_start)
+                    ]
+                    return History(
+                        bars.window(tail, eff_tail_start, end),
+                        fetched_start=eff_tail_start,
+                        unavailable=clipped_tail_unavail,
+                    )
                 if bars.length(tail):
                     cols = bars.merge(cols, tail) if bars.length(cols) else tail
         win_start = fetched_start_out if fetched_start_out is not None else start
-        return History(bars.window(cols, win_start, end), fetched_start=fetched_start_out)
+        clipped_unavail = [
+            (max(a, win_start), min(b, end), r, p)
+            for a, b, r, p in tail_unavail
+            if min(b, end) > max(a, win_start)
+        ]
+        return History(
+            bars.window(cols, win_start, end),
+            fetched_start=fetched_start_out,
+            unavailable=clipped_unavail,
+        )
 
     @staticmethod
     def _decode_pair(bid_body: bytes | None, ask_body: bytes | None, base_ns: int, step_ns: int,

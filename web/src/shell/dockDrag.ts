@@ -1,3 +1,4 @@
+import { isImeComposing } from "@talyx/sdk";
 import { useCallback, useEffect, useRef, useState, type RefObject } from "react";
 import type { DockviewApi, SerializedDockview } from "dockview-react";
 import { DOCK_MIN, groupRects, planDrop, type DragSource, type DropPlan, type DropTarget, type Rect, type Side } from "./dockLayout";
@@ -136,7 +137,7 @@ export function usePanelDrag(hostRef: RefObject<HTMLDivElement | null>, land: (a
       if (!chosen) return;
       land(api, chosen, source.panelId ?? group?.activePanel?.id ?? null);
     };
-    const cancel = (event: KeyboardEvent) => { if (event.key === "Escape") { plan = null; endDrag(); } };
+    const cancel = (event: KeyboardEvent) => { if (!isImeComposing(event) && event.key === "Escape") { plan = null; endDrag(); } };
     sourceWindow.addEventListener("pointermove", move, true);
     sourceWindow.addEventListener("dragover", move, true);
     sourceWindow.addEventListener("pointerup", finish, true);

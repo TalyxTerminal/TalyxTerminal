@@ -9,7 +9,7 @@ import {
 } from "./objects";
 import type { CapabilityOption } from "./shared/CapabilityOptionList";
 import { useProjection } from "./shared/projection";
-import { isEquityUniverse } from "./shared/FundamentalsControls";
+import { isPriceAdjustableUniverse } from "./shared/FundamentalsControls";
 import { signalUniverseFlags } from "./shared/universeMarkets";
 import type { EventMode, IntrabarMode } from "./strategy/capabilities";
 import {
@@ -118,7 +118,7 @@ export function DataSettingsChip(props: ChipProps) {
   );
   const showPriceAdjustment = kind !== "allocation"
     && RESEARCH_KINDS.includes(kind)
-    && (!hasExplicitUniverse || isEquityUniverse(data, effectiveMarkets));
+    && (!hasExplicitUniverse || isPriceAdjustableUniverse(data, effectiveMarkets));
   const universeFlags = signalUniverseFlags(data, effectiveMarkets);
   const hasPerpUniverse = universeFlags.resolved && universeFlags.hasPerp;
   const { items: lists, error: listsError } = useResearchLists(ctx, api);

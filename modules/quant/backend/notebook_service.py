@@ -17,7 +17,7 @@ RUN_WAIT_SECONDS = 120
 PIP_MESSAGE = "Install packages from the Packages page (⋯ → Packages)"
 _ANSI_RE = re.compile(r"\x1b\[[0-9;]*[A-Za-z]")
 _PIP_LINE_RE = re.compile(
-    r"^\s*(?:%%?pip\b|%%?conda\b|!pip\b|!uv\s+pip\b|!python(?:3)?\s+-m\s+pip\b|!conda\b)"
+    r"^\s*(?:%%?pip3?\b|%%?conda\b|!pip3?\b|!uv\s+pip\b|!python(?:3(?:\.\d+)?)?\s+-m\s+pip\b|!conda\b)"
 )
 
 

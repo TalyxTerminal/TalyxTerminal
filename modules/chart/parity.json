@@ -15,6 +15,7 @@
   "POST /alerts/update-latest": {"actions":["chart.write_alert"]},
   "POST /charts/adopt": {"userOnly":"After a workspace is copied, the new panel adopts its objects using the current window and the copied layout."},
   "POST /charts/backfill": {"actions":["chart.backfill_chart"]},
+  "POST /charts/cold-start": {"userOnly":"Resolves an initial instrument or blank welcome state when opening a new Chart tab; serves only Chart panel cold-start UI."},
   "POST /charts/commit": {"actions":["chart.write_chart"]},
   "POST /charts/commit:chart_type.set": {"actions":["chart.write_chart"]},
   "POST /charts/commit:comparison.add": {"actions":["chart.write_chart"]},

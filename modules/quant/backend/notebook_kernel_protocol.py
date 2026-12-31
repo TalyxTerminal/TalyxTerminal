@@ -21,7 +21,7 @@ PROCESS_FREE = ("MPLBACKEND", "OMP_NUM_THREADS", "OPENBLAS_NUM_THREADS", "MKL_NU
 
 
 class InterruptEvent:
-    """Cross-platform kernel interrupt handle: Windows named event or POSIX ``SIGINT``."""
+    """Cross-platform kernel interrupt handle: Windows named event or POSIX process-group ``SIGINT``."""
 
     def __init__(
         self,
@@ -29,9 +29,17 @@ class InterruptEvent:
         pid: int | None = None,
         platform: str | None = None,
         killer: Callable[[int, int], None] | None = None,
+        group_killer: Callable[[int, int], None] | None = None,
+        getpgid: Callable[[int], int] | None = None,
+        getpgrp: Callable[[], int] | None = None,
     ) -> None:
         self._platform = platform or sys.platform
+        self._custom_killer = killer
+        self._custom_group_killer = group_killer
         self._killer = killer or os.kill
+        self._group_killer = group_killer or getattr(os, "killpg", None)
+        self._getpgid = getpgid or getattr(os, "getpgid", None)
+        self._getpgrp = getpgrp or getattr(os, "getpgrp", None)
         self.pid: int | None = pid
         self.name: str | None = None
         self.handle: int | None = None
@@ -58,6 +66,23 @@ class InterruptEvent:
             return
         if self.pid is None:
             raise RuntimeError("Kernel process PID is not attached for POSIX interrupt")
+        if self._custom_killer is not None and self._custom_group_killer is None:
+            try:
+                self._custom_killer(self.pid, signal.SIGINT)
+            except ProcessLookupError:
+                return
+            return
+        if self._group_killer is not None and self._getpgid is not None:
+            try:
+                pgid = self._getpgid(self.pid)
+                own_pgid = self._getpgrp() if self._getpgrp is not None else None
+                if pgid > 0 and (own_pgid is None or pgid != own_pgid):
+                    self._group_killer(pgid, signal.SIGINT)
+                    return
+            except ProcessLookupError:
+                return
+            except PermissionError:
+                pass
         try:
             self._killer(self.pid, signal.SIGINT)
         except ProcessLookupError:

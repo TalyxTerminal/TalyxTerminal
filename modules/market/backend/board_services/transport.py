@@ -84,13 +84,22 @@ class BoardTransportService:
         await b._run_refresh(key, ttl_seconds, _fetch, wait=wait, force=force, timeout=timeout)
         return b._live_spark
 
-    async def _fetch_tencent_batch(self, pairs: list[tuple[str, str]]) -> dict[str, dict[str, Any]]:
-        """Batch-fetch live quotes from Tencent for ``[(market, symbol), ...]``."""
+    async def _fetch_tencent_batch(
+        self,
+        pairs: list[tuple[str, str]],
+        *,
+        chunk_size: int = 200,
+        concurrency: int = 6,
+        timeout: float = 8.0,
+    ) -> dict[str, dict[str, Any]]:
+        """Batch-fetch live quotes from Tencent for ``[(market, symbol), ...]`` with bounded concurrency."""
         b = self.board
         if not pairs or not b._source_enabled("tencent") or not b._can_refresh(b.tencent_quote_url):
             return {}
         tc_to_orig: dict[str, str] = {}
         for mkt, sym in pairs:
+            if mkt.upper() == "CN" and is_deprecated_bse_code(sym):
+                continue
             try:
                 tc = tencent_symbol({"venueId": mkt, "symbol": sym})
             except MarketError:
@@ -101,19 +110,33 @@ class BoardTransportService:
             return {}
         out: dict[str, dict[str, Any]] = {}
         tc_codes = list(tc_to_orig.keys())
-        for start in range(0, len(tc_codes), 60):
-            chunk = tc_codes[start:start + 60]
+        eff_chunk = max(1, min(int(chunk_size), 400))
+        eff_conc = max(1, min(int(concurrency), 8))
+        sem = asyncio.Semaphore(eff_conc)
+
+        async def _fetch_one(chunk: list[str], *, allow_split: bool = True) -> None:
             try:
-                text = await b.market.egress.text(
-                    "tencent", f"{b.tencent_quote_url}{','.join(chunk)}", encoding="gbk", timeout=8.0
-                )
+                async with sem:
+                    text = await b.market.egress.text(
+                        "tencent", f"{b.tencent_quote_url}{','.join(chunk)}", encoding="gb18030", timeout=timeout
+                    )
             except (MarketError, OSError, TimeoutError, ValueError) as exc:
-                logger.debug("Tencent batch failed: %s", exc)
-                continue
+                if allow_split and len(chunk) > 60:
+                    for sub_i in range(0, len(chunk), 60):
+                        await _fetch_one(chunk[sub_i:sub_i + 60], allow_split=False)
+                    return
+                logger.debug("Tencent batch chunk (%d) failed: %s", len(chunk), exc)
+                return
             for tc_code, parsed in parse_tencent_quotes(text).items():
                 orig = tc_to_orig.get(tc_code)
                 if orig and parsed.get("price") is not None:
                     out[orig] = {**parsed, "last": parsed["price"]}
+
+        chunks = [tc_codes[i:i + eff_chunk] for i in range(0, len(tc_codes), eff_chunk)]
+        if len(chunks) == 1:
+            await _fetch_one(chunks[0])
+        else:
+            await asyncio.gather(*(_fetch_one(ch) for ch in chunks), return_exceptions=True)
         return out
 
     async def _fetch_tencent_minute(
@@ -262,4 +285,25 @@ class BoardTransportService:
                 out.append(rec)
                 if len(out) >= limit:
                     break
+        return out
+
+    def _active_equity_catalog(self, market_code: str) -> list[tuple[str, str, str]]:
+        """Return ``[(instrument_id, code, name), ...]`` of active listed equities in ``market_code``."""
+        mkt = market_code.upper()
+        db = self.board.market.identity.db()
+        rows = db.execute(
+            "SELECT id, code, name FROM instruments "
+            "WHERE market = ? AND asset_class = 'equity' AND merged_into IS NULL AND active = 1",
+            (mkt,),
+        ).fetchall()
+        out: list[tuple[str, str, str]] = []
+        seen: set[str] = set()
+        for iid, code, name in rows:
+            sym = str(code or "").strip().upper()
+            if not sym or sym.startswith("^") or sym in seen:
+                continue
+            if mkt == "CN" and is_deprecated_bse_code(sym):
+                continue
+            seen.add(sym)
+            out.append((str(iid), sym, str(name or sym).strip() or sym))
         return out

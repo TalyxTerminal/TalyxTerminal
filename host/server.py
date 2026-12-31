@@ -627,7 +627,7 @@ def run(host: Host, port: int, *, stop_on_stdin_close: bool = False) -> None:
 def server_options(port: int) -> dict:
     """Loopback only. No per-message compression: deflating a page of bars costs more than sending it.
     Keep periodic pings for real dead-socket detection, without a short pong timeout that drops sleeping tabs."""
-    return {"host": "127.0.0.1", "port": port, "log_level": "warning", "ws": "websockets-sansio",
+    return {"host": "127.0.0.1", "port": port, "loop": "asyncio", "log_level": "warning", "ws": "websockets-sansio",
             "ws_per_message_deflate": False, "ws_ping_interval": 60.0, "ws_ping_timeout": None,
             "timeout_graceful_shutdown": 5}
 

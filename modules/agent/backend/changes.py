@@ -13,7 +13,7 @@ from uuid import NAMESPACE_URL, uuid5
 from talyx_sdk import ContractError
 from talyx_sdk.atomic import read_bytes_shared, write_atomic
 from talyx_sdk.i18n import t
-from talyx_sdk.recycle import recycle_directory
+from talyx_sdk.recycle import recycle_path
 
 from .store import encode
 
@@ -74,7 +74,7 @@ class Changes:
         self.service = service
         self.store = service.store
         self.db = self.store.db
-        self.recycler = recycle_directory
+        self.recycler = recycle_path
         self._run_locks: dict[str, asyncio.Lock] = {}
         self.db.executescript("""
             CREATE TABLE IF NOT EXISTS turn_changes (
@@ -372,7 +372,7 @@ class Changes:
                                     self.db.execute("UPDATE file_changes SET after=? WHERE call_id=?", (new_after, call_id))
                         if before_bytes is None:
                             if user_modified:
-                                await asyncio.to_thread(self.recycler, file_path.resolve())
+                                await asyncio.to_thread(self.recycler, file_path)
                             else:
                                 await asyncio.to_thread(file_path.unlink, missing_ok=True)
                         else:

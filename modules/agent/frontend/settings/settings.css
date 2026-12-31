@@ -7,7 +7,7 @@
 .agent-settings-mono { color: var(--tx-text-3); font-family: var(--tx-font-mono); font-size: var(--tx-size-xs); }
 .tx-settings-name .agent-settings-mono { color: var(--tx-text); font-size: var(--tx-size-sm); }
 .agent-settings-mono-input { font-family: var(--tx-font-mono); }
-.agent-settings-select { width: auto; max-width: calc(var(--tx-menu-width) + var(--tx-space-8)); }
+.agent-settings-select.tx-select { width: auto; min-width: var(--tx-menu-width); max-width: calc(var(--tx-menu-width) + var(--tx-space-8)); }
 .agent-settings-inline { display: flex; flex: none; align-items: center; gap: var(--tx-space-2); }
 .agent-settings-inline > .tx-input { width: calc(var(--tx-row) * 6); }
 .agent-settings-limit > .tx-input { width: calc(var(--tx-row) * 3); }

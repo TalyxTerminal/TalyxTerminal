@@ -1,4 +1,4 @@
-/* The Agent panel, in the chat panel (chat list, stream, cards,
+/* The Agent panel, copied from the Codex app (chat list, stream, cards,
    message box, the summary card beside the chat), in
    TALYX's black and orange. Tokens only; library parts get layout only. */
 
@@ -18,13 +18,13 @@
 .chat-list-head { display: flex; align-items: center; gap: var(--tx-space-half); }
 .chat-new { flex: 1; justify-content: flex-start; gap: var(--tx-space-2); }
 .chat-search { margin-bottom: var(--tx-space-1); }
-/* the chat panel's "Scheduled" under New chat; a clock on the row of a chat that has a schedule */
+/* Codex's "Scheduled" under New chat; a clock on the row of a chat that has a schedule */
 .chat-nav.tx-btn { flex: none; justify-content: flex-start; gap: var(--tx-space-2); }
 .chat-nav-label { flex: 1; text-align: left; }
 .chat-list-clock { width: var(--tx-icon-sm); height: var(--tx-icon-sm); flex: none; color: var(--tx-text-3); }
 .chat-list-head > .chat-list-heading { flex: 1; color: var(--tx-text); font-size: var(--tx-size); font-weight: var(--tx-weight-medium); }
 .chat-list-items { flex: 1; display: flex; flex-direction: column; gap: var(--tx-space-half); min-height: 0; overflow-y: auto; margin-top: var(--tx-space-1); }
-/* Groups like the chat panel's "Pinned" and Claude Code's days: a quiet heading over the rows */
+/* Groups like Codex's "Pinned" and Claude Code's days: a quiet heading over the rows */
 .chat-list-group { padding: var(--tx-space-3) var(--tx-space-2) var(--tx-space-1); color: var(--tx-text-3); font-size: var(--tx-size-xs); font-weight: var(--tx-weight-medium); }
 .chat-list-group:first-child { padding-top: var(--tx-space-1); }
 .chat-list-none { margin: 0; padding: var(--tx-space-2); color: var(--tx-text-3); font-size: var(--tx-size-sm); }
@@ -38,7 +38,7 @@
 .chat-failed-mark { width: var(--tx-icon-sm); height: var(--tx-icon-sm); color: var(--tx-ember-text); }
 .chat-dot { width: var(--tx-space-2); height: var(--tx-space-2); flex: none; margin-right: var(--tx-space-half); border-radius: 50%; background: var(--tx-text-2); }
 .chat-dot[data-tone="act"] { background: var(--tx-ember); }
-/* The row's "…": on hover, over the time, in chat */
+/* The row's "…": on hover, over the time, like Codex */
 .chat-entry-more { position: absolute; top: 50%; right: var(--tx-space-1); transform: translateY(-50%); opacity: 0; transition: opacity var(--tx-fast) var(--tx-ease); }
 .chat-entry:hover .chat-entry-more, .chat-entry-more:focus-within, .chat-entry-more:has([data-state="open"]) { opacity: 1; }
 .chat-entry:hover .chat-list-end, .chat-entry:has(.chat-entry-more [data-state="open"]) .chat-list-end { visibility: hidden; }
@@ -76,7 +76,7 @@
 .chat-stream > .chat-column { display: flex; flex-direction: column; gap: var(--tx-space-3); padding-block: var(--tx-space-4) var(--tx-space-6); }
 .chat-start { display: flex; }
 .chat-start > .chat-column { margin-block: auto; padding-bottom: var(--tx-space-8); }
-/* the chat panel's new chat: its mark over one large line naming the project (here the workspace) */
+/* Codex's new chat: its mark over one large line naming the project (here the workspace) */
 .chat-start-icon { width: calc(var(--tx-row) * 1.6); height: calc(var(--tx-row) * 1.6); color: var(--tx-text-3); stroke-width: 1.4; }
 .chat-start-title { margin: 0; color: var(--tx-text); font-size: var(--tx-size-display, var(--tx-size-title)); font-weight: var(--tx-weight-medium); letter-spacing: var(--tx-tracking-heading); line-height: var(--tx-leading); text-align: center; }
 .chat-start-place { white-space: nowrap; text-decoration: underline dotted var(--tx-line-3); text-underline-offset: var(--tx-space-1); }
@@ -91,21 +91,26 @@
 .chat-chip > span, .chat-strip-item > span { min-width: 0; overflow: hidden; text-overflow: ellipsis; }
 .chat-chip > .tx-icon { width: var(--tx-icon-sm); height: var(--tx-icon-sm); flex: none; color: var(--tx-text-3); }
 
-/* Copy and fork under a message: always under the last answer, on hover elsewhere, in chat */
+/* Copy and fork under a message: always under the last answer, on hover elsewhere, like Codex */
 .chat-item { min-width: 0; max-width: 100%; }
 .chat-actions { display: flex; gap: var(--tx-space-half); opacity: 0; transition: opacity var(--tx-fast) var(--tx-ease); }
 .chat-item:hover .chat-actions, .chat-item[data-last] .chat-actions, .chat-actions:focus-within { opacity: 1; }
 .chat-answer-block { display: flex; flex-direction: column; gap: var(--tx-space-1-half); min-width: 0; max-width: 100%; }
 
-/* Work: quiet lines; what it says between steps as text; once done, "Worked for …" (no chevron) with a rule under it */
+/* Work: quiet lines; what it says between steps as text; once done, "Worked for …" (or "Thought for …") with a rule under it */
 .chat-work { display: flex; flex-direction: column; color: var(--tx-text-3); }
 .chat-worked { display: flex; flex-direction: column; gap: var(--tx-space-1); padding-bottom: var(--tx-space-2); border-bottom: var(--tx-hairline) solid var(--tx-line); }
-.chat-worked-toggle { align-self: flex-start; padding: 0 var(--tx-space-1-half); }
+.chat-worked-toggle { align-self: flex-start; gap: var(--tx-space-1); padding: 0 var(--tx-space-1-half); }
 .chat-worked-label { color: var(--tx-text-3); font-weight: var(--tx-weight); }
 .chat-worked[data-interrupted] .chat-worked-label { color: var(--tx-text-2); }
 .chat-failed-count { color: var(--tx-ember-text); }
 .chat-steps { display: flex; flex-direction: column; gap: var(--tx-space-half); }
-.chat-work-earlier { padding: 0 var(--tx-space-1-half); color: var(--tx-text-3); font-size: var(--tx-size-xs); }
+.chat-work-earlier { align-self: flex-start; padding: 0 var(--tx-space-1-half); color: var(--tx-text-3); font-size: var(--tx-size-xs); }
+.chat-thinking { display: flex; flex-direction: column; gap: var(--tx-space-1); }
+.chat-thinking-toggle { align-self: flex-start; gap: var(--tx-space-1); padding: 0 var(--tx-space-1-half); }
+.chat-thinking-chevron { width: var(--tx-icon-sm); height: var(--tx-icon-sm); flex: none; color: var(--tx-text-3); }
+.chat-thinking-preview { max-height: calc(var(--tx-row) * 3.5); overflow-y: auto; margin: 0 0 var(--tx-space-1) var(--tx-space-1-half); padding: var(--tx-space-1) var(--tx-space-2) var(--tx-space-1) var(--tx-space-3); border-left: var(--tx-stroke) solid var(--tx-line-2); color: var(--tx-text-3); font-size: var(--tx-size-sm); line-height: var(--tx-leading-note); gap: var(--tx-space-2); }
+.chat-thinking-body { margin: 0 0 var(--tx-space-1) var(--tx-space-1-half); padding: var(--tx-space-1) var(--tx-space-2) var(--tx-space-1) var(--tx-space-3); border-left: var(--tx-hairline) solid var(--tx-line-2); color: var(--tx-text-2); font-size: var(--tx-size-sm); line-height: var(--tx-leading-note); gap: var(--tx-space-2); }
 .chat-undelivered { align-self: flex-end; color: var(--tx-text-3); }
 .chat-note { margin: var(--tx-space-2) 0 var(--tx-space-1); padding: 0 var(--tx-space-1-half); color: var(--tx-text); font-size: var(--tx-size); line-height: var(--tx-leading-note); overflow-wrap: anywhere; }
 .chat-step-icon { width: var(--tx-icon-sm); height: var(--tx-icon-sm); flex: none; color: var(--tx-text-3); }
@@ -121,7 +126,7 @@
 .chat-shimmer { background: linear-gradient(90deg, var(--tx-text-3) 30%, var(--tx-text) 50%, var(--tx-text-3) 70%); background-size: 300% 100%; background-clip: text; -webkit-background-clip: text; color: transparent; animation: chat-shimmer var(--tx-shimmer-time) linear infinite; }
 .chat-group { align-self: flex-start; gap: var(--tx-space-1-half); padding-left: var(--tx-space-1-half); }
 
-/* Cards: rounded, a hairline border, an icon tile, actions on the right */
+/* Cards, like Codex's: rounded, a hairline border, an icon tile, actions on the right */
 .chat-card { flex: none; display: flex; flex-direction: column; border: var(--tx-hairline) solid var(--tx-line-2); border-radius: var(--tx-radius-lg); background: var(--tx-card); overflow: hidden; }
 .chat-card-head { display: flex; align-items: center; gap: var(--tx-space-3); min-width: 0; padding: var(--tx-space-3) var(--tx-space-3) var(--tx-space-3) var(--tx-space-3); }
 .chat-tile { width: calc(var(--tx-row) * 1.15); height: calc(var(--tx-row) * 1.15); flex: none; display: grid; place-items: center; border-radius: var(--tx-radius-sm); background: var(--tx-white-05); color: var(--tx-text-2); }
@@ -140,14 +145,14 @@
 .chat-more { align-self: flex-start; gap: var(--tx-space-1); margin-left: var(--tx-space-1-half); }
 .chat-changes[data-undone] .chat-change-label { color: var(--tx-text-3); text-decoration: line-through; }
 
-/* the chat panel's Plan card: a quiet head with download, copy and open, the plan as a document */
+/* Codex's Plan card: a quiet head with download, copy and open, the plan as a document */
 .chat-plan-head { display: flex; align-items: center; gap: var(--tx-space-1-half); padding: var(--tx-space-2) var(--tx-space-2) 0 var(--tx-space-3); color: var(--tx-text-3); }
 .chat-plan-head > .tx-icon { width: var(--tx-icon-sm); height: var(--tx-icon-sm); }
 .chat-plan-label { font-size: var(--tx-size-sm); }
 .chat-plan-body { display: flex; flex-direction: column; gap: var(--tx-space-2); padding: var(--tx-space-1) var(--tx-space-4) var(--tx-space-4); }
 .chat-plan-title { margin: 0; color: var(--tx-text); font-size: var(--tx-size-lg); font-weight: var(--tx-weight-strong); }
 
-/* the chat panel's question card */
+/* Codex's question card */
 .chat-ask { gap: var(--tx-space-2); padding: var(--tx-space-2-half) var(--tx-space-2) var(--tx-space-2-half) var(--tx-space-3); }
 .chat-ask-head { display: flex; align-items: center; gap: var(--tx-space-2); min-height: var(--tx-button-sm); padding: 0 0 0 var(--tx-space-1); }
 .chat-ask-lines { display: flex; flex-direction: column; gap: var(--tx-space-1); margin: 0; padding: 0 var(--tx-space-1); list-style: none; color: var(--tx-text-2); font-size: var(--tx-size-sm); }
@@ -159,7 +164,7 @@
 .chat-ask-other > .tx-icon { width: var(--tx-icon-sm); height: var(--tx-icon-sm); flex: none; color: var(--tx-text-3); }
 .chat-ask-input { flex: 1; min-width: 0; }
 
-/* A sent message back in an edit box, with its original text */
+/* A sent message back in an edit box, like Codex's and ChatGPT's */
 .chat-edit { align-self: stretch; display: flex; flex-direction: column; gap: var(--tx-space-2); margin-left: 18%; padding: var(--tx-space-2); border: var(--tx-hairline) solid var(--tx-line-2); border-radius: var(--tx-radius-lg); background: var(--tx-raised); }
 .chat-edit-input { width: 100%; }
 .chat-edit-actions { display: flex; justify-content: flex-end; gap: var(--tx-space-1); }
@@ -205,7 +210,7 @@
 .chat-link:hover { text-decoration-color: var(--tx-text-2); }
 .chat-sources { display: flex; flex-direction: column; gap: var(--tx-space-1); margin: 0; padding-left: var(--tx-space-5); font-size: var(--tx-size-sm); }
 
-/* Summary card: one rounded card on its own ground beside the chat with a gap around it,
+/* Summary card, copied from the Codex app's: one rounded card on its own ground beside the chat with a gap around it,
    as tall as what it holds; grey headings over plain rows, a hairline between sections. In narrow split panes it docks
    above the chat stream in flow so it never occludes chat messages or the composer. */
 .chat-rail { position: relative; align-self: flex-start; flex: none; box-sizing: border-box; display: flex; flex-direction: column;
@@ -249,7 +254,7 @@
 .chat-plan li[data-state="done"] > .tx-icon { color: var(--tx-text-2); }
 .chat-plan li[data-state="active"] > .tx-icon { color: var(--tx-ember); }
 
-/* A subagent's conversation in the chat area, with the way back subagent threads */
+/* A subagent's conversation in the chat area, with the way back, like Codex's subagent threads */
 .chat-agent-bar { display: flex; margin-left: calc(-1 * var(--tx-space-2)); }
 .chat-agent-heading { display: flex; flex-direction: column; gap: var(--tx-space-half); padding-bottom: var(--tx-space-2); border-bottom: var(--tx-hairline) solid var(--tx-line); }
 
@@ -260,7 +265,7 @@
 .agent-edge::after { content: ""; position: absolute; top: 0; bottom: 0; left: calc(50% - var(--tx-hairline)); width: var(--tx-stroke); background: transparent; transition: background var(--tx-fast) var(--tx-ease); }
 .agent-edge:hover::after, .agent-edge[data-dragging]::after, .agent-edge:focus-visible::after { background: var(--tx-line-3); }
 .chat-rail > .agent-edge { top: var(--tx-radius-lg); bottom: var(--tx-radius-lg); }
-/* Message box: a strip of what goes with the message tucked behind its top edge */
+/* Message box, like Codex's: a strip of what goes with the message tucked behind its top edge */
 .chat-foot { position: relative; flex: none; padding-bottom: var(--tx-space-3); }
 .chat-queue { display: flex; flex-direction: column; margin: 0 var(--tx-space-3); padding: var(--tx-space-1) var(--tx-space-1) var(--tx-space-1-half); border: var(--tx-hairline) solid var(--tx-line); border-bottom: 0; border-radius: var(--tx-radius) var(--tx-radius) 0 0; background: var(--tx-card); }
 .chat-queued { display: flex; align-items: center; gap: var(--tx-space-2); min-width: 0; padding-left: var(--tx-space-2); color: var(--tx-text-2); font-size: var(--tx-size-sm); }
@@ -279,7 +284,7 @@
 .chat-tools > .tx-btn.chat-tool { flex: 0 1 auto; min-width: 0; }
 .chat-tool { min-width: 0; gap: var(--tx-space-1); }
 .chat-tool[data-tone="warn"] { color: var(--tx-ember-text); }
-/* Context ring, in the composer: grey arc, ember past 80% */
+/* Context ring, like Codex's and Claude Code's: grey arc, ember past 80% */
 .chat-ring.tx-btn { flex: none; width: var(--tx-button-sm); padding: 0; justify-content: center; }
 .chat-ring svg { width: var(--tx-icon); height: var(--tx-icon); }
 .chat-ring circle { fill: none; stroke-width: 2.2; }

@@ -4,6 +4,7 @@ import asyncio
 import base64
 import binascii
 import json
+import os
 import time
 from collections import defaultdict
 from datetime import datetime
@@ -13,6 +14,7 @@ from zoneinfo import ZoneInfo
 
 from talyx_sdk import ContractError
 from talyx_sdk.i18n import t
+from talyx_sdk.platform_files import is_os_metadata_name, resolve_within_root
 from talyx_sdk.platform_open import open_folder, reveal_file
 
 from ..changes import humanize_action, is_raw_action_label
@@ -353,6 +355,21 @@ def project_bot(bots, ws, bot, ws_path=None, *, experience_summary=None):
     }
 
 
+def _is_no_reply_card(card: dict, no_reply_model_ids: set[str]) -> bool:
+    if card.get("role") == "assistant" and str(card.get("text") or "").strip() == "NO_REPLY":
+        return True
+    if card.get("type") == "process_group" and str(card.get("id") or "").startswith("model_"):
+        steps = card.get("steps") or []
+        if len(steps) == 1:
+            step = steps[0]
+            if step.get("id") in no_reply_model_ids:
+                return True
+            details = step.get("details")
+            if isinstance(details, dict) and str(details.get("text") or "").strip() == "NO_REPLY":
+                return True
+    return False
+
+
 def thread(bots, ws, line):
     bots.entry(ws, line)
     blocks = []
@@ -398,17 +415,19 @@ def thread(bots, ws, line):
             )
         ]
         running |= turn["state"] in {"queued", "running"}
+        no_reply_model_ids = {
+            str(c["modelStepId"])
+            for c in values
+            if c.get("role") == "assistant" and str(c.get("text") or "").strip() == "NO_REPLY" and c.get("modelStepId")
+        }
         is_quiet = row["result"] == "quiet" or any(
-            c.get("role") == "assistant" and c.get("text", "").strip() == "NO_REPLY" for c in values
+            c.get("role") == "assistant" and str(c.get("text") or "").strip() == "NO_REPLY" for c in values
         )
         if is_quiet:
             has_surface_card = any(c.get("type") in {"approval", "experience_promoted"} for c in values)
             if not has_surface_card:
                 continue
-            values = [
-                c for c in values
-                if not (c.get("role") == "assistant" and c.get("text", "").strip() == "NO_REPLY")
-            ]
+        values = [c for c in values if not _is_no_reply_card(c, no_reply_model_ids)]
         if not values:
             continue
         turn_wake = turn.get("wake")
@@ -466,23 +485,68 @@ async def library(bots, ws):
             ],
         ]
         for prefix, path, place in mounts:
-            if not path.is_dir():
+            try:
+                root_real = path.resolve()
+            except OSError:
                 continue
-            for item in [path, *path.rglob("*")]:
-                if not item.resolve().is_relative_to(path.resolve()):
-                    continue
-                is_dir = item.is_dir()
-                result.append(
-                    {
-                        "path": prefix
-                        + ("/" + item.relative_to(path).as_posix() if item != path else ""),
-                        "label": path.name if item == path else item.relative_to(path).as_posix(),
-                        "folder": path.name,
-                        "place": place,
-                        "kind": "folder" if is_dir else "file",
-                        "size": "" if is_dir else f"{item.stat().st_size:,} B",
-                    }
-                )
+            if not root_real.is_dir():
+                continue
+            result.append(
+                {
+                    "path": prefix,
+                    "label": path.name,
+                    "folder": path.name,
+                    "place": place,
+                    "kind": "folder",
+                    "size": "",
+                }
+            )
+            for dirpath, dirnames, filenames in os.walk(root_real, onerror=lambda _err: None):
+                current_dir = Path(dirpath)
+                kept_dirs = []
+                for dname in dirnames:
+                    if is_os_metadata_name(dname):
+                        continue
+                    try:
+                        resolved_dir = resolve_within_root(root_real, current_dir / dname)
+                        if not resolved_dir.is_dir():
+                            continue
+                        rel = resolved_dir.relative_to(root_real).as_posix()
+                    except (PermissionError, OSError, ValueError):
+                        continue
+                    kept_dirs.append(dname)
+                    result.append(
+                        {
+                            "path": prefix + "/" + rel,
+                            "label": rel,
+                            "folder": path.name,
+                            "place": place,
+                            "kind": "folder",
+                            "size": "",
+                        }
+                    )
+                dirnames[:] = kept_dirs
+                for fname in filenames:
+                    if is_os_metadata_name(fname):
+                        continue
+                    try:
+                        resolved_file = resolve_within_root(root_real, current_dir / fname)
+                        if not resolved_file.is_file():
+                            continue
+                        rel = resolved_file.relative_to(root_real).as_posix()
+                        size_bytes = resolved_file.stat().st_size
+                    except (PermissionError, OSError, ValueError):
+                        continue
+                    result.append(
+                        {
+                            "path": prefix + "/" + rel,
+                            "label": rel,
+                            "folder": path.name,
+                            "place": place,
+                            "kind": "file",
+                            "size": f"{size_bytes:,} B",
+                        }
+                    )
         return result
 
     skills = list({skill["name"]: skill for skill in skills}.values())

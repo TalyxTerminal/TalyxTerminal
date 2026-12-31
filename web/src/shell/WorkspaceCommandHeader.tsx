@@ -1,14 +1,16 @@
 import { t } from "./i18n";
 import { type ReactNode, useEffect, useMemo, useRef, useState } from "react";
-import { formatShortcut, TxButton, TxDialog, TxField, TxIcon, TxInput, TxSearch, type IconName } from "@talyx/sdk";
+import { formatShortcut, isImeComposing, TxButton, TxDialog, TxField, TxIcon, TxInput, TxSearch, type IconName } from "@talyx/sdk";
 
 import { ShellTopBar } from "./ShellTopBar";
 import { below, ShellNameDialog, WorkspaceMenu, WorkspaceTabMenu } from "./ShellMenus";
 import { ModuleIcon } from "./ModuleIcon";
-import type { ShellAttention, ShellModuleChoice, ShellWorkspaceTab } from "./shellChrome";
+import { useDesktop, type ShellAttention, type ShellModuleChoice, type ShellWorkspaceTab } from "./shellChrome";
 import { stopWorkspaceAI } from "./workspaceActivityData";
 import { openPlatformSettings } from "./PlatformControls";
 import { platformRuntime } from "../kernel/runtime";
+import { hasPrimaryShortcutModifier } from "./editAction";
+import { OPEN_PALETTE_EVENT } from "./workspaceWindows";
 
 type NameMode = "save" | "rename" | null;
 
@@ -66,10 +68,18 @@ function CommandPalette({ commands }: { commands: PaletteCommand[] }) {
   const list = useRef<HTMLDivElement>(null);
   useEffect(() => {
     const toggle = (event: KeyboardEvent) => {
-      if ((event.ctrlKey || event.metaKey) && !event.altKey && event.key.toLowerCase() === "k") { event.preventDefault(); setOpen(value => !value); }
+      if (hasPrimaryShortcutModifier(event) && event.key.toLowerCase() === "k") {
+        event.preventDefault();
+        setOpen(value => !value);
+      }
     };
+    const onExternalToggle = () => setOpen(value => !value);
     window.addEventListener("keydown", toggle, true);
-    return () => window.removeEventListener("keydown", toggle, true);
+    window.addEventListener(OPEN_PALETTE_EVENT, onExternalToggle);
+    return () => {
+      window.removeEventListener("keydown", toggle, true);
+      window.removeEventListener(OPEN_PALETTE_EVENT, onExternalToggle);
+    };
   }, []);
   useEffect(() => { if (!open) { setQuery(""); setActive(0); } }, [open]);
   const shown = useMemo(() => {
@@ -82,6 +92,7 @@ function CommandPalette({ commands }: { commands: PaletteCommand[] }) {
   return <TxDialog open={open} onOpenChange={setOpen} title="" label={t("Commands")} className="talyx-palette" footer={<></>}>
     <TxSearch value={query} onValueChange={setQuery} placeholder={t("Search commands and workspaces")} aria-label={t("Search commands")} autoFocus
       onKeyDown={event => {
+        if (isImeComposing(event)) return;
         if (event.key === "ArrowDown" || event.key === "ArrowUp") {
           event.preventDefault();
           setActive(value => (value + (event.key === "ArrowDown" ? 1 : -1) + shown.length) % Math.max(1, shown.length));
@@ -108,23 +119,62 @@ function PaletteRow({ command, heading, active, onHover, onRun }: { command: Pal
 
 /* ── The workspace's folder ────────────────────────────────────────────────────────────────── */
 
+function errorText(failure: unknown): string {
+  if (failure instanceof Error) return failure.message;
+  if (failure && typeof failure === "object" && "message" in failure) {
+    const msg = (failure as { message?: unknown }).message;
+    if (typeof msg === "string" && msg) return msg;
+  }
+  return String(failure);
+}
+
 function FolderDialog({ workspaceId, name, onClose }: { workspaceId: string; name: string; onClose: () => void }) {
-  const [path, setPath] = useState<string | null>(null), [next, setNext] = useState(""), [error, setError] = useState<string | null>(null), [saving, setSaving] = useState(false);
+  const desktop = useDesktop();
+  const canPick = Boolean(desktop?.pickPath);
+  const [path, setPath] = useState<string | null>(null), [next, setNext] = useState(""), [error, setError] = useState<string | null>(null), [saving, setSaving] = useState(false), [browsing, setBrowsing] = useState(false);
   useEffect(() => {
-    platformRuntime().platform["workspace.folder"]({ workspaceId }).then(value => { setPath(value.path); setNext(value.path); }).catch(failure => setError(String(failure)));
+    let alive = true;
+    platformRuntime().platform["workspace.folder"]({ workspaceId }).then(
+      value => { if (alive) { setPath(value.path); setNext(value.path); } },
+      failure => { if (alive) setError(errorText(failure)); },
+    );
+    return () => { alive = false; };
   }, [workspaceId]);
+  const browse = async () => {
+    if (!desktop?.pickPath || browsing || saving) return;
+    setBrowsing(true); setError(null);
+    try {
+      const picked = await desktop.pickPath({
+        mode: "folder",
+        title: t("Select workspace folder"),
+        initialDir: next.trim() || undefined,
+      });
+      if (picked) setNext(picked);
+    } catch (failure) {
+      setError(errorText(failure));
+    } finally {
+      setBrowsing(false);
+    }
+  };
   const save = async () => {
+    if (saving || browsing) return;
     setSaving(true); setError(null);
     try { await platformRuntime().platform["workspace.set_folder"]({ workspaceId, path: next.trim() }); onClose(); }
-    catch (failure) { setError(failure instanceof Error ? failure.message : String(failure)); }
+    catch (failure) { setError(errorText(failure)); }
     finally { setSaving(false); }
   };
   return <TxDialog open onOpenChange={value => { if (!value) onClose(); }} title={t("{name} folder", { name })} className="talyx-shell-dialog" footer={<>
     <TxButton onClick={onClose}>{t("Cancel")}</TxButton>
-    <TxButton variant="primary" loading={saving} disabled={!next.trim() || next.trim() === path} onClick={() => void save()}>{t("Use this folder")}</TxButton>
+    <TxButton variant="primary" loading={saving} disabled={!next.trim() || next.trim() === path || browsing} onClick={() => void save()}>{t("Use this folder")}</TxButton>
   </>}>
-    <TxField label={t("Folder")} error={error ?? undefined}>
-      <TxInput className="talyx-mono-input" spellCheck={false} value={next} disabled={path === null} onChange={event => setNext(event.target.value)} />
+    <TxField label={t("Folder")} error={error ?? undefined} hint={!canPick ? t("Enter the full folder path directly in browser mode.") : undefined}>
+      <div className="talyx-secret-field-row">
+        <TxInput aria-label={t("Folder")} aria-invalid={error ? true : undefined} className="talyx-mono-input" spellCheck={false} value={next} disabled={path === null || saving || browsing} onChange={event => setNext(event.target.value)}
+          onKeyDown={event => { if (!isImeComposing(event) && event.key === "Enter" && next.trim() && next.trim() !== path && !saving && !browsing) void save(); }} />
+        {canPick && <TxButton size="sm" disabled={path === null || saving || browsing} onClick={() => void browse()}>
+          <TxIcon name="folder" />{t("Browse…")}
+        </TxButton>}
+      </div>
     </TxField>
   </TxDialog>;
 }

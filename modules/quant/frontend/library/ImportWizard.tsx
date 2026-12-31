@@ -17,6 +17,7 @@ import {
   TxTable,
   TxTd,
   TxTh,
+  isMacPlatform,
 } from "@talyx/sdk";
 import { nf } from "./format";
 import type {
@@ -28,6 +29,18 @@ import type {
 import type { PublishSnapshotResult } from "../../public/ts/types";
 
 export type WizardStep = 1 | 2 | 3;
+
+export const STANDARD_CALENDARS: ReadonlyArray<{ id: string; label: () => string }> = [
+  { id: "XNYS", label: () => t("US Equities") },
+  { id: "XSHG", label: () => t("China A-shares") },
+  { id: "XHKG", label: () => t("Hong Kong") },
+  { id: "XTAI", label: () => t("Taiwan") },
+  { id: "24_7", label: () => t("24/7 Crypto") },
+  { id: "FX_24_5", label: () => t("FX (24/5)") },
+];
+
+const STANDARD_CALENDAR_IDS = new Set(STANDARD_CALENDARS.map(c => c.id));
+const CUSTOM_CALENDAR_VALUE = "__custom__";
 
 export interface ImportWizardState {
   kind: ImportKind;
@@ -113,7 +126,7 @@ export function buildPreviewRequest(state: ImportWizardState): ImportPreviewRequ
       ...(state.kind === "signal" && state.validUntilCol.trim() ? { validUntil: state.validUntilCol.trim() } : {}),
       ...(state.availableAtCol.trim() ? { availableAt: state.availableAtCol.trim() } : {}),
     },
-    ...(state.marketHint.trim() ? { marketHint: state.marketHint.trim() } : {}),
+    ...(state.kind !== "strategy_returns" && state.marketHint.trim() ? { marketHint: state.marketHint.trim() } : {}),
     ...(!state.availableAtCol.trim() ? { timingRule: state.timingRule } : {}),
     nonTradingDay: state.nonTradingDay,
     ...(state.timezone.trim() ? { timezone: state.timezone.trim() } : {}),
@@ -154,6 +167,7 @@ export function ImportWizard({
 }) {
   const [step, setStep] = useState<WizardStep>(1);
   const [form, setForm] = useState<ImportWizardState>(() => initialWizardState(initialTarget));
+  const [useCustomCalendar, setUseCustomCalendar] = useState(false);
   const [preview, setPreview] = useState<ImportPreviewView | null>(null);
   const [resolutions, setResolutions] = useState<Record<string, string>>({});
   const [skipUnmatched, setSkipUnmatched] = useState(false);
@@ -176,6 +190,7 @@ export function ImportWizard({
     setStep(1);
     setFile(null);
     setForm(initialWizardState(initialTarget));
+    setUseCustomCalendar(false);
     setPreview(null);
     setResolutions({});
     setSkipUnmatched(false);
@@ -427,7 +442,7 @@ export function ImportWizard({
               <TxInput
                 readOnly={form.outsideWorkspace}
                 aria-label={t("File path")}
-                placeholder={form.outsideWorkspace ? "C:\\data\\signals.parquet" : "data/signals.csv"} // i18n-ignore
+                placeholder={form.outsideWorkspace ? (isMacPlatform() ? "~/data/signals.parquet" : "C:\\data\\signals.parquet") : "data/signals.csv"} // i18n-ignore
                 value={form.filePath}
                 onChange={e => setField("filePath", e.target.value)}
               />
@@ -490,7 +505,11 @@ export function ImportWizard({
             {!form.availableAtCol.trim() ? (
               <TxField
                 label={t("Availability timestamp")}
-                hint={t("Missing availableAt never defaults to UTC midnight; pick closeAt unless scores are known before open.")}
+                hint={
+                  form.kind === "strategy_returns"
+                    ? t("Missing availableAt never defaults to UTC midnight; pick closeAt unless returns are known before open.")
+                    : t("Missing availableAt never defaults to UTC midnight; pick closeAt unless scores are known before open.")
+                }
               >
                 <TxSegmented
                   label={t("Availability timestamp")}
@@ -533,17 +552,34 @@ export function ImportWizard({
                 <TxField label={t("Calendar")}>
                   <TxSelect
                     aria-label={t("Calendar")}
-                    value={form.calendarId}
-                    onChange={e => setField("calendarId", e.target.value)}
+                    value={useCustomCalendar || !STANDARD_CALENDAR_IDS.has(form.calendarId) ? CUSTOM_CALENDAR_VALUE : form.calendarId}
+                    onChange={e => {
+                      const next = e.target.value;
+                      if (next === CUSTOM_CALENDAR_VALUE) {
+                        setUseCustomCalendar(true);
+                        if (STANDARD_CALENDAR_IDS.has(form.calendarId)) setField("calendarId", "");
+                      } else {
+                        setUseCustomCalendar(false);
+                        setField("calendarId", next);
+                      }
+                    }}
                   >
-                    <option value="XNYS">XNYS (US)</option>
-                    <option value="XSHG">XSHG (CN)</option>
-                    <option value="XHKG">XHKG (HK)</option>
-                    <option value="XTAI">XTAI (TW)</option>
-                    <option value="24_7">{t("24_7 (Crypto)")}</option>
-                    <option value="FX_24_5">FX_24_5 (FX)</option>
+                    {STANDARD_CALENDARS.map(cal => (
+                      <option key={cal.id} value={cal.id}>{cal.label()}</option>
+                    ))}
+                    <option value={CUSTOM_CALENDAR_VALUE}>{t("Custom…")}</option>
                   </TxSelect>
                 </TxField>
+                {(useCustomCalendar || !STANDARD_CALENDAR_IDS.has(form.calendarId)) && (
+                  <TxField label={t("Custom calendar ID")}>
+                    <TxInput
+                      aria-label={t("Custom calendar ID")}
+                      placeholder={t("Exchange or calendar code (e.g. XLON)")}
+                      value={form.calendarId}
+                      onChange={e => setField("calendarId", e.target.value)}
+                    />
+                  </TxField>
+                )}
                 <div className="lb-wiz-check">
                   <TxCheckbox
                     checked={form.netOfCost}
@@ -555,20 +591,25 @@ export function ImportWizard({
             )}
 
             <div className="lb-wiz-cols">
-              <TxField label={t("Market hint (optional)")}>
-                <TxSelect
-                  aria-label={t("Market hint (optional)")}
-                  value={form.marketHint}
-                  onChange={e => setField("marketHint", e.target.value)}
+              {form.kind !== "strategy_returns" && (
+                <TxField
+                  label={t("Market hint (optional)")}
+                  hint={t("Leave on Auto for crypto pairs with exchange prefixes (e.g. okx:BTC/USDT).")}
                 >
-                  <option value="">{t("Auto")}</option>
-                  <option value="US">US</option>
-                  <option value="CN">CN</option>
-                  <option value="HK">HK</option>
-                  <option value="TW">TW</option>
-                  <option value="CRYPTO">CRYPTO</option>
-                </TxSelect>
-              </TxField>
+                  <TxSelect
+                    aria-label={t("Market hint (optional)")}
+                    value={form.marketHint}
+                    onChange={e => setField("marketHint", e.target.value)}
+                  >
+                    <option value="">{t("Auto")}</option>
+                    <option value="US">US</option>
+                    <option value="CN">CN</option>
+                    <option value="HK">HK</option>
+                    <option value="TW">TW</option>
+                    <option value="FX">FX</option>
+                  </TxSelect>
+                </TxField>
+              )}
               <TxField label={t("Timezone (optional)")}>
                 <TxInput
                   aria-label={t("Timezone (optional)")}

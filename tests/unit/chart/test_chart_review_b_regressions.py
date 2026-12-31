@@ -185,6 +185,21 @@ def test_b_m8_replay_start_unlocks_io_and_rolls_back_on_jump_error_or_uncovered_
         market = FakeMarket()
         rows = _make_rows(50, start_ms=BASE_TS + 1_000 * MINUTE)
         market.older = rows
+        too_early = rows[0]["time"] - 500 * MINUTE
+        jump_entered = asyncio.Event()
+        release_jump = asyncio.Event()
+        orig_read = market.read
+
+        async def _failing_402_read(params):
+            before_raw = params.get("before")
+            if before_raw is not None and int(before_raw) // 1_000_000 == too_early + 1:
+                jump_entered.set()
+                await release_jump.wait()
+            raise ContractError("payment_required", "Paid data required", {"remedy": _remedy()})
+
+        # Install 402 read before initial replace so background deep-fill stops cleanly on 402 while
+        # preserving has_more_before=True on the 50-bar live window, then jump_to triggers jump_entered.
+        market.read = _failing_402_read
         app = ChartApp(market, tmp_path / "data", tmp_path / "indicators")
         try:
             created = await app.create_chart("w1", ChartCreate(instrumentId=BTC["instrumentId"], timeframe="1m"))
@@ -197,26 +212,19 @@ def test_b_m8_replay_start_unlocks_io_and_rolls_back_on_jump_error_or_uncovered_
             # Wait until live feed is ready and default built-in indicator ('volume') is bound.
             flow = app.flow("w1", cid)
             for _ in range(100):
-                if flow.feed is not None and flow.feed.ready.is_set() and "volume" in flow.bindings:
+                if (
+                    flow.feed is not None
+                    and flow.feed.whole.is_set()
+                    and "volume" in flow.bindings
+                ):
                     break
                 await asyncio.sleep(0.02)
-            assert flow.feed is not None and flow.feed.ready.is_set()
+            assert flow.feed is not None and flow.feed.whole.is_set()
             assert "volume" in flow.bindings
             shared_feed = flow.feed
 
             # 1) Block market.read during jump_to -> verify flow.lock is NOT held during jump_to,
             #    then fail jump_to with 402 payment_required -> verify rollback to shared live feed + indicators!
-            jump_entered = asyncio.Event()
-            release_jump = asyncio.Event()
-            orig_read = market.read
-
-            async def _failing_402_read(params):
-                jump_entered.set()
-                await release_jump.wait()
-                raise ContractError("payment_required", "Paid data required", {"remedy": _remedy()})
-
-            market.read = _failing_402_read
-            too_early = rows[0]["time"] - 500 * MINUTE
             start_task = asyncio.create_task(app.start_replay("w1", ReplayStart(chartId=cid, at=too_early)))
             await asyncio.wait_for(jump_entered.wait(), timeout=15.0)
 
@@ -288,8 +296,10 @@ def test_b_m8_restore_after_switch_rolls_back_shared_feed_and_indicators_on_jump
             release_jump = asyncio.Event()
 
             async def _fail_1m_jump(params):
-                jump_entered.set()
-                await release_jump.wait()
+                before_raw = params.get("before")
+                if before_raw is not None and int(before_raw) // 1_000_000 < rows_1m_live[0]["time"]:
+                    jump_entered.set()
+                    await release_jump.wait()
                 raise ContractError("payment_required", "1m history requires payment", {"remedy": _remedy()})
 
             market.read = _fail_1m_jump

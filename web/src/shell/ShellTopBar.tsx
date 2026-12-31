@@ -1,6 +1,6 @@
 import { t } from "./i18n";
 import { type CSSProperties, type PointerEvent, type ReactNode, type WheelEvent, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
-import { TxIcon, TxMenu, TxTooltip, TxTooltipProvider, type TxMenuItem } from "@talyx/sdk";
+import { isImeComposing, TxIcon, TxMenu, TxTooltip, TxTooltipProvider, type TxMenuItem } from "@talyx/sdk";
 import { PlatformControls, ShellStatusStrip } from "./PlatformControls";
 import { UpdateNotice } from "./UpdateNotice";
 import { useDesktop, useWindowChrome, type ShellAttention, type ShellWorkspaceTab } from "./shellChrome";
@@ -382,7 +382,7 @@ function WorkspaceRow({ tabs, currentId, onSelect, onReorder, onMenu, onContextM
     };
 
     const onKeyDown = (keyEvent: globalThis.KeyboardEvent) => {
-      if (keyEvent.key !== "Escape") return;
+      if (isImeComposing(keyEvent) || keyEvent.key !== "Escape") return;
       const wasDragging = state.dragging;
       cleanup(false);
       if (wasDragging) markSuppressClick();
@@ -440,7 +440,7 @@ function BarEnd({ settingsAlert, desktop, maximized }: { settingsAlert: boolean;
   const showWindowControls = Boolean(desktop && desktop.platform !== "darwin");
   return <div className="talyx-topbar-end">
     <ShellStatusStrip />
-    <UpdateNotice />
+    <UpdateNotice showNotes={false} />
     <SettingsGear alert={settingsAlert} />
     {showWindowControls && desktop && <>
       <span className="talyx-topbar-divider" aria-hidden="true" />

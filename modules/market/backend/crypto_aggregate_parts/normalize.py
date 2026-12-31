@@ -426,7 +426,7 @@ def _coingecko_spot_prices(market) -> tuple[dict[str, float], dict[str, float]]:
     if isinstance(markets_cache, dict):
         by_sym = markets_cache.get("bySymbol") or {}
         if isinstance(by_sym, dict):
-            for sym, rec in by_sym.items():
+            for sym, rec in list(by_sym.items()):
                 if not isinstance(rec, dict):
                     continue
                 code = str(sym).strip().upper()

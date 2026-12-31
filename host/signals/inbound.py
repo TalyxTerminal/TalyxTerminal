@@ -295,7 +295,21 @@ async def handle_webhook_request(service: SignalService, channel_id: str, reques
             error_message=t("Request body exceeds the 1 MiB limit"),
         )
 
-    stored_secret = await asyncio.to_thread(service.secrets.read, channel_id)
+    try:
+        stored_secret = await asyncio.to_thread(service.secrets.read, channel_id)
+    except ContractError as exc:
+        if exc.code != "secret_store_failed":
+            raise
+        return await _reject_webhook(
+            service,
+            channel_id=channel_id,
+            channel_name=name,
+            audit_code="secret_store_failed",
+            audit_detail=exc.message,
+            status_code=503,
+            error_code="secret_store_failed",
+            error_message=exc.message,
+        )
     if not stored_secret:
         return await _reject_webhook(
             service,

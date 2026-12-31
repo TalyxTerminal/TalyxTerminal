@@ -221,10 +221,14 @@ def test_archival_succeeds_under_ancestor_junction_and_blocks_inside_tree_juncti
             with pytest.raises(ValueError, match="Linked archive"):
                 migration.run_v03_archival_upgrade(data2, user2)
         finally:
-            if inside_link.exists() or inside_link.is_symlink():
+            if inside_link.is_symlink():
+                inside_link.unlink()
+            elif inside_link.exists():
                 inside_link.rmdir() if inside_link.is_dir() else inside_link.unlink()
     finally:
-        if ancestor.exists() or ancestor.is_symlink():
+        if ancestor.is_symlink():
+            ancestor.unlink()
+        elif ancestor.exists():
             ancestor.rmdir() if ancestor.is_dir() else ancestor.unlink()
 
 

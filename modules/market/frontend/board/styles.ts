@@ -598,14 +598,15 @@ export const boardStyles = `
   .mkb-h .tx-btn > span { white-space: nowrap; }
   .mkb-slot-h { flex-wrap: wrap; height: auto; min-height: 40px; padding-top: var(--tx-space-1); padding-bottom: var(--tx-space-1); }
 
-  /* Four market overviews: 2-tier layout (top: LeftColumn + Lists with bounded scroll so news never overlaps the map; bottom: full-width Map) */
-  .mkb-o3 { grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); grid-template-rows: auto minmax(360px, 1fr); align-items: start; overflow-y: auto; overflow-x: hidden; }
-  .mkb-o3 > section { min-height: 0; min-width: 0; }
-  .mkb-o3 > section:nth-child(1) { grid-column: 1; grid-row: 1; align-self: stretch; overflow: hidden; }
+  /* Four market overviews: 2-tier layout (top: LeftColumn + Lists with full auto height so breadth/news never clip or overlap; bottom: full-width Map) */
+  .mkb-o3 { grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); grid-template-rows: auto minmax(360px, auto); align-items: start; overflow-y: auto; overflow-x: hidden; }
+  .mkb-o3 > section { min-height: auto; min-width: 0; }
+  .mkb-o3 > section:nth-child(1) { grid-column: 1; grid-row: 1; align-self: stretch; overflow: visible; }
+  .mkb-o3 > section:nth-child(1) .mkb-chart { flex: 0 0 180px; }
   .mkb-o3 > section:nth-child(1) .mkb-focus[data-place="inplace"] { min-height: 440px; max-height: 560px; }
   .mkb-o3 > section:nth-child(1) .mkb-focus[data-place="inplace"] .mkb-f-stats { padding-top: var(--tx-space-2); padding-bottom: var(--tx-space-2); }
   .mkb-o3 > section:nth-child(2) { grid-column: 1 / -1; grid-row: 2; min-height: 360px; align-self: stretch; overflow: hidden; border-left: 0; border-top: var(--tx-hairline) solid var(--tx-line); }
-  .mkb-o3 > section:nth-child(3) { grid-column: 2; grid-row: 1; align-self: stretch; overflow: hidden; border-left: var(--tx-hairline) solid var(--tx-line); }
+  .mkb-o3 > section:nth-child(3) { grid-column: 2; grid-row: 1; align-self: stretch; overflow: visible; padding-bottom: var(--tx-space-2); border-left: var(--tx-hairline) solid var(--tx-line); }
   .mkb-o3 > section:nth-child(3) .mkb-cr-news { max-height: 180px; overflow-y: auto; }
   .mkb-o3 > section:nth-child(3) .mkb-sectors { max-height: 220px; overflow-y: auto; }
 
@@ -635,6 +636,9 @@ export const boardStyles = `
 
 /* ══ Narrow multi-pane layout (<650px): single-column stack so mover code & price columns never clip or blank ══ */
 @container mkb (max-width: 650px) {
+  .mkb-areas [role="tab"] { padding-inline: var(--tx-space-2); }
+  .mkb-find, .mkb[data-narrow] .mkb-find { width: 96px; }
+  .mkb-find .tx-kbd { display: none; }
   .mkb-o3 { grid-template-columns: minmax(0, 1fr); grid-template-rows: auto auto minmax(320px, auto); }
   .mkb-o3 > section:nth-child(1) { grid-column: 1; grid-row: 1; }
   .mkb-o3 > section:nth-child(3) { grid-column: 1; grid-row: 2; border-left: 0; border-top: var(--tx-hairline) solid var(--tx-line); }

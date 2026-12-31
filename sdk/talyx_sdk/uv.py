@@ -101,10 +101,30 @@ def _pid_is_alive(pid: int) -> bool:
     return True
 
 
+def _default_uv_executable() -> str | None:
+    """Prefer a bundled ``uv`` next to ``sys.executable`` before falling back to PATH."""
+    names = ("uv.exe", "uv") if sys.platform == "win32" else ("uv",)
+    base = Path(os.path.abspath(sys.executable))
+    for name in names:
+        candidate = base.with_name(name)
+        if candidate.is_file():
+            return str(candidate)
+    return shutil.which("uv")
+
+
 def runtime_roots(interpreter: str | Path) -> list[str]:
     """The folders an interpreter runs from: its environment and the base Python it was made from."""
-    executable = Path(interpreter).resolve(strict=True)
-    root = executable.parent.parent if executable.parent.name.casefold() in {"scripts", "bin"} else executable.parent
+    raw_executable = Path(os.path.abspath(os.fspath(interpreter)))
+    if not raw_executable.exists():
+        raise FileNotFoundError(str(raw_executable))
+    # Preserve symlinked POSIX venv executables (bin/python -> base python) so pyvenv.cfg is found in the venv root.
+    parent_real = raw_executable.parent.resolve(strict=True)
+    executable_in_env = parent_real / raw_executable.name
+    root = (
+        executable_in_env.parent.parent
+        if executable_in_env.parent.name.casefold() in {"scripts", "bin"}
+        else executable_in_env.parent
+    )
     roots = [str(root)]
     configuration = root / "pyvenv.cfg"
     if configuration.is_file():
@@ -112,6 +132,10 @@ def runtime_roots(interpreter: str | Path) -> list[str]:
             key, separator, value = line.partition("=")
             if separator and key.strip() == "home":
                 roots.append(str(Path(value.strip()).resolve(strict=True)))
+    else:
+        resolved = raw_executable.resolve(strict=True)
+        resolved_root = resolved.parent.parent if resolved.parent.name.casefold() in {"scripts", "bin"} else resolved.parent
+        roots.append(str(resolved_root))
     return list(dict.fromkeys(roots))
 
 
@@ -139,7 +163,7 @@ class Environments:
         self.held = self.root / "holders"
         for folder in (self.root, self.locks, self.logs, self.held):
             folder.mkdir(parents=True, exist_ok=True)
-        self.uv = uv or shutil.which("uv")
+        self.uv = uv or _default_uv_executable()
         self.running: dict[str, asyncio.Task] = {}
         self.jobs: dict[str, object] = {}
         self._active_records: dict[str, dict] = {}

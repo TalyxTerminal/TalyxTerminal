@@ -161,7 +161,7 @@ function ProblemDialog({ problem, open, onOpenChange }: { problem: string; open:
 }
 
 /** Pure view of the top-bar update notice (separated from `useUpdateState` for direct testing). */
-export function UpdateNoticeView({ state }: { state: UpdateState }) {
+export function UpdateNoticeView({ state, showNotes = true }: { state: UpdateState; showNotes?: boolean }) {
   const [open, setOpen] = useState(false);
   const download = state.latest && state.download?.version === state.latest.version ? state.download : null;
   const failed = Boolean(
@@ -179,7 +179,7 @@ export function UpdateNoticeView({ state }: { state: UpdateState }) {
           : state.latest ? t("Update {version}", { version: state.latest.version })
             : "";
   return <>
-    {state.notes && <WhatsNew notes={state.notes} />}
+    {showNotes && state.notes && <WhatsNew notes={state.notes} />}
     {(state.latest || showProblemOnly) && <>
       <TxTooltip label={tooltip}>
         <button type="button" className="talyx-update-mark" data-problem={failed ? "true" : undefined} onClick={() => setOpen(true)}>
@@ -194,10 +194,16 @@ export function UpdateNoticeView({ state }: { state: UpdateState }) {
   </>;
 }
 
-/** In the top bar, beside Settings: while a newer version is published, and this version's notes once. */
-export function UpdateNotice() {
+/** Singleton release-notes dialog mounted once in the top window. */
+export function WhatsNewNotice() {
   const state = useUpdateState();
-  return state ? <UpdateNoticeView state={state} /> : null;
+  return state?.notes ? <WhatsNew notes={state.notes} /> : null;
+}
+
+/** In the top bar, beside Settings: while a newer version is published, and this version's notes once. */
+export function UpdateNotice({ showNotes = true }: { showNotes?: boolean } = {}) {
+  const state = useUpdateState();
+  return state ? <UpdateNoticeView state={state} showNotes={showNotes} /> : null;
 }
 
 /** Settings, General: this version, what the last check found, and checking now. */

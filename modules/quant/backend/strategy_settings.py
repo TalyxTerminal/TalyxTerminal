@@ -933,12 +933,14 @@ async def data_defaults(obj, services):
             }
         else:
             us_comm_info = US_COMMISSION
+    has_fundamentals_eligible = CAP.has_fundamentals_eligible(inst_caps)
     return {
         "market": market,
         "markets": all_markets,
         "currencies": all_currencies,
         "isMultiMarket": len(all_markets) > 1,
         "isMultiCurrency": len(all_currencies) > 1,
+        "hasFundamentalsEligible": has_fundamentals_eligible,
         "kind": {"CRYPTO_SPOT": "spot", "CRYPTO_PERP": "perpetual", "FX": "fx", "MT5_CFD": "cfd"}.get(market, "stock"),
         "currency": defaults["currency"],
         "run": defaults,

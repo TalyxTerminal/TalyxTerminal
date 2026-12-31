@@ -191,12 +191,18 @@ class SignalService:
 
     async def notify_listener_changed(self) -> None:
         rows = await self.store.io(self._list_rows_with_secrets_sync)
-        for row, has_secret in rows:
+        for row, has_secret, secret_problem in rows:
             if row["kind"] == "webhook":
-                projected = self._project_channel(row, has_secret=has_secret)
+                projected = self._project_channel(row, has_secret=has_secret, secret_problem=secret_problem)
                 self._broadcast_change("updated", row["channelId"], projected)
 
-    def _project_channel(self, row: dict[str, Any], *, has_secret: bool) -> dict[str, Any]:
+    def _project_channel(
+        self,
+        row: dict[str, Any],
+        *,
+        has_secret: bool,
+        secret_problem: str | None = None,
+    ) -> dict[str, Any]:
         channel_id = row["channelId"]
         kind = row["kind"]
         enabled = row["enabled"]
@@ -208,12 +214,17 @@ class SignalService:
         elif kind == "webhook":
             if listener is not None and listener.get("state") == "port_conflict":
                 state, problem = "error", listener.get("problem")
+            elif secret_problem is not None:
+                state, problem = "error", secret_problem
             elif not has_secret:
                 state, problem = "error", t("Channel secret is missing; rotate it in settings")
             else:
                 state, problem = "listening", None
         else:
-            state, problem = self._runtime_state.get(channel_id, ("connecting", None))
+            if secret_problem is not None and auth_mode != "none":
+                state, problem = "error", secret_problem
+            else:
+                state, problem = self._runtime_state.get(channel_id, ("connecting", None))
         configured = has_secret if (kind == "webhook" or auth_mode != "none") else True
         header_name = config.get("headerName") if kind == "webhook" else config.get("authHeaderName")
         return {
@@ -241,37 +252,70 @@ class SignalService:
             "revision": row["revision"],
         }
 
-    def _list_rows_with_secrets_sync(self) -> list[tuple[dict[str, Any], bool]]:
-        rows = self.store.list_channels()
-        return [(row, self.secrets.exists(row["channelId"])) for row in rows]
+    def _check_secret_sync(self, channel_id: str) -> tuple[bool, str | None]:
+        try:
+            return self.secrets.exists(channel_id), None
+        except ContractError as exc:
+            if exc.code != "secret_store_failed":
+                raise
+            return False, exc.message
 
-    def _get_row_with_secret_sync(self, channel_id: str) -> tuple[dict[str, Any], bool] | None:
+    def _list_rows_with_secrets_sync(self) -> list[tuple[dict[str, Any], bool, str | None]]:
+        rows = self.store.list_channels()
+        return [(row, *self._check_secret_sync(row["channelId"])) for row in rows]
+
+    def _get_row_with_secret_sync(self, channel_id: str) -> tuple[dict[str, Any], bool, str | None] | None:
         row = self.store.get_channel(channel_id)
         if row is None:
             return None
-        return row, self.secrets.exists(channel_id)
+        has_secret, problem = self._check_secret_sync(channel_id)
+        return row, has_secret, problem
 
-    def _project_rows(self, rows: list[tuple[dict[str, Any], bool]]) -> list[dict[str, Any]]:
-        return [self._project_channel(row, has_secret=has_secret) for row, has_secret in rows]
+    def _project_rows(self, rows: list[tuple[dict[str, Any], bool, str | None]]) -> list[dict[str, Any]]:
+        return [
+            self._project_channel(row, has_secret=has_secret, secret_problem=secret_problem)
+            for row, has_secret, secret_problem in rows
+        ]
 
     async def start(self) -> None:
         self._started = True
         await self.store.io(self.store.sweep_all)
         rows_with_secrets = await self.store.io(self._list_rows_with_secrets_sync)
         self._webhook_meta = {
-            row["channelId"]: row for row, _ in rows_with_secrets if row["kind"] == "webhook"
+            row["channelId"]: row for row, _, _ in rows_with_secrets if row["kind"] == "webhook"
         }
         self._webhook_meta_loaded = True
-        for row, has_secret in rows_with_secrets:
+        for row, has_secret, secret_problem in rows_with_secrets:
             if row["kind"] in ("websocket", "sse") and row["enabled"]:
                 auth_mode = row["config"].get("authMode", "none")
                 if auth_mode != "none" and not has_secret:
                     self._runtime_state[row["channelId"]] = (
                         "error",
-                        t("Channel secret is missing; update it in settings"),
+                        secret_problem or t("Channel secret is missing; update it in settings"),
                     )
                     continue
                 self._outbound.sync(row)
+
+    async def reload_after_secrets_recovery(self) -> None:
+        """Re-evaluate channels after credential store recovery and restart enabled outbound channels."""
+        if not self._started:
+            return
+        rows_with_secrets = await self.store.io(self._list_rows_with_secrets_sync)
+        for row, has_secret, secret_problem in rows_with_secrets:
+            channel_id = row["channelId"]
+            if row["kind"] in ("websocket", "sse") and row["enabled"]:
+                auth_mode = row["config"].get("authMode", "none")
+                if auth_mode != "none" and not has_secret:
+                    self._runtime_state[channel_id] = (
+                        "error",
+                        secret_problem or t("Channel secret is missing; update it in settings"),
+                    )
+                else:
+                    self._runtime_state.pop(channel_id, None)
+                    if not self._outbound.is_running(channel_id):
+                        self._outbound.sync(row)
+            projected = self._project_channel(row, has_secret=has_secret, secret_problem=secret_problem)
+            self._broadcast_change("updated", channel_id, projected)
 
     async def close(self) -> None:
         self._started = False
@@ -1076,13 +1120,13 @@ class SignalService:
         if loaded is None:
             self._runtime_state.pop(channel_id, None)
             return
-        row, has_secret = loaded
+        row, has_secret, secret_problem = loaded
         if not row["enabled"]:
             self._runtime_state.pop(channel_id, None)
             return
         previous = self._runtime_state.get(channel_id)
         self._runtime_state[channel_id] = (state, problem)
-        projected = self._project_channel(row, has_secret=has_secret)
+        projected = self._project_channel(row, has_secret=has_secret, secret_problem=secret_problem)
         if audit_code is not None:
             outcome = (
                 "connected" if audit_code == "connected"

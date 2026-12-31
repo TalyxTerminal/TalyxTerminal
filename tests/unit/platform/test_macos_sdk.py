@@ -2,19 +2,23 @@
 
 from __future__ import annotations
 
+import contextlib
 import ctypes
+import http.client
 import http.server
 import inspect
 import os
+import ssl
 import subprocess
 import sys
 import threading
 import time
+import urllib.error
 from pathlib import Path
 from urllib.parse import urlsplit
 
 import pytest
-from talyx_sdk import network, network_changes, proxy_macos, recycle
+from talyx_sdk import network, network_changes, platform_files, proxy_macos, recycle
 
 # ── recycle.py ───────────────────────────────────────────────────────────────
 
@@ -266,11 +270,20 @@ def test_macos_cf_proxy_translation_and_invalid_pac_raises_unsupported(monkeypat
     normalized = proxy_macos.normalize_macos_proxy_settings({"HTTPPort": True, "HTTPSPort": 8443})
     assert "HTTPPort" not in normalized and normalized["HTTPSPort"] == 8443
 
-    # M1: evaluate_pac_script releases cf_script even if make_cf_url raises.
+    # M1: evaluate_pac_script releases cf_script and pops autorelease pool even if make_cf_url raises.
     released: list[int] = []
+    pool_events: list[str] = []
 
     class _PartialBindings:
         _pac_lock = threading.Lock()
+
+        @contextlib.contextmanager
+        def _autorelease_pool(self):
+            pool_events.append("push")
+            try:
+                yield
+            finally:
+                pool_events.append("pop")
 
         def make_cf_string(self, _text: str):
             return ctypes.c_void_p(0xCAFE)
@@ -284,6 +297,7 @@ def test_macos_cf_proxy_translation_and_invalid_pac_raises_unsupported(monkeypat
     with pytest.raises(network.NetworkConfigurationError, match="bad url"):
         proxy_macos._MacOSProxyBindings.evaluate_pac_script(_PartialBindings(), "script", "bad://url")  # type: ignore[arg-type]
     assert released == [0xCAFE]
+    assert pool_events == ["push", "pop"]
 
     # Script missing FindProxyForURL -> UnsupportedProxyScript
     with pytest.raises(network.UnsupportedProxyScript):
@@ -532,3 +546,267 @@ def test_macos_network_changes_live_on_darwin():
         assert changes.bump() == before + 1
     finally:
         changes.close()
+
+
+# ── Step 1 hardening: recycle_path/file, platform_files, TLS, and proxy_macos fixes ──
+
+
+def test_recycle_path_and_file_support_files_and_folders_and_refuse_symlinks(tmp_path: Path, monkeypatch):
+    # 1. macOS path passes accurate is_directory=False for regular files and is_directory=True for directories.
+    file_target = tmp_path / "中文 notes.txt"
+    file_target.write_text("hello", encoding="utf-8")
+    dir_target = tmp_path / "目录 with spaces"
+    dir_target.mkdir()
+    (dir_target / "inner.txt").write_text("inside", encoding="utf-8")
+    trash_dir = tmp_path / ".Trash"
+    trash_dir.mkdir()
+    seen: list[tuple[Path, bool]] = []
+
+    class _PathRuntime:
+        def trash_path(self, path: Path, *, is_directory: bool):
+            seen.append((path, is_directory))
+            path.rename(trash_dir / path.name)
+            return True, True, None
+
+    recycle._recycle_path_macos(file_target, allow_file=True, runtime=_PathRuntime())
+    recycle._recycle_path_macos(dir_target, allow_file=False, runtime=_PathRuntime())
+    assert seen == [(file_target.resolve(), False), (dir_target.resolve(), True)]
+    assert not file_target.exists() and (trash_dir / "中文 notes.txt").is_file()
+    assert not dir_target.exists() and (trash_dir / "目录 with spaces" / "inner.txt").is_file()
+
+    # 2. recycle_directory refuses a regular file; recycle_file refuses a directory.
+    f2 = tmp_path / "only_file.txt"
+    f2.write_text("keep", encoding="utf-8")
+    d2 = tmp_path / "only_dir"
+    d2.mkdir()
+    with pytest.raises(OSError, match="not a directory"):
+        recycle.recycle_directory(f2)
+    with pytest.raises(OSError, match="not a file"):
+        recycle.recycle_file(d2)
+    assert f2.is_file() and d2.is_dir()
+
+    # 3. Symlink leaf (to file or dir) is refused BEFORE dereferencing and target stays untouched.
+    real_file = tmp_path / "target_file.txt"
+    real_file.write_text("precious", encoding="utf-8")
+    real_is_symlink = Path.is_symlink
+    monkeypatch.setattr(Path, "is_symlink", lambda self: True if self == real_file else real_is_symlink(self))
+    with pytest.raises(OSError, match="symbolic link"):
+        recycle.recycle_path(real_file)
+    with pytest.raises(OSError, match="symbolic link"):
+        recycle.recycle_file(real_file)
+    assert real_file.read_text(encoding="utf-8") == "precious"
+
+
+def test_platform_files_metadata_and_resolve_within_root(tmp_path: Path):
+    for meta in (".DS_Store", ".ds_store", "._report.csv", "._", "__MACOSX", "Thumbs.db", "thumbs.db", "desktop.ini", "Desktop.ini"):
+        assert platform_files.is_os_metadata_name(meta) is True
+    for normal in ("", "data.csv", ".gitignore", ".env", "notes.md", "MACOSX", "_file.py"):
+        assert platform_files.is_os_metadata_name(normal) is False
+
+    # Simulate macOS /tmp -> /private/tmp ancestor alias using a junction on Windows or symlink on POSIX.
+    real_root = tmp_path / "private_root"
+    sub = real_root / "sub"
+    sub.mkdir(parents=True)
+    good_file = sub / "script.py"
+    good_file.write_text("x = 1", encoding="utf-8")
+    outside_dir = tmp_path / "outside"
+    outside_dir.mkdir()
+    outside_secret = outside_dir / "secret.txt"
+    outside_secret.write_text("top-secret", encoding="utf-8")
+
+    alias_root = tmp_path / "alias_root"
+    escape_link = real_root / "escape_dir"
+    if os.name == "nt":
+        subprocess.run(["cmd", "/c", "mklink", "/J", str(alias_root), str(real_root)], check=True, capture_output=True)
+        subprocess.run(["cmd", "/c", "mklink", "/J", str(escape_link), str(outside_dir)], check=True, capture_output=True)
+    else:
+        os.symlink(real_root, alias_root, target_is_directory=True)
+        os.symlink(outside_dir, escape_link, target_is_directory=True)
+
+    try:
+        # Normal file accessed via symlinked ancestor root succeeds and resolves to canonical real path.
+        resolved = platform_files.resolve_within_root(alias_root, alias_root / "sub" / "script.py")
+        assert resolved == good_file.resolve()
+        assert platform_files.resolve_within_root(alias_root, Path("sub/script.py")) == good_file.resolve()
+        assert platform_files.resolve_within_root(alias_root, good_file.resolve()) == good_file.resolve()
+        # R1-I2: Already-resolved root (e.g. /private/tmp/...) vs candidate using ancestor alias (/tmp/...).
+        assert platform_files.resolve_within_root(real_root.resolve(), alias_root / "sub" / "script.py") == good_file.resolve()
+        assert platform_files.resolve_within_root(real_root.resolve(), alias_root) == real_root.resolve()
+
+        # Escaping junction/symlink inside root is rejected with PermissionError (for both alias and resolved root).
+        with pytest.raises(PermissionError):
+            platform_files.resolve_within_root(alias_root, alias_root / "escape_dir" / "secret.txt")
+        with pytest.raises(PermissionError):
+            platform_files.resolve_within_root(real_root.resolve(), alias_root / "escape_dir" / "secret.txt")
+        # Direct traversal and outside path are rejected with PermissionError.
+        with pytest.raises(PermissionError):
+            platform_files.resolve_within_root(alias_root, alias_root / ".." / "outside" / "secret.txt")
+        with pytest.raises(PermissionError):
+            platform_files.resolve_within_root(real_root.resolve(), alias_root / ".." / "outside" / "secret.txt")
+        with pytest.raises(PermissionError):
+            platform_files.resolve_within_root(alias_root, outside_secret)
+    finally:
+        for link in (escape_link, alias_root):
+            if os.name == "nt" and link.exists():
+                os.rmdir(link)
+            elif link.is_symlink():
+                link.unlink()
+
+
+def test_create_system_ssl_context_platform_matrix_and_session_injection(monkeypatch, tmp_path: Path):
+    import asyncio
+
+    import truststore
+
+    monkeypatch.delenv("SSL_CERT_FILE", raising=False)
+    real_platform = sys.platform
+    orig_default = ssl.create_default_context
+
+    def safe_default(*args, **kwargs):
+        # When simulating win32 on macOS/Linux, stdlib ssl.create_default_context() inspects
+        # sys.platform == "win32" and calls Windows-only _ssl.enum_certificates().
+        cur = sys.platform
+        if cur == "win32" and real_platform != "win32":
+            sys.platform = real_platform
+            try:
+                return orig_default(*args, **kwargs)
+            finally:
+                sys.platform = cur
+        return orig_default(*args, **kwargs)
+
+    monkeypatch.setattr(network.ssl_module, "create_default_context", safe_default)
+
+    # 1. macOS defaults to truststore.SSLContext
+    monkeypatch.setattr(network.sys, "platform", "darwin")
+    mac_ctx = network.create_system_ssl_context()
+    assert isinstance(mac_ctx, truststore.SSLContext)
+
+    # 2. Windows defaults to stdlib ssl.SSLContext (respecting pyproject.toml event-loop latency rule)
+    monkeypatch.setattr(network.sys, "platform", "win32")
+    win_default = network.create_system_ssl_context()
+    assert isinstance(win_default, ssl.SSLContext)
+    assert not isinstance(win_default, truststore.SSLContext)
+
+    # 3. Windows opts in explicitly via use_truststore_on_windows=True
+    win_trust = network.create_system_ssl_context(use_truststore_on_windows=True)
+    assert isinstance(win_trust, truststore.SSLContext)
+
+    # 4. Explicit cafile or SSL_CERT_FILE always takes precedence over truststore on darwin
+    monkeypatch.setattr(network.sys, "platform", "darwin")
+    seen_cafile: list[str | None] = []
+
+    def spy_default(*, cafile=None, **kwargs):
+        seen_cafile.append(cafile)
+        return safe_default()
+
+    monkeypatch.setattr(network.ssl_module, "create_default_context", spy_default)
+    monkeypatch.setenv("SSL_CERT_FILE", str(tmp_path / "corp.pem"))
+    env_ctx = network.create_system_ssl_context()
+    assert not isinstance(env_ctx, truststore.SSLContext)
+    assert seen_cafile == [str(tmp_path / "corp.pem")]
+
+    monkeypatch.delenv("SSL_CERT_FILE", raising=False)
+    explicit_ctx = network.create_system_ssl_context(cafile=str(tmp_path / "explicit.pem"))
+    assert not isinstance(explicit_ctx, truststore.SSLContext)
+    assert seen_cafile[-1] == str(tmp_path / "explicit.pem")
+
+    # 5. system_client_session injects truststore on darwin when ssl is True, and leaves default on win32
+    monkeypatch.setattr(network.ssl_module, "create_default_context", safe_default)
+
+    async def check_sessions():
+        monkeypatch.setattr(network.sys, "platform", "darwin")
+        async with network.system_client_session() as s_mac:
+            assert isinstance(s_mac.connector._ssl, truststore.SSLContext)
+        async with network.system_client_session(ssl=None) as s_mac_none:
+            assert isinstance(s_mac_none.connector._ssl, truststore.SSLContext)
+        conn_none = network.SystemConnector(ssl=None)
+        try:
+            assert isinstance(conn_none._ssl, truststore.SSLContext)
+        finally:
+            await conn_none.close()
+        async with network.system_client_session(ssl=False) as s_nossl:
+            assert s_nossl.connector._ssl is False
+        monkeypatch.setattr(network.sys, "platform", "win32")
+        async with network.system_client_session() as s_win:
+            assert s_win.connector._ssl is True
+        async with network.system_client_session(ssl=None) as s_win_none:
+            assert s_win_none.connector._ssl is True
+
+    asyncio.run(check_sessions())
+
+
+def test_macos_proxy_hardening_bypass_before_pac_port_scoped_pac_tls_and_cfurl(monkeypatch):
+    # 1. macos_bypass runs BEFORE PAC evaluation so ExceptionsList/ExcludeSimpleHostnames skip PAC
+    pac_evaluated: list[str] = []
+    monkeypatch.setattr(network, "_windows_proxy_settings", lambda: {})
+    monkeypatch.setattr(network.request, "getproxies_environment", lambda: {})
+    monkeypatch.setattr(
+        network,
+        "_macos_proxy_settings",
+        lambda: {
+            "ProxyAutoConfigEnable": True,
+            "ProxyAutoConfigJavaScript": "not even valid pac!",
+            "ExceptionsList": ("*.corp.local", "10.0.0.0/8"),
+            "ExcludeSimpleHostnames": True,
+        },
+    )
+    monkeypatch.setattr(
+        network,
+        "_macos_pac_route",
+        lambda *args: (pac_evaluated.append(args[3]), network.ProxyRoute("http://127.0.0.1:7890", pac=True))[1],
+    )
+    assert network.system_route("https://app.corp.local/api").proxy is None
+    assert network.system_route("http://10.1.2.3/health").proxy is None
+    assert network.system_route("http://intranet/path").proxy is None
+    assert pac_evaluated == []
+    assert network.system_route("https://public.example.com/").proxy == "http://127.0.0.1:7890"
+    assert len(pac_evaluated) == 1
+
+    # 2. Protocol-prefixed proxy keeps explicit port argument (and preserves port already in URL)
+    assert proxy_macos._format_proxy_endpoint("http", "http://127.0.0.1", 7890) == "http://127.0.0.1:7890"
+    assert proxy_macos._format_proxy_endpoint("http", "http://127.0.0.1:8888", 7890) == "http://127.0.0.1:8888"
+    assert proxy_macos._format_proxy_endpoint("socks5", "socks5://[::1]", 1080) == "socks5://[::1]:1080"
+
+    # 3. __SCOPED__ reading prefers primary_interface, falls back to active scoped interface, merges ExceptionsList
+    scoped_raw = {
+        "HTTPEnable": False,
+        "ExceptionsList": ("*.local",),
+        "ExcludeSimpleHostnames": True,
+        "__SCOPED__": {
+            "en0": {"HTTPEnable": True, "HTTPProxy": "127.0.0.1", "HTTPPort": 7890, "ExceptionsList": ("10/8",)},
+            "utun3": {"HTTPEnable": True, "HTTPProxy": "127.0.0.1", "HTTPPort": 9999},
+        },
+    }
+    norm_primary = proxy_macos.normalize_macos_proxy_settings(scoped_raw, primary_interface="utun3")
+    assert norm_primary["HTTPPort"] == 9999
+    assert norm_primary["ExceptionsList"] == ("*.local",)
+    assert norm_primary["ExcludeSimpleHostnames"] is True
+    assert hash(network._freeze_proxy_settings(norm_primary)) is not None
+
+    norm_fallback = proxy_macos.normalize_macos_proxy_settings(scoped_raw)
+    assert norm_fallback["HTTPPort"] == 7890
+    assert norm_fallback["ExceptionsList"] == ("10/8", "*.local")
+
+    # 4. fetch_pac_script fails closed (UnsupportedProxyScript) on TLS / HTTP protocol errors
+    class _FailOpener:
+        def __init__(self, exc):
+            self.exc = exc
+
+        def open(self, *_args, **_kwargs):
+            raise self.exc
+
+    for exc in (
+        ssl.SSLCertVerificationError("bad cert"),
+        urllib.error.URLError(ssl.SSLError("tls handshake failed")),
+        http.client.BadStatusLine("garbage"),
+        urllib.error.URLError(http.client.HTTPException("bad proto")),
+    ):
+        monkeypatch.setattr(proxy_macos.urllib.request, "build_opener", lambda *_a, _e=exc: _FailOpener(_e))
+        with pytest.raises(network.UnsupportedProxyScript):
+            proxy_macos.fetch_pac_script("https://proxy.example.com/proxy.pac")
+
+    # 5. canonicalize_cf_url escapes spaces, Unicode, and IDNA hostnames for CFURLCreateWithString
+    escaped = proxy_macos.canonicalize_cf_url("https://例え.jp/path with spaces/策略?q=黄金 5m#sec 1")
+    assert "xn--r8jz45g.jp" in escaped
+    assert " " not in escaped
+    assert "%20" in escaped and "%E7%AD%96%E7%95%A5" in escaped

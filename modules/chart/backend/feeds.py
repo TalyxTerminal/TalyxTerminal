@@ -961,46 +961,135 @@ class Feed:
         """One-step jump directly to ``target_ms`` with warmup bars before it and context bars after it,
         without incrementally paging backward from today.
 
+        When ``end_ms`` is given, fetches ``[target_ms, end_ms]`` first (up to ``self.cap``) and uses the
+        actual returned bar count to budget warmup bars before ``target_ms`` so intraday equity ranges keep
+        full indicator warmup; sets ``clampedReason`` if the requested range exceeds the window limit.
+
         When ``require_target`` is True and Market has no bar at or before ``target_ms``, leaves this
         feed's existing window and live subscription untouched and reports ``earliestTime`` if known."""
-        before_limit = min(before_bars, self.cap)
-        page_before = await self.hub.market.older(self.instrument, self.series, target_ms + 1, before_limit)
-        _raise_if_payment_fill_failed(page_before)
-        rev = page_before.get("revision")
-        if rev is not None:
-            self.revision = max(self.revision, int(rev))
-        before_cols = await asyncio.to_thread(wire_bars.columns, page_before["columns"])
-        has_more_before = bool(page_before.get("hasMoreBefore", False))
+        self.is_filling = False
+        standard = self.hub.feeds.get(self.series["seriesId"])
+        live_last: int | None = None
+        if (
+            standard is not None
+            and standard is not self
+            and not is_feed_historical(standard.raw)
+            and standard.raw.ready.is_set()
+            and standard.raw.columns["time"]
+        ):
+            live_last = standard.raw.columns["time"][-1]
+        elif (
+            not self.is_historical
+            and not self.has_more_after
+            and self.ready.is_set()
+            and self.columns["time"]
+        ):
+            live_last = self.columns["time"][-1]
 
-        if require_target and not before_cols["time"]:
+        async def _require_target_miss(has_more_before_flag: bool, fallback_earliest: int | None = None) -> dict:
             earliest_time: int | None = None
-            if not has_more_before:
-                if self.columns["time"] and not self.has_more_before:
+            if not has_more_before_flag:
+                if fallback_earliest is not None:
+                    earliest_time = fallback_earliest
+                elif self.columns["time"] and not self.has_more_before:
                     earliest_time = self.columns["time"][0]
                 else:
-                    probe_cols, _ = await self._fetch_forward(target_ms - 1, 1, end_ms=end_ms)
+                    probe_cols, _ = await self._fetch_forward(target_ms - 1, 1, end_ms=None)
                     if probe_cols["time"]:
                         earliest_time = probe_cols["time"][0]
             return {
                 "loaded": 0,
-                "reachedStart": not has_more_before,
+                "reachedStart": not has_more_before_flag,
                 "limitReached": False,
                 "hasMoreAfter": self.has_more_after if self.columns["time"] else False,
                 "reattached": False,
                 "earliestTime": earliest_time,
+                "clampedReason": None,
             }
 
-        after_from = before_cols["time"][-1] if before_cols["time"] else (target_ms - 1)
-        after_limit = min(after_bars, max(0, self.cap - len(before_cols["time"])))
-        after_cols, has_more_after = await self._fetch_forward(after_from, after_limit, end_ms=end_ms)
+        if end_ms is not None:
+            if end_ms < target_ms:
+                end_ms = target_ms
+            range_cols, forward_more = await self._fetch_forward(target_ms - 1, self.cap, end_ms=end_ms + 1)
+            if range_cols["time"]:
+                warmup_limit = min(before_bars, max(0, self.cap - len(range_cols["time"])))
+                if warmup_limit > 0:
+                    page_before = await self.hub.market.older(
+                        self.instrument, self.series, range_cols["time"][0], warmup_limit,
+                    )
+                    _raise_if_payment_fill_failed(page_before)
+                    rev = page_before.get("revision")
+                    if rev is not None:
+                        self.revision = max(self.revision, int(rev))
+                    before_cols = await asyncio.to_thread(wire_bars.columns, page_before["columns"])
+                    has_more_before = bool(page_before.get("hasMoreBefore", False))
+                else:
+                    before_cols = empty()
+                    has_more_before = True
+                if require_target and range_cols["time"][0] > target_ms and not any(t_val <= target_ms for t_val in before_cols["time"]):
+                    if warmup_limit == 0:
+                        probe_before = await self.hub.market.older(self.instrument, self.series, target_ms + 1, 1)
+                        _raise_if_payment_fill_failed(probe_before)
+                        probe_cols = await asyncio.to_thread(wire_bars.columns, probe_before["columns"])
+                        if not probe_cols["time"]:
+                            return await _require_target_miss(bool(probe_before.get("hasMoreBefore", False)), range_cols["time"][0])
+                    else:
+                        first_known = before_cols["time"][0] if before_cols["time"] else range_cols["time"][0]
+                        return await _require_target_miss(has_more_before, first_known)
+                after_cols = range_cols
+            else:
+                before_limit = min(before_bars, self.cap)
+                page_before = await self.hub.market.older(self.instrument, self.series, target_ms + 1, before_limit)
+                _raise_if_payment_fill_failed(page_before)
+                rev = page_before.get("revision")
+                if rev is not None:
+                    self.revision = max(self.revision, int(rev))
+                before_cols = await asyncio.to_thread(wire_bars.columns, page_before["columns"])
+                has_more_before = bool(page_before.get("hasMoreBefore", False))
+                after_cols = empty()
+                if require_target and not before_cols["time"]:
+                    return await _require_target_miss(has_more_before)
+        else:
+            before_limit = min(before_bars, self.cap)
+            page_before = await self.hub.market.older(self.instrument, self.series, target_ms + 1, before_limit)
+            _raise_if_payment_fill_failed(page_before)
+            rev = page_before.get("revision")
+            if rev is not None:
+                self.revision = max(self.revision, int(rev))
+            before_cols = await asyncio.to_thread(wire_bars.columns, page_before["columns"])
+            has_more_before = bool(page_before.get("hasMoreBefore", False))
+
+            if require_target and not before_cols["time"]:
+                return await _require_target_miss(has_more_before)
+
+            after_from = before_cols["time"][-1] if before_cols["time"] else (target_ms - 1)
+            after_limit = min(after_bars, max(0, self.cap - len(before_cols["time"])))
+            after_cols, forward_more = await self._fetch_forward(after_from, after_limit, end_ms=None)
 
         merged = empty()
         for name in ALL_COLUMNS:
             merged[name] = list(before_cols[name]) + list(after_cols[name])
+        trimmed = False
         if len(merged["time"]) > self.cap:
             for name in ALL_COLUMNS:
                 del merged[name][self.cap:]
-            has_more_after = True
+            trimmed = True
+
+        clamped_reason: str | None = None
+        if end_ms is not None and merged["time"] and (trimmed or (forward_more and len(merged["time"]) >= self.cap and merged["time"][-1] < end_ms)):
+            clamped_reason = t(
+                "Requested range exceeds the {limit}-bar window limit; showing the first {rows} bars from the requested start.",
+                limit=f"{self.cap:,}",
+                rows=f"{len(merged['time']):,}",
+            )
+
+        has_more_after = forward_more or trimmed
+        if end_ms is not None and not has_more_after and merged["time"]:
+            if live_last is not None:
+                has_more_after = merged["time"][-1] < live_last
+            else:
+                probe_cols, probe_more = await self._fetch_forward(merged["time"][-1], 1, end_ms=None)
+                has_more_after = bool(probe_cols["time"]) or probe_more
 
         if not merged["time"]:
             if not self.columns["time"]:
@@ -1013,6 +1102,7 @@ class Feed:
                 "limitReached": False,
                 "hasMoreAfter": self.has_more_after if self.columns["time"] else False,
                 "reattached": False,
+                "clampedReason": None,
             }
 
         self.columns = merged
@@ -1026,7 +1116,7 @@ class Feed:
             closes = merged["close"][-500:]
             self.set_format(price_format(self._effective_increment(closes), closes))
         reattached = False
-        if has_more_after or end_ms is not None:
+        if has_more_after:
             self.enter_historical()
             await self.close_subscription()
         else:
@@ -1044,6 +1134,7 @@ class Feed:
             "limitReached": False,
             "hasMoreAfter": self.has_more_after,
             "reattached": reattached,
+            "clampedReason": clamped_reason,
         }
 
     def refill_later(self, page: dict, start: int | None, end: int) -> None:
@@ -1089,11 +1180,57 @@ class Feed:
     async def backfill(self, *, to: int | None = None, bars: int | None = None,
                        direction: str = "backward", end: int | None = None, slide: bool = True) -> dict:
         tf_ms = timeframe_ms(self.series["timeframe"])
-        jump_distance = tf_ms * 10_000
+        jump_distance = tf_ms * min(10_000, self.cap)
+        if to is not None and end is not None:
+            if end < to:
+                end = to
+            if (
+                self.columns["time"]
+                and self.columns["time"][0] <= to
+                and (self.columns["time"][-1] >= end or not self.has_more_after)
+            ):
+                return {
+                    "loaded": 0,
+                    "reachedStart": not self.has_more_before,
+                    "limitReached": False,
+                    "hasMoreAfter": self.has_more_after,
+                    "reattached": False,
+                }
+            if not self.columns["time"]:
+                return await self.jump_to(to, end_ms=end)
+            first_t, last_t = self.columns["time"][0], self.columns["time"][-1]
+            if slide:
+                far_before = self.has_more_before and to < first_t - jump_distance
+                far_after = self.has_more_after and (to > last_t + jump_distance or end > last_t + jump_distance)
+                if far_before or far_after:
+                    return await self.jump_to(to, end_ms=end)
+                if to < first_t and self.has_more_before:
+                    result = await self.extend(to=to, bars=bars, slide=True)
+                    if self.columns["time"] and self.has_more_after and self.columns["time"][-1] < end:
+                        return await self.jump_to(to, end_ms=end)
+                    if result["loaded"] or result.get("historyNotice"):
+                        self.notify("on_replaced")
+                    return result
+                if self.has_more_after and end > last_t:
+                    result = await self.slide_forward(to=end, bars=bars)
+                    if self.columns["time"] and self.columns["time"][0] > to:
+                        return await self.jump_to(to, end_ms=end)
+                    return result
+                return {
+                    "loaded": 0,
+                    "reachedStart": not self.has_more_before,
+                    "limitReached": False,
+                    "hasMoreAfter": self.has_more_after,
+                    "reattached": False,
+                }
+            result = await self.extend(to=to, bars=bars, slide=False)
+            if result["loaded"] or result.get("historyNotice"):
+                self.notify("on_replaced")
+            return result
         if to is not None:
             if not self.columns["time"]:
                 return await self.jump_to(to, end_ms=end)
-            if slide and to < self.columns["time"][0] - jump_distance:
+            if slide and self.has_more_before and to < self.columns["time"][0] - jump_distance:
                 return await self.jump_to(to, end_ms=end)
             if slide and self.has_more_after and to > self.columns["time"][-1] + jump_distance:
                 return await self.jump_to(to, end_ms=end)

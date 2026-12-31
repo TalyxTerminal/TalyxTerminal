@@ -74,10 +74,42 @@ type Bridge = {
   subscribe(name: string, params: unknown, callback: (item: unknown) => void): Promise<unknown>;
 };
 
-/** Follows theme settings as they apply in `workspaceId` (null: global layer on the home window). */
-export async function followTheme(bridge: Bridge, workspaceId: string | null): Promise<void> {
+type SubscriptionLike = { close?: () => Promise<void> | void } | (() => void);
+
+let activeFollowerToken = 0;
+let activeFollowerStop: (() => void) | null = null;
+
+function closeSubscription(sub: SubscriptionLike | null): void {
+  if (!sub) return;
+  if (typeof sub === "function") {
+    sub();
+  } else if (typeof sub.close === "function") {
+    void Promise.resolve(sub.close()).catch(() => undefined);
+  }
+}
+
+/** Follows theme settings as they apply in `workspaceId` (null: global layer on the home window).
+ *  Returns an unsubscribe function and supersedes any prior theme follower on this document. */
+export async function followTheme(bridge: Bridge, workspaceId: string | null): Promise<() => void> {
+  activeFollowerStop?.();
+  const token = ++activeFollowerToken;
   const layer = workspaceId ?? "global";
+  let disposed = false;
+  let seq = 0;
+  let subscription: SubscriptionLike | null = null;
+
+  const stop = () => {
+    if (disposed) return;
+    disposed = true;
+    const sub = subscription;
+    subscription = null;
+    if (activeFollowerStop === stop) activeFollowerStop = null;
+    closeSubscription(sub);
+  };
+  activeFollowerStop = stop;
+
   const read = async () => {
+    const req = ++seq;
     const result = await bridge.call("platform.settings.read", {
       module: "platform",
       keys: [...THEME_SETTING_KEYS],
@@ -90,6 +122,7 @@ export async function followTheme(bridge: Bridge, workspaceId: string | null): P
         themeAccent?: { value: unknown };
       };
     };
+    if (disposed || req !== seq || token !== activeFollowerToken) return;
     applyTheme({
       preset: isPreset(result.values.themePreset?.value) ? result.values.themePreset.value : DEFAULT_THEME.preset,
       contrast: typeof result.values.themeContrast?.value === "number" ? result.values.themeContrast.value : DEFAULT_THEME.contrast,
@@ -97,17 +130,26 @@ export async function followTheme(bridge: Bridge, workspaceId: string | null): P
       accent: typeof result.values.themeAccent?.value === "string" ? result.values.themeAccent.value : null,
     });
   };
-  await bridge.subscribe("platform.settings.changes", {}, item => {
+
+  const sub = await bridge.subscribe("platform.settings.changes", {}, item => {
+    if (disposed || token !== activeFollowerToken) return;
     const change = item as { module: string; workspaceId: string; keys: string[] };
     if (
       change.module === "platform"
       && change.keys.some(key => (THEME_SETTING_KEYS as readonly string[]).includes(key))
       && (change.workspaceId === "global" || change.workspaceId === layer)
     ) {
-      void read();
+      void read().catch(() => undefined);
     }
-  });
+  }) as SubscriptionLike;
+
+  if (disposed || token !== activeFollowerToken) {
+    closeSubscription(sub);
+    return stop;
+  }
+  subscription = sub;
   await read();
+  return stop;
 }
 
 export function useThemePolarity(): ThemePolarity {

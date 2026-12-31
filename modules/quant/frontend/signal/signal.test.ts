@@ -366,7 +366,7 @@ describe("Signal Research 4-mode logic & projections", () => {
       ["Holding", "5 bars"],
       ["Delay", "1 bars"],
       ["Trade cost", "5 bps"],
-      ["Short borrow", "0.3%"],
+      ["Short borrow", "0.3%/yr"],
       ["Exclude halted bars", "On"],
       ["Min listing age", "60d"],
       ["Learning rate", "0.05"],

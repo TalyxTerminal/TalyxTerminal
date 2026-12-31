@@ -6,7 +6,7 @@ import { ChartBinding, focusMatchesChart } from "./chart/binding";
 import { ARRANGEMENTS } from "./chart/layouts";
 import { ChartFeed } from "./feed";
 import { reportHealth } from "./health";
-import { acceptChartTarget, initialLayout, resolveTargetChartId } from "./module";
+import { acceptChartTarget, resolveInitialPanel, resolveTargetChartId } from "./module";
 import { defaultParams } from "./panel/IndicatorsDialog";
 import { resolveInputsAvailability } from "./panel/IndicatorSettings";
 import { resolveNewAlertMobileDefault } from "./panel/AlertDialog";
@@ -608,12 +608,15 @@ describe("Chart store streaming, reconnect, layouts, and workspace caps", () => 
       initialState: { objectId },
       routes: { websocket: vi.fn(() => ({ binaryType: "", addEventListener: vi.fn(), close: vi.fn() })) },
     }) as unknown as ModuleContext;
-    await expect(initialLayout(fakeCtx("chart:c9"))).rejects.toMatchObject({
+    await expect(resolveInitialPanel(fakeCtx("chart:c9"))).rejects.toMatchObject({
       code: "invalid_input",
       message: expect.stringContaining("8 charts"),
     });
-    const existing = await initialLayout(fakeCtx("chart:c1"));
-    expect(existing.charts).toEqual(["c1"]);
+    const existing = await resolveInitialPanel(fakeCtx("chart:c1"));
+    expect(existing.kind).toBe("layout");
+    if (existing.kind === "layout") {
+      expect(existing.layout.charts).toEqual(["c1"]);
+    }
   });
 
   it("routes unlocked multi-pane targets, guards focusMatchesChart instrumentId, and handles ChartBinding fetchOlder limits", async () => {

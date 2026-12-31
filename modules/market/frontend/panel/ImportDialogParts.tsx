@@ -322,6 +322,7 @@ export function ImportPathBar({
   busy,
   scanning,
   pickerHint,
+  canPick,
   showOptions,
   hasCustomOptions,
   onToggleOptions,
@@ -333,6 +334,7 @@ export function ImportPathBar({
   busy: boolean;
   scanning: boolean;
   pickerHint: string | null;
+  canPick: boolean;
   showOptions: boolean;
   hasCustomOptions: boolean;
   onToggleOptions: () => void;
@@ -350,8 +352,10 @@ export function ImportPathBar({
             placeholder={t("A file or folder path in the workspace, or a full path")}
           />
         </TxField>
-        <TxButton variant="quiet" disabled={busy} onClick={() => onBrowse("file")}>{t("Browse file…")}</TxButton>
-        <TxButton variant="quiet" disabled={busy} onClick={() => onBrowse("folder")}>{t("Browse folder…")}</TxButton>
+        {canPick && <>
+          <TxButton variant="quiet" disabled={busy} onClick={() => onBrowse("file")}>{t("Browse file…")}</TxButton>
+          <TxButton variant="quiet" disabled={busy} onClick={() => onBrowse("folder")}>{t("Browse folder…")}</TxButton>
+        </>}
         <TxButton loading={scanning} onClick={onRead}>{t("Read")}</TxButton>
       </div>
       <div className="mkb-dp-import-bar">

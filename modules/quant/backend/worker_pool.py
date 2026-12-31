@@ -79,7 +79,7 @@ def _worker_main(task_queue, result_queue) -> None:
         try:
             arrays = {}
             for key, spec in (shm_specs or {}).items():
-                block = shared_memory.SharedMemory(name=spec["name"])
+                block = shared_memory.SharedMemory(name=spec["name"], track=False)
                 opened_shm.append(block)
                 view = np.ndarray(tuple(spec["shape"]), dtype=np.dtype(spec["dtype"]), buffer=block.buf)
                 arrays[key] = view

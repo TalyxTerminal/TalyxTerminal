@@ -62,10 +62,17 @@ class Market:
         result = []
         for match in await self.matches(symbols):
             if match["status"] not in ("found", "redirect"):
-                message = (t("Symbol {symbol} not found", symbol=match["symbol"])
-                           if match["status"] == "not_found" else t("That didn't go through"))
-                raise ContractError(match["status"], message,
-                                    {"candidates": match.get("candidates") or []})
+                problem = match.get("problem") if isinstance(match.get("problem"), dict) else None
+                if match["status"] == "not_found":
+                    message = t("Symbol {symbol} not found", symbol=match["symbol"])
+                elif match["status"] == "unavailable" and problem and problem.get("message"):
+                    message = str(problem["message"])
+                else:
+                    message = t("That didn't go through")
+                details = {"candidates": match.get("candidates") or []}
+                if problem is not None:
+                    details["problem"] = problem
+                raise ContractError(match["status"], message, details)
             result.append(match["instrument"])
         return result
 
@@ -256,6 +263,18 @@ class Market:
             cursor = page.get("nextCursor")
             if not cursor:
                 return items
+
+    async def watchlists_list(self, workspace: str | None = None) -> list[dict]:
+        """List Market watchlists via ``market.read_watchlist(view="list")``."""
+        page = await self.client.read_watchlist({"view": "list"}, workspace=workspace)
+        return list(page.get("watchlists") or ())
+
+    async def watchlist_one(self, workspace: str | None, watchlist_id: str, *, include_quotes: bool = False) -> dict:
+        """Read one Market watchlist's members without forcing network quote fetches."""
+        return await self.client.read_watchlist(
+            {"view": "one", "watchlistId": watchlist_id, "includeQuotes": include_quotes},
+            workspace=workspace,
+        )
 
 
 def retry_of(page: dict) -> int | None:

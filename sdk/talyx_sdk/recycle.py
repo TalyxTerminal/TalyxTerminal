@@ -1,18 +1,34 @@
 """Native OS trash / Recycle Bin recycling with an explicit veto for permanent deletion.
 
-Folders the platform and modules remove (a deleted workspace's own folder, a project a module removes) are moved to
-Windows Recycle Bin via COM ``IFileOperation`` or macOS Trash via ``NSFileManager.trashItemAtURL:resultingItemURL:error:``.
+Files and folders the platform and modules remove (a deleted workspace's own folder, a project or file a module
+removes) are moved to Windows Recycle Bin via COM ``IFileOperation`` or macOS Trash via
+``NSFileManager.trashItemAtURL:resultingItemURL:error:``.
 No branch falls back to permanent deletion and macOS never invokes AppleScript/Finder.
 """
 from __future__ import annotations
 
 import ctypes
 import os
+import stat as stat_mod
 import sys
 import threading
 import time
 from pathlib import Path
+from typing import Any
 from uuid import UUID
+
+_REPARSE_POINT_ATTR = getattr(stat_mod, "FILE_ATTRIBUTE_REPARSE_POINT", 0x0400)
+
+
+def _is_symlink_or_junction(path: Path) -> bool:
+    try:
+        st = os.lstat(path)
+    except OSError:
+        return False
+    if stat_mod.S_ISLNK(st.st_mode):
+        return True
+    attrs = getattr(st, "st_file_attributes", 0)
+    return bool(attrs & _REPARSE_POINT_ATTR)
 
 
 class _GUID(ctypes.Structure):
@@ -57,8 +73,10 @@ def _recycle_allowed(flags: int, path: Path, expected_identity: tuple[int, int])
     if not flags & 0x80:  # TSF_DELETE_RECYCLE_IF_POSSIBLE
         return False
     try:
-        stat = path.stat()
-        return (stat.st_dev, stat.st_ino) == expected_identity and path.resolve() == path
+        if _is_symlink_or_junction(path):
+            return False
+        st = path.lstat()
+        return (st.st_dev, st.st_ino) == expected_identity and path.resolve(strict=True) == path
     except (OSError, RuntimeError):
         return False
 
@@ -159,14 +177,17 @@ def _recycle_directory_once(
     path: Path, *, expected_identity: tuple[int, int] | None = None,
 ) -> None:
     if os.name != "nt":
-        raise OSError("Moving folders to the Recycle Bin requires Windows.")
-    if path.resolve(strict=True) != path:
-        raise OSError("The directory changed before it could be recycled.")
-    stat = path.stat()
+        raise OSError("Moving items to the Recycle Bin requires Windows.")
+    if _is_symlink_or_junction(path):
+        raise OSError("Refusing to move a symbolic link to the Recycle Bin.")
+    canonical = path.resolve(strict=True)
+    if _is_symlink_or_junction(canonical):
+        raise OSError("Refusing to move a symbolic link to the Recycle Bin.")
+    stat = canonical.lstat()
     current_identity = (stat.st_dev, stat.st_ino)
     if expected_identity is not None and current_identity != expected_identity:
-        raise OSError("The directory was replaced before it could be recycled.")
-    sink = _ProgressSink(path, current_identity)
+        raise OSError("The item was replaced before it could be recycled.")
+    sink = _ProgressSink(canonical, current_identity)
     pointer, guid_pointer = ctypes.c_void_p, ctypes.POINTER(_GUID)
     ole = ctypes.WinDLL("ole32")
     shell = ctypes.WinDLL("shell32")
@@ -189,7 +210,7 @@ def _recycle_directory_once(
             ctypes.byref(_IID_OPERATION), ctypes.byref(operation),
         ))
         _check(shell.SHCreateItemFromParsingName(
-            str(path), None, ctypes.byref(_IID_ITEM), ctypes.byref(item),
+            str(canonical), None, ctypes.byref(_IID_ITEM), ctypes.byref(item),
         ))
         # Silent UI, stop on the first error, force recycling, record Explorer
         # undo. No branch falls back to filesystem deletion or permanent delete.
@@ -214,8 +235,8 @@ def _recycle_directory_once(
                 sink.failure, events=sink.events,
                 safe_to_retry=sink.safe_to_retry,
             )
-        if aborted.value or not sink.completed or path.exists():
-            raise OSError("Windows did not confirm moving the folder to the Recycle Bin.")
+        if aborted.value or not sink.completed or canonical.exists():
+            raise OSError("Windows did not confirm moving the item to the Recycle Bin.")
     finally:
         if item.value:
             _method(item, 2, result_type=ctypes.c_uint32)(item)
@@ -289,7 +310,7 @@ class _MacOSTrashRuntime:
         raw = self._msg["cstr_0"](ns_desc, sel_utf8)
         return raw.decode("utf-8", errors="replace") if raw else None
 
-    def trash_directory(self, path: Path) -> tuple[bool, bool, str | None]:
+    def trash_path(self, path: Path, *, is_directory: bool) -> tuple[bool, bool, str | None]:
         """Move ``path`` to macOS Trash. Returns ``(ok, has_resulting_url, error_detail)``."""
         pool = self._pool_push()
         try:
@@ -308,9 +329,9 @@ class _MacOSTrashRuntime:
             ns_path = self._msg["ptr_cstr"](cls_string, sel_string_utf8, os.fsencode(path))
             if not manager or not ns_path:
                 raise OSError("Could not prepare macOS NSFileManager trash request.")
-            ns_url = self._msg["ptr_ptr_bool"](cls_url, sel_file_url, ns_path, True)
+            ns_url = self._msg["ptr_ptr_bool"](cls_url, sel_file_url, ns_path, bool(is_directory))
             if not ns_url:
-                raise OSError("Could not construct NSURL for directory path.")
+                raise OSError("Could not construct NSURL for target path.")
 
             resulting_url = ctypes.c_void_p()
             error_ptr = ctypes.c_void_p()
@@ -328,6 +349,9 @@ class _MacOSTrashRuntime:
         finally:
             self._pool_pop(pool)
 
+    def trash_directory(self, path: Path) -> tuple[bool, bool, str | None]:
+        return self.trash_path(path, is_directory=True)
+
 
 _macos_runtime_lock = threading.Lock()
 _macos_runtime: _MacOSTrashRuntime | None = None
@@ -341,41 +365,80 @@ def _get_macos_runtime() -> _MacOSTrashRuntime:
         return _macos_runtime
 
 
+def _recycle_path_macos(
+    path: Path,
+    *,
+    allow_file: bool = True,
+    expected_identity: tuple[int, int] | None = None,
+    runtime: Any | None = None,
+) -> None:
+    if path.is_symlink() or _is_symlink_or_junction(path):
+        raise OSError("Refusing to move a symbolic link to Trash.")
+    canonical = path.resolve(strict=True)
+    if canonical.is_symlink() or _is_symlink_or_junction(canonical):
+        raise OSError("Refusing to move a symbolic link to Trash.")
+    is_dir = canonical.is_dir()
+    if not allow_file and not is_dir:
+        raise OSError("The target is not a directory.")
+    if not is_dir and not canonical.is_file():
+        raise OSError("The target is neither a file nor a directory.")
+    st = canonical.lstat()
+    current_identity = (st.st_dev, st.st_ino)
+    if expected_identity is not None and current_identity != expected_identity:
+        raise OSError("The item was replaced before it could be moved to Trash.")
+    active_runtime: Any = runtime if runtime is not None else _get_macos_runtime()
+    trash_fn = getattr(active_runtime, "trash_path", None)
+    if callable(trash_fn):
+        trash_result: Any = trash_fn(canonical, is_directory=is_dir)
+        ok, has_resulting_url, detail = trash_result
+    elif is_dir:
+        ok, has_resulting_url, detail = active_runtime.trash_directory(canonical)
+    else:
+        raise OSError("macOS Trash runtime does not support recycling files.")
+    if not ok:
+        raise OSError(f"macOS Trash failed: {detail}" if detail else "macOS Trash failed.")
+    if not has_resulting_url or canonical.exists():
+        raise OSError("macOS did not confirm moving the item to Trash.")
+
+
 def _recycle_directory_macos(
     path: Path,
     *,
     expected_identity: tuple[int, int] | None = None,
-    runtime: _MacOSTrashRuntime | None = None,
+    runtime: Any | None = None,
 ) -> None:
-    if path.is_symlink():
+    _recycle_path_macos(path, allow_file=False, expected_identity=expected_identity, runtime=runtime)
+
+
+def recycle_path(
+    path: Path,
+    *,
+    allow_file: bool = True,
+    expected_identity: tuple[int, int] | None = None,
+) -> None:
+    """Move a regular file or directory to the system Trash / Recycle Bin, refusing symlinks and never deleting permanently."""
+    target = Path(path)
+    if target.is_symlink() or _is_symlink_or_junction(target):
         raise OSError("Refusing to move a symbolic link to Trash.")
-    canonical = path.resolve(strict=True)
-    if not canonical.is_dir():
+    canonical = target.resolve(strict=True)
+    if canonical.is_symlink() or _is_symlink_or_junction(canonical):
+        raise OSError("Refusing to move a symbolic link to Trash.")
+    is_dir = canonical.is_dir()
+    if not allow_file and not is_dir:
         raise OSError("The target is not a directory.")
-    stat = canonical.stat()
-    current_identity = (stat.st_dev, stat.st_ino)
-    if expected_identity is not None and current_identity != expected_identity:
-        raise OSError("The directory was replaced before it could be moved to Trash.")
-    active_runtime = runtime if runtime is not None else _get_macos_runtime()
-    ok, has_resulting_url, detail = active_runtime.trash_directory(canonical)
-    if not ok:
-        raise OSError(f"macOS Trash failed: {detail}" if detail else "macOS Trash failed.")
-    if not has_resulting_url or canonical.exists():
-        raise OSError("macOS did not confirm moving the folder to Trash.")
-
-
-def recycle_directory(path: Path, *, expected_identity: tuple[int, int] | None = None) -> None:
+    if not is_dir and not canonical.is_file():
+        raise OSError("The target is neither a file nor a directory.")
     if os.name == "nt":
         if expected_identity is None:
-            stat = path.stat()
-            expected_identity = (stat.st_dev, stat.st_ino)
+            st = canonical.lstat()
+            expected_identity = (st.st_dev, st.st_ino)
         # An editor closing this folder releases its file watchers asynchronously. Shell
         # may briefly report source access/sharing failure during that release.
         # The first Shell call can itself wait for seconds. Allow one retry after
         # its source failure; each attempt revalidates the same registered root.
         for attempt in range(2):
             try:
-                _recycle_directory_once(path, expected_identity=expected_identity)
+                _recycle_directory_once(target, expected_identity=expected_identity)
                 return
             except _RecycleError as exc:
                 if (
@@ -387,11 +450,25 @@ def recycle_directory(path: Path, *, expected_identity: tuple[int, int] | None =
                 time.sleep(0.1)
         return
     if sys.platform == "darwin":
-        if path.is_symlink():
-            raise OSError("Refusing to move a symbolic link to Trash.")
         if expected_identity is None:
-            stat = path.resolve(strict=True).stat()
-            expected_identity = (stat.st_dev, stat.st_ino)
-        _recycle_directory_macos(path, expected_identity=expected_identity)
+            st = canonical.lstat()
+            expected_identity = (st.st_dev, st.st_ino)
+        _recycle_path_macos(target, allow_file=allow_file, expected_identity=expected_identity)
         return
-    raise OSError("Moving folders to the system trash requires Windows or macOS.")
+    raise OSError("Moving items to the system trash requires Windows or macOS.")
+
+
+def recycle_file(path: Path, *, expected_identity: tuple[int, int] | None = None) -> None:
+    """Move a single regular file to the system Trash / Recycle Bin, refusing symlinks and directories."""
+    target = Path(path)
+    if target.is_symlink() or _is_symlink_or_junction(target):
+        raise OSError("Refusing to move a symbolic link to Trash.")
+    canonical = target.resolve(strict=True)
+    if canonical.is_dir():
+        raise OSError("The target is a directory, not a file.")
+    recycle_path(target, allow_file=True, expected_identity=expected_identity)
+
+
+def recycle_directory(path: Path, *, expected_identity: tuple[int, int] | None = None) -> None:
+    """Move a directory to the system Trash / Recycle Bin, refusing symlinks and files."""
+    recycle_path(path, allow_file=False, expected_identity=expected_identity)

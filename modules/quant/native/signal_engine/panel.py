@@ -1675,14 +1675,26 @@ class SignalPanel:
         vol = self.fields["volume"]
         finite_close = np.isfinite(close)
         vol_bearing = self.volume_bearing_mask()
+        non_equity_markets = frozenset({"CRYPTO_SPOT", "CRYPTO_PERP", "FX", "MT5_CFD"})
+        fx_or_cfd_markets = frozenset({"FX", "MT5_CFD"})
+        caps = self.instrument_capabilities()
+        is_crypto_or_fx = np.array(
+            [cap is not None and cap.market in non_equity_markets for cap in caps],
+            dtype=bool,
+        )
+        is_fx_or_cfd = np.array(
+            [cap is not None and cap.market in fx_or_cfd_markets for cap in caps],
+            dtype=bool,
+        )
 
-        # 1. Per-symbol calendarId suspension filter (zero-volume FX/indices are never marked halted).
+        # 1. Per-symbol calendarId suspension filter (crypto/FX/CFD do not have stock trading halts;
+        #    missing close bars are always excluded, while zero-volume halt detection applies to equities).
         if filter_halted:
             cal_active = self._calendar_active_rows()
             suspended = np.zeros((t_len, n_cols), dtype=bool)
             for j, cal in enumerate(self.calendar_ids):
                 own_active = cal_active[cal]
-                if vol_bearing[j]:
+                if vol_bearing[j] and not is_crypto_or_fx[j]:
                     zero_vol = np.isfinite(vol[:, j]) & (vol[:, j] <= 0.0)
                     suspended[:, j] = own_active & (~finite_close[:, j] | zero_vol)
                 else:
@@ -1701,12 +1713,14 @@ class SignalPanel:
             reasons[hit] = 5
             eligible &= ~hit
 
-        # 2. Configurable IPO / new-listing filter (trading days since listing).
+        # 2. Configurable new-listing filter (trading days since listing; applies to equities & crypto, skipped for FX/CFD).
         if new_listing_days and int(new_listing_days) > 0 and t_len > 0:
             min_days = int(new_listing_days)
             young = np.zeros((t_len, n_cols), dtype=bool)
             annual_fallback = float(self.info.get("dailyAnnualization") or self.annualization)
             for j, listed_ts in enumerate(self.listed_ms):
+                if is_fx_or_cfd[j]:
+                    continue
                 cal = self.calendar_ids[j]
                 ends = self._session_ends(cal)
                 if len(ends) == 0:

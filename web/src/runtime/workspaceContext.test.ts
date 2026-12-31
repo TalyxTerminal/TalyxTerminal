@@ -39,3 +39,33 @@ it("times out a hung module save hook without deadlocking and still runs remaini
 
   expect(savedOwners).toEqual(["ws-1:1"]);
 });
+
+it("supports binding an identity and clearing back to null via bind(null) or clear()", () => {
+  const runtime = new WorkspaceContextRuntime();
+  const seen: Array<{ workspaceId: string; snapshotId: string | null } | null> = [];
+  const ctx = runtime.context(
+    "agent",
+    source => source,
+    release => release,
+  );
+  const unwatch = ctx.identity.watch(value => seen.push(value));
+  expect(ctx.identity.get()).toBeNull();
+  seen.length = 0;
+
+  runtime.bind({ workspaceId: "ws-1", snapshotId: "snap-1" });
+  expect(ctx.identity.get()).toEqual({ workspaceId: "ws-1", snapshotId: "snap-1" });
+
+  runtime.bind(null);
+  expect(ctx.identity.get()).toBeNull();
+
+  runtime.bind({ workspaceId: "ws-2", snapshotId: null });
+  runtime.clear();
+  expect(ctx.identity.get()).toBeNull();
+  expect(seen).toEqual([
+    { workspaceId: "ws-1", snapshotId: "snap-1" },
+    null,
+    { workspaceId: "ws-2", snapshotId: null },
+    null,
+  ]);
+  unwatch();
+});

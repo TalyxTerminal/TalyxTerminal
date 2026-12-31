@@ -374,10 +374,13 @@ export function flushFeedBatch(host: FeedFlushHost, pending: PendingFeedBatch, d
     const emptyJumpReady = !hasBars && feed.loaded && !feed.partial && feed.hasMoreBefore;
     const docSeriesId = host.document?.series.seriesId ?? "";
     const seriesChanged = (readyWindow || emptyJumpReady) && host.barsSeries !== docSeriesId;
+    const isFirstPartialForSeries = Boolean(
+      hasBars && feed.partial && docSeriesId && host.barsSeries !== docSeriesId && host.partialSeriesId !== docSeriesId,
+    );
     const preservedPartialInteraction = Boolean(
       readyWindow && seriesChanged && host.partialSeriesId === docSeriesId && host.view.hasUserInteracted?.(),
     );
-    if (hasBars && feed.partial && docSeriesId && host.barsSeries !== docSeriesId) {
+    if (isFirstPartialForSeries) {
       host.partialSeriesId = docSeriesId;
     }
     const brickNow = host.document ? BRICK_CHART_TYPES.has(host.document.chartType) : false;
@@ -430,7 +433,8 @@ export function flushFeedBatch(host: FeedFlushHost, pending: PendingFeedBatch, d
         host.clearKeepCenter();
       }
     }
-    if (!setBarsOptions && (seriesChanged || brickChanged) && !awaitingBackfill && !preservedPartialInteraction) {
+    const resetOnFirstPartial = isFirstPartialForSeries && host.keepCenterAt === null && !keepCenter;
+    if (!setBarsOptions && (seriesChanged || brickChanged || resetOnFirstPartial) && !awaitingBackfill && !preservedPartialInteraction) {
       setBarsOptions = { resetView: true, interactive: false };
       shouldResetView = true;
     }

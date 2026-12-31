@@ -255,3 +255,33 @@ it("settles pending ready waiters and notifies suspended streams onEnd if onHost
     vi.useRealTimers();
   }
 });
+
+it("top-window shellHost omits ws on global platform RPCs/streams so closed workspaces cannot poison them, while keeping ws on module actions", async () => {
+  const { bridge, socket } = connected();
+  bridge.shellHost = true;
+  bridge.kernel.workspace.bind({ workspaceId: "ws-closed", snapshotId: null });
+  socket.receive({ t: "welcome", session: "s1", host: "h1" });
+
+  // Global platform RPCs and streams must NOT carry `ws` when shellHost is true.
+  const p1 = bridge.call("platform.settings.read", { module: "platform", workspaceId: "global", keys: ["themePreset"] });
+  const p2 = bridge.call("platform.signals.status", {});
+  const p3 = bridge.call("platform.secrets.status", {});
+  const p4 = bridge.call("platform.workspace.list", {});
+  const p5 = bridge.subscribe("platform.settings.changes", {}, () => undefined);
+  // Module actions called from top-window Settings/attention still carry `ws`.
+  const p6 = bridge.call("chart.retry_alert_save", {});
+
+  await vi.waitFor(() => expect(socket.sent).toHaveLength(6));
+  expect(socket.sent[0][0]).not.toHaveProperty("ws");
+  expect(socket.sent[1][0]).not.toHaveProperty("ws");
+  expect(socket.sent[2][0]).not.toHaveProperty("ws");
+  expect(socket.sent[3][0]).not.toHaveProperty("ws");
+  expect(socket.sent[4][0]).not.toHaveProperty("ws");
+  expect(socket.sent[5][0]).toMatchObject({ t: "call", cap: "chart.retry_alert_save", ws: "ws-closed" });
+
+  for (const [env] of socket.sent) {
+    socket.receive({ t: "result", id: env.id }, {});
+  }
+  await Promise.all([p1, p2, p3, p4, p5, p6]);
+  bridge.close();
+});

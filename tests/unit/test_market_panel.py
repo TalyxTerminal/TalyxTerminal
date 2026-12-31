@@ -249,7 +249,7 @@ def test_export_writes_one_csv_to_absolute_folder(tmp_path, monkeypatch):
                 raise OSError("simulated write failure")
 
             monkeypatch.setattr(market.exports, "write_series", fail_after_write)
-            with pytest.raises(OSError, match="simulated write failure"):
+            with pytest.raises(MarketError, match="simulated write failure"):
                 await market.exports.export({**value, "fill": "none"})
             assert path.read_bytes() == prior and list(path.parent.iterdir()) == [path]
         finally:

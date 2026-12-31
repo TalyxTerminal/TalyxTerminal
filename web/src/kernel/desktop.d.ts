@@ -46,6 +46,10 @@ export interface TalyxDesktop {
   openExternal(url: string): Promise<void>;
   /** Opens a native file, folder, or save-file picker without blocking other desktop windows. */
   pickPath(options: PathPickOptions): Promise<string | null>;
+  /** Performs native browser-level undo/redo on the focused editable control when no canvas or editor claimed the edit action. */
+  performNativeEdit?(action: "undo" | "redo"): Promise<void>;
+  /** Subscribes to menu-driven undo/redo actions forwarded from the desktop main process (macOS Edit menu); returns unsubscribe. */
+  onEditAction?(callback: (action: "undo" | "redo") => void): () => void;
   /** The interface's Exit: the same path as the tray/menu, previewing before any exit. */
   requestExit(): Promise<void>;
   /** Quits as requestExit does (previewing what stops), then installs the downloaded, checked update (platform.updates.download)

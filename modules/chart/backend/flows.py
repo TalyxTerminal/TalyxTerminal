@@ -897,12 +897,12 @@ class ChartFlow:
                         self._pinned_box_size = None
                         if spec[0] != (self.feed_spec or (None,))[0]:
                             self.extended = False  # a new series starts from the shared window
-                        switched = await self.switch_feed(
-                            document, spec, wanted_revision, suppress_emit=has_pending_replay, keep_warm=keep_warm,
-                        )
                         if inst_switched and isinstance(prev_inst_id, str) and prev_inst_id != inst_id:
                             self.indicators.evict_warm_instrument(prev_inst_id)
                             await self.hub.evict_warm_instrument(prev_inst_id)
+                        switched = await self.switch_feed(
+                            document, spec, wanted_revision, suppress_emit=has_pending_replay, keep_warm=keep_warm,
+                        )
                         if not switched:
                             self.replay_controller.handle_superseded_switch()
                             continue

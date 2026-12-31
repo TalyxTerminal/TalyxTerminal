@@ -96,15 +96,15 @@ async function findVisibleWorkspaceFrame(page, timeoutMs = 45000, excludeUrl = n
 }
 
 async function openNewWorkspaceFromUi(page) {
-  // Check whether a workspace iframe is already visible (top bar lives inside the workspace frame).
+  // The 48px workspace topbar lives on the top-level window above the workspace iframe.
   const currentFrame = await findVisibleWorkspaceFrame(page, 4000).catch(() => null);
   if (currentFrame) {
     await dismissPopovers(page, currentFrame);
     const prevUrl = currentFrame.url();
-    const addWs = currentFrame.getByRole("button", { name: /New or saved workspace|新建或已保存的工作区/i }).first();
+    const addWs = page.getByRole("button", { name: /New or saved workspace|新建或已保存的工作区/i }).first();
     await addWs.waitFor({ state: "visible", timeout: 20000 });
     await addWs.click();
-    const blankBtn = currentFrame.getByRole("button", { name: /^New workspace$|^新建工作区$/i }).first();
+    const blankBtn = page.getByRole("button", { name: /^New workspace$|^新建工作区$/i }).first();
     await blankBtn.waitFor({ state: "visible", timeout: 10000 });
     await blankBtn.click();
     return await findVisibleWorkspaceFrame(page, 30000, prevUrl);
@@ -179,7 +179,8 @@ async function runProbeDeclaredPanels(page, watchers) {
     if (narrowFailures > 0) {
       throw new Error(`Declared panel "${mod.name}" failed at 720px narrow viewport`);
     }
-    const narrowLayout = await frame.evaluate(() => {
+    const frameOverflowPx = await frame.evaluate(() => document.documentElement.scrollWidth - window.innerWidth);
+    const topLayout = await page.evaluate(() => {
       const overflowPx = document.documentElement.scrollWidth - window.innerWidth;
       const topButtons = Array.from(document.querySelectorAll("header.talyx-topbar button")).filter(
         el => el.getClientRects().length > 0
@@ -190,9 +191,14 @@ async function runProbeDeclaredPanels(page, watchers) {
       }).length;
       return { overflowPx, topButtonCount: topButtons.length, zeroButtons };
     });
+    const narrowLayout = {
+      overflowPx: Math.max(frameOverflowPx, topLayout.overflowPx),
+      topButtonCount: topLayout.topButtonCount,
+      zeroButtons: topLayout.zeroButtons,
+    };
     await page.setViewportSize({ width: 1440, height: 900 });
     await sleep(150);
-    if (narrowLayout.overflowPx > 4 || narrowLayout.zeroButtons > 0) {
+    if (narrowLayout.overflowPx > 4 || narrowLayout.topButtonCount === 0 || narrowLayout.zeroButtons > 0) {
       throw new Error(`Declared panel "${mod.name}" narrow-width layout regression: ${JSON.stringify(narrowLayout)}`);
     }
 
@@ -202,13 +208,10 @@ async function runProbeDeclaredPanels(page, watchers) {
   }
 
   // Sweep every declared Settings section across Global and This workspace scopes.
-  const settingsHost = (await frame.locator(".talyx-platform-controls button").first().isVisible().catch(() => false))
-    ? frame
-    : page;
-  const settingsBtn = settingsHost.locator(".talyx-platform-controls button").first();
+  const settingsBtn = page.locator("header.talyx-topbar .talyx-platform-controls button:visible").first();
   await settingsBtn.waitFor({ state: "visible", timeout: 15000 });
   await settingsBtn.click();
-  const settingsDialog = settingsHost.locator(".talyx-settings").first();
+  const settingsDialog = page.locator(".talyx-settings").first();
   await settingsDialog.waitFor({ state: "visible", timeout: 15000 });
 
   const sweptSections = [];

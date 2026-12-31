@@ -216,6 +216,7 @@ ROW_BYTES = {"1m": 25, "1d": 40}
 # Decoded parts kept in memory (about 60 MB of one-minute bars); large/tick/sub-minute parts are never cached.
 TABLE_CACHE_ROWS = 1_000_000
 TABLE_CACHE_MAX_PART_ROWS = 200_000
+MAX_POINTER_CACHE = 65536
 _UNCACHED_CAPABILITIES = frozenset({"trades", "quotes", "order_book"})
 
 
@@ -687,10 +688,11 @@ class ReplaceTransaction:
 
 
 class SeriesStore:
-    def __init__(self, root: Path):
+    def __init__(self, root: Path, *, max_pointers: int = MAX_POINTER_CACHE):
         self.root = root / "series"
         self.root.mkdir(parents=True, exist_ok=True)
-        self._pointers: dict[SeriesKey, dict] = {}
+        self._max_pointers = max(1, int(max_pointers))
+        self._pointers: OrderedDict[SeriesKey, dict] = OrderedDict()
         self._locks: dict[SeriesKey, threading.RLock] = {}
         self._guard = threading.Lock()
         self.version: int = 0
@@ -706,6 +708,16 @@ class SeriesStore:
         self._reading: dict[Path, int] = {}
         self._doomed: set[Path] = set()
         self._staged: set[Path] = set()
+
+    def _pointer_put_locked(self, key: SeriesKey, value: dict) -> None:
+        self._pointers[key] = value
+        self._pointers.move_to_end(key)
+        while len(self._pointers) > self._max_pointers:
+            self._pointers.popitem(last=False)
+
+    def release_unused_memory(self) -> None:
+        """Return freed Arrow buffers back to the OS allocator."""
+        pa.default_memory_pool().release_unused()
 
     @staticmethod
     def _new_part_name(label: str) -> str:
@@ -745,31 +757,38 @@ class SeriesStore:
         return ReplaceTransaction(self, key, source)
 
     def pointer(self, key: SeriesKey) -> dict | None:
-        cached = self._pointers.get(key)
-        if cached is not None:
-            return cached
+        with self._pins:
+            cached = self._pointers.get(key)
+            if cached is not None:
+                self._pointers.move_to_end(key)
+                return cached
         path = self.directory(key) / "pointer.json"
         with self.lock(key):
-            cached = self._pointers.get(key)    # a write may have landed while this waited for the lock
-            if cached is not None:
-                return cached
+            with self._pins:
+                cached = self._pointers.get(key)    # a write may have landed while this waited for the lock
+                if cached is not None:
+                    self._pointers.move_to_end(key)
+                    return cached
             try:
                 value = orjson.loads(_patiently(lambda: read_bytes_shared(path)))
             except FileNotFoundError:
                 return None
-            self._pointers[key] = value
+            with self._pins:
+                self._pointer_put_locked(key, value)
         return value
 
     def pointers_batch(self, keys: list[SeriesKey]) -> dict[SeriesKey, dict | None]:
         """Load pointers for many keys, reading cold ``pointer.json`` files concurrently in I/O threads."""
         result: dict[SeriesKey, dict | None] = {}
         missing: list[SeriesKey] = []
-        for key in keys:
-            cached = self._pointers.get(key)
-            if cached is not None:
-                result[key] = cached
-            else:
-                missing.append(key)
+        with self._pins:
+            for key in keys:
+                cached = self._pointers.get(key)
+                if cached is not None:
+                    self._pointers.move_to_end(key)
+                    result[key] = cached
+                else:
+                    missing.append(key)
         if not missing:
             return result
         if len(missing) <= 32:
@@ -788,10 +807,12 @@ class SeriesStore:
     def _pinned(self, key: SeriesKey) -> tuple[dict | None, list[Path]]:
         """The current pointer and its part files, held for reading until ``_unpin``."""
         while True:
+            ver_before = self.version
             pointer = self.pointer(key)
             with self._pins:
-                if pointer is not None and self._pointers.get(key) is not pointer:
-                    continue                    # replaced meanwhile: take the new one
+                cached = self._pointers.get(key)
+                if pointer is not None and cached is not pointer and self.version != ver_before:
+                    continue                    # replaced/deleted meanwhile: take the new one
                 paths = [self.directory(key) / name for name in (pointer or {"parts": {}})["parts"].values()]
                 for path in paths:
                     self._reading[path] = self._reading.get(path, 0) + 1
@@ -917,7 +938,7 @@ class SeriesStore:
                     updated = {**cur, "partHashes": cur_hashes}
                     _write_json_safe(self.directory(key) / "pointer.json", updated)
                     with self._pins:
-                        self._pointers[key] = updated
+                        self._pointer_put_locked(key, updated)
         return sha
 
     def keys(self, instrument_id: str | None = None, *, environment: str | None = "production") -> list[SeriesKey]:
@@ -1122,7 +1143,7 @@ class SeriesStore:
                 pointer["provisionalSpans"] = prov
             else:
                 pointer.pop("provisionalSpans", None)
-            answered = [*fetched, *none, *((a, b) for a, b, _retry, _problem in unavailable)]
+            answered = [*fetched, *none, *provisional_spans, *((a, b) for a, b, _retry, _problem in unavailable)]
             if answered:
                 pointer["unavailable"] = sorted(
                     [[a, b, retry, problem] for start, end, retry, problem in pointer.get("unavailable", [])
@@ -1379,7 +1400,7 @@ class SeriesStore:
         stale_paths = [directory / name for name in stale if name not in pointer["parts"].values()]
         self._invalidate_tables(stale_paths)
         with self._pins:
-            self._pointers[key] = pointer
+            self._pointer_put_locked(key, pointer)
             self.version += 1
             for path in stale_paths:
                 # A reader that took the old pointer reads it to the end; the last one deletes it.

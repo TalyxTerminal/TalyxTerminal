@@ -1,3 +1,4 @@
+import { isImeComposing } from "@talyx/sdk";
 import { t } from "../i18n";
 /* The pointer on one chart's drawings: hover, select, make, drag.
    It listens on the chart element in the capture phase: a press on a drawing (or with a tool armed) is stopped so the engine
@@ -717,6 +718,7 @@ export class DrawingController {
   };
 
   private readonly key = (event: KeyboardEvent) => {
+    if (isImeComposing(event)) return;
     if (event.key === "Escape") {
       if (this.making || this.drag) { this.cancel(); event.stopPropagation(); return; }
       if (this.selected) { this.select(null); this.events.select(null); event.stopPropagation(); }

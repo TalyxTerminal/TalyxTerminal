@@ -476,3 +476,268 @@ def test_q7_q8_strategy_report_sectors_omission_and_market_crises() -> None:
     crisis_names = {p["name"] for p in report["sections"]["crisis"]["periods"]}
     assert "2023 regional banks" not in crisis_names
     assert "Aug 2024 yen carry unwind" in crisis_names
+
+
+def test_cross_market_cleanup_crypto_spot_margin_interest_etf_fundamentals_and_risk_free() -> None:
+    from modules.quant.backend import strategy_capabilities, strategy_settings, strategy_specs
+
+    # 1. CRYPTO_SPOT supports marginInterestPct (for leveraged spot margin), preserving stored overrides and engine rate
+    spot_allowed = CAP.allowed_run_keys_for_markets(["CRYPTO_SPOT"])
+    assert "marginInterestPct" in spot_allowed["costs"]
+    spot_defaults = strategy_settings.defaults_for_market("CRYPTO_SPOT")
+    assert spot_defaults["costs"]["marginInterestPct"] == pytest.approx(6.0)
+
+    spot_inst = {
+        "instrumentId": "binance:BTC/USDT",
+        "column": "binance:BTC/USDT",
+        "symbol": "BTC/USDT",
+        "displaySymbol": "BTC/USDT",
+        "venueId": "binance",
+        "assetClass": "crypto",
+        "marketType": "spot",
+        "currency": "USDT",
+    }
+    primary_market, eff_spot = strategy_settings.resolve(
+        [spot_inst],
+        {"costs": {"marginInterestPct": 9.0, "feePct": 0.1}},
+    )
+    assert primary_market == "CRYPTO_SPOT"
+    assert eff_spot["costs"]["marginInterestPct"] == pytest.approx(9.0)
+    assert eff_spot["costs"]["feePct"] == pytest.approx(0.1)
+
+    spec = strategy_specs._spec_from_instrument(
+        spot_inst,
+        {"costs": {"marginInterestPct": 9.0}},
+    )
+    assert spec.margin_interest_rate_annual == pytest.approx(0.09)
+
+    # 2. Non-USD markets default riskFree to zero (never USD ^IRX)
+    assert strategy_settings.RISK_FREE_DEFAULT == {"basis": "zero"}
+    for mkt in ("CN", "HK", "TW", "CRYPTO_SPOT", "CRYPTO_PERP", "FX", "MT5_CFD"):
+        assert strategy_settings.defaults_for_market(mkt)["riskFree"] == {"basis": "zero"}
+
+    # 3. Pure ETF / fund universes report hasFundamentalsEligible=False while equities report True
+    spy_fund = {
+        "instrumentId": "US:SPY",
+        "symbol": "SPY",
+        "displaySymbol": "SPY",
+        "venueId": "US",
+        "assetClass": "fund",
+        "marketType": "spot",
+        "currency": "USD",
+    }
+    aapl_eq = {
+        "instrumentId": "US:AAPL",
+        "symbol": "AAPL",
+        "displaySymbol": "AAPL",
+        "venueId": "US",
+        "assetClass": "equity",
+        "marketType": "spot",
+        "currency": "USD",
+    }
+    fake_freezes = {
+        "frz_spy": {"meta": {"instruments": [spy_fund]}},
+        "frz_aapl": {"meta": {"instruments": [aapl_eq]}},
+        "frz_mix": {"meta": {"instruments": [spy_fund, aapl_eq]}},
+    }
+    fake_services = SimpleNamespace(
+        ctx=None,
+        freeze_store=SimpleNamespace(
+            get=lambda fid: fake_freezes[fid],
+            read_extra=lambda _fid, _kind: None,
+        ),
+    )
+    d_spy = asyncio.run(strategy_settings.data_defaults({"settings": {"data": {"freezeId": "frz_spy"}}}, fake_services))
+    d_aapl = asyncio.run(strategy_settings.data_defaults({"settings": {"data": {"freezeId": "frz_aapl"}}}, fake_services))
+    d_mix = asyncio.run(strategy_settings.data_defaults({"settings": {"data": {"freezeId": "frz_mix"}}}, fake_services))
+    assert d_spy["hasFundamentalsEligible"] is False
+    assert d_aapl["hasFundamentalsEligible"] is True
+    assert d_mix["hasFundamentalsEligible"] is True
+
+    caps_spy = strategy_capabilities.build_strategy_capabilities([spy_fund])
+    assert caps_spy["hasFundamentalsEligible"] is False
+    caps_aapl = strategy_capabilities.build_strategy_capabilities([aapl_eq])
+    assert caps_aapl["hasFundamentalsEligible"] is True
+    caps_mix = strategy_capabilities.build_strategy_capabilities([spy_fund, aapl_eq])
+    assert caps_mix["hasFundamentalsEligible"] is True
+    assert CAP.has_fundamentals_eligible([]) is None
+
+
+def test_signal_filter_mask_skips_stock_halt_and_ipo_age_for_crypto_and_fx() -> None:
+    """SignalPanel.filter_mask matches UI gating: zero-volume halts & 60d IPO age apply to equities, not Crypto/FX."""
+    import numpy as np
+    import pandas as pd
+
+    from modules.quant.native.signal_engine import SignalPanel
+
+    n_days = 40
+    dates = pd.date_range("2025-01-01", periods=n_days, freq="D", tz="UTC")
+    open_ms = dates.as_unit("ms").asi8.astype(np.int64)
+    close_ms = open_ms + 86_400_000 - 1
+    labels = open_ms.copy()
+
+    # Col 0: Crypto Perp BTC (starts bar 0, active peer on 24_7 calendar)
+    # Col 1: Crypto Perp SOL (zero volume on bar 5, late start on bar 2, NaN close on bar 10)
+    # Col 2: FX pair (zero volume throughout, starts on bar 2, NaN close on bar 10)
+    # Col 3: US Equity (zero volume on bar 5, listed at bar 0 -> <60d IPO age)
+    close = np.full((n_days, 4), 100.0, dtype=np.float64)
+    close[:2, 1] = np.nan
+    close[10, 1] = np.nan
+    close[:2, 2] = np.nan
+    close[10, 2] = np.nan
+    volume = np.full((n_days, 4), 1000.0, dtype=np.float64)
+    volume[5, 1] = 0.0
+    volume[:, 2] = 0.0
+    volume[5, 3] = 0.0
+
+    info = {
+        "timeframe": "1d",
+        "instruments": [
+            {
+                "instrumentId": "binance:BTC/USDT:USDT",
+                "column": "binance:BTC/USDT:USDT",
+                "symbol": "BTC/USDT:USDT",
+                "venueId": "binance",
+                "assetClass": "crypto",
+                "marketType": "swap",
+                "calendarId": "24_7",
+                "currency": "USDT",
+            },
+            {
+                "instrumentId": "binance:SOL/USDT:USDT",
+                "column": "binance:SOL/USDT:USDT",
+                "symbol": "SOL/USDT:USDT",
+                "venueId": "binance",
+                "assetClass": "crypto",
+                "marketType": "swap",
+                "calendarId": "24_7",
+                "currency": "USDT",
+            },
+            {
+                "instrumentId": "FX:EURUSD",
+                "column": "FX:EURUSD",
+                "symbol": "EURUSD",
+                "venueId": "FX",
+                "assetClass": "fx",
+                "marketType": "spot",
+                "calendarId": "FX_24_5",
+                "currency": "USD",
+            },
+            {
+                "instrumentId": "US:NEWCO",
+                "column": "US:NEWCO",
+                "symbol": "NEWCO",
+                "venueId": "US",
+                "assetClass": "equity",
+                "marketType": "spot",
+                "calendarId": "XNYS",
+                "currency": "USD",
+                "listedFrom": "2025-01-01",
+            },
+        ],
+    }
+    panel = SignalPanel(
+        labels=labels,
+        columns=["binance:BTC/USDT:USDT", "binance:SOL/USDT:USDT", "FX:EURUSD", "US:NEWCO"],
+        fields={
+            "open": close.copy(),
+            "high": close.copy(),
+            "low": close.copy(),
+            "close": close,
+            "volume": volume,
+        },
+        member=np.ones((n_days, 4), dtype=bool),
+        info=info,
+        open_times=open_ms,
+        close_times=close_ms,
+    )
+
+    elig_no_age, reasons_no_age = panel.filter_mask(filter_halted=True, new_listing_days=0, illiquid_percentile=0.0)
+    # Late-starting Crypto Perp (col 1): bar 5 zero-volume is NOT halted; missing bar 10 still excluded (reason=2)
+    assert bool(elig_no_age[5, 1]) is True
+    assert bool(elig_no_age[10, 1]) is False
+    assert reasons_no_age[10, 1] == 2
+
+    elig, reasons = panel.filter_mask(filter_halted=True, new_listing_days=10, illiquid_percentile=0.0)
+    # Crypto Perp (col 1): new_listing_days IS active for crypto (late-starting bars 2..11 excluded as reason=3, bars >= 12 eligible)
+    assert bool(elig[5, 1]) is False
+    assert reasons[5, 1] == 3
+    assert bool(elig[10, 1]) is False
+    assert reasons[10, 1] == 2
+    assert bool(elig[15, 1]) is True
+    # FX (col 2): zero-volume bars are NOT halted and no new_listing_days drop; missing bar 10 still excluded
+    assert bool(elig[5, 2]) is True
+    assert bool(elig[10, 2]) is False
+    assert not (reasons[:, 2] == 3).any()
+    # US Equity (col 3): bar 5 zero-volume IS flagged halted (reason=2) and <10d bars are filtered as new listing (reason=3)
+    assert bool(elig[5, 3]) is False
+    assert reasons[5, 3] == 2
+    assert reasons[6, 3] == 3
+    assert bool(elig[15, 3]) is True
+
+
+def test_raw_financial_short_name_rejects_cross_taxonomy_mixing_across_universe() -> None:
+    """Bare raw financial short names must resolve to ONE single canonical raw:... metric across the entire universe;
+    mixing US-GAAP on Stock A and IFRS on Stock B must raise ContractError('ambiguous') instead of silently blending taxonomies."""
+    import pyarrow as pa
+    from talyx_sdk import ContractError
+
+    from modules.quant.native.fundamentals.dataset import build_fundamentals_dataset
+
+    def _row(iid: str, metric: str, val: float) -> dict:
+        return {
+            "instrumentId": iid,
+            "sourceId": "sec",
+            "metric": metric,
+            "scope": "raw",
+            "periodKind": "quarterly",
+            "periodEnd": "2024-09-30",
+            "knownAt": "2024-11-01T16:00:00Z",
+            "value": val,
+            "currency": "USD",
+            "revision": 1,
+        }
+
+    info = {
+        "instruments": [
+            {"instrumentId": "US:AAPL", "column": "US:AAPL", "symbol": "AAPL", "venueId": "US", "assetClass": "equity", "currency": "USD"},
+            {"instrumentId": "US:ASML", "column": "US:ASML", "symbol": "ASML", "venueId": "US", "assetClass": "equity", "currency": "USD"},
+        ],
+    }
+    mixed_table = pa.Table.from_pylist([
+        _row("US:AAPL", "raw:sec:us-gaap:DeferredRevenue", 100.0),
+        _row("US:ASML", "raw:sec:ifrs-full:DeferredRevenue", 200.0),
+    ])
+
+    # 1) Bare short name matching two different taxonomies across two instruments MUST raise ambiguous.
+    with pytest.raises(ContractError) as exc_info:
+        build_fundamentals_dataset(
+            financials_table=mixed_table,
+            info=info,
+            raw_specs=[{"alias": "def_rev", "metric": "DeferredRevenue"}],
+        )
+    assert exc_info.value.code == "ambiguous"
+    assert "raw:sec:us-gaap:DeferredRevenue" in exc_info.value.message
+    assert "raw:sec:ifrs-full:DeferredRevenue" in exc_info.value.message
+
+    # 2) Specifying the explicit full canonical raw:... metric disambiguates cleanly.
+    ds_explicit = build_fundamentals_dataset(
+        financials_table=mixed_table,
+        info=info,
+        raw_specs=[{"alias": "def_rev", "metric": "raw:sec:us-gaap:DeferredRevenue"}],
+    )
+    assert "def_rev" in ds_explicit.by_id["US:AAPL"].raw_facts_by_alias
+    assert "def_rev" not in ds_explicit.by_id["US:ASML"].raw_facts_by_alias
+
+    # 3) Bare short name when ALL instruments share ONE single canonical taxonomy resolves cleanly.
+    uniform_table = pa.Table.from_pylist([
+        _row("US:AAPL", "raw:sec:us-gaap:DeferredRevenue", 100.0),
+        _row("US:ASML", "raw:sec:us-gaap:DeferredRevenue", 200.0),
+    ])
+    ds_uniform = build_fundamentals_dataset(
+        financials_table=uniform_table,
+        info=info,
+        raw_specs=[{"alias": "def_rev", "metric": "DeferredRevenue"}],
+    )
+    assert "def_rev" in ds_uniform.by_id["US:AAPL"].raw_facts_by_alias
+    assert "def_rev" in ds_uniform.by_id["US:ASML"].raw_facts_by_alias

@@ -383,6 +383,16 @@ class Host:
                     svc.thread.shutdown(wait=True)
             setattr(self, attr, None)
 
+    def _set_secret_store_problem(self, exc: ContractError | None) -> None:
+        if exc is None:
+            self.secret_store_problem: dict[str, Any] | None = None
+        else:
+            self.secret_store_problem = {
+                "code": exc.code,
+                "message": exc.message,
+                "recoverable": True,
+            }
+
     def _bind_platform_stores(self, data: Path) -> None:
         """Create or re-open all disk-backed platform stores from ``data`` (single source for startup and rollback)."""
         self.catalog = Catalog(
@@ -417,7 +427,15 @@ class Host:
             redactor=lambda text: redact_text(text, self.secrets.known_values("platform")),
         )
         self.signal_server = SignalWebhookServer(self.signals)
-        self._proxy_password = self.secrets.read("platform", PROXY_PASSWORD_SECRET)
+        try:
+            self._proxy_password = self.secrets.read("platform", PROXY_PASSWORD_SECRET)
+            self._set_secret_store_problem(None)
+        except ContractError as exc:
+            if exc.code != "secret_store_failed":
+                raise
+            log.warning("Secret store unavailable during startup (%s); starting in degraded mode", exc.message)
+            self._proxy_password = None
+            self._set_secret_store_problem(exc)
         self._apply_network_policy(broadcast=False)
 
     def _signal_listener_status(self) -> dict[str, Any]:
@@ -476,6 +494,8 @@ class Host:
         self._github_session_factory = None
         self.catalog_version = 0
         self.platform_contract = build(platform.module)
+        self.secret_store_problem: dict[str, Any] | None = None
+        self._secret_client_modules: set[str] = set()
         self.secrets = Secrets(data, config.secrets_store)
         self._bind_platform_stores(data)
         self.router = Router(self.resolve, self.authorize, self.record)
@@ -1554,14 +1574,108 @@ class Host:
                 "modulesDir": str(self.catalog.installed_root)}
 
     async def secret(self, caller: dict, key: str) -> str | None:
-        return await asyncio.to_thread(self.secrets.read, self.module_backend(caller), key)
+        module_id = self.module_backend(caller)
+        self._secret_client_modules.add(module_id)
+        try:
+            value = await asyncio.to_thread(self.secrets.read, module_id, key)
+        except ContractError as exc:
+            if exc.code == "secret_store_failed":
+                self._set_secret_store_problem(exc)
+            raise
+        if self.secret_store_problem is not None:
+            self._set_secret_store_problem(None)
+        return value
 
     async def set_secret(self, caller: dict, key: str, value: str | None) -> None:
         """Keys are entered by the user in the module's own page, which hands them to its backend."""
-        await asyncio.to_thread(self.secrets.write, self.module_backend(caller), key, value)
+        module_id = self.module_backend(caller)
+        self._secret_client_modules.add(module_id)
+        try:
+            await asyncio.to_thread(self.secrets.write, module_id, key, value)
+        except ContractError as exc:
+            if exc.code == "secret_store_failed":
+                self._set_secret_store_problem(exc)
+            raise
+        if self.secret_store_problem is not None:
+            self._set_secret_store_problem(None)
 
     async def secret_configured(self, caller: dict, key: str) -> bool:
-        return await asyncio.to_thread(self.secrets.read, self.module_backend(caller), key) is not None
+        return await self.secret(caller, key) is not None
+
+    async def secrets_status(self) -> dict[str, Any]:
+        if self.secret_store_problem is not None:
+            return {
+                "healthy": False,
+                "problem": dict(self.secret_store_problem),
+                "canReset": self.secrets.can_reset,
+            }
+        return {"healthy": True, "problem": None, "canReset": self.secrets.can_reset}
+
+    async def _restart_module_process(self, module_id: str) -> bool:
+        async with self._module_lock(module_id):
+            item = self.catalog.modules.get(module_id)
+            if item is None or not item.enabled or not item.manifest.get("entries", {}).get("backend"):
+                return False
+            await self.stop_module(module_id, "secrets_recover")
+            await self.start_module(item)
+            self.modules_changed()
+            return True
+
+    async def _reload_modules_after_secrets_recovery(self) -> list[str]:
+        targets: list[str] = []
+        for module_id, item in sorted(self.catalog.modules.items()):
+            if not item.enabled or not item.manifest.get("entries", {}).get("backend"):
+                continue
+            if self.config.only is not None and module_id not in self.config.only:
+                continue
+            proc = self.supervisor.processes.get(module_id)
+            if module_id in self._secret_client_modules or (proc is not None and proc.state == "failed"):
+                targets.append(module_id)
+        reloaded: list[str] = []
+        for module_id in targets:
+            try:
+                if await self._restart_module_process(module_id):
+                    reloaded.append(module_id)
+            except ContractError as exc:
+                log.warning("Could not reload %s after secret store recovery: %s", module_id, exc.message)
+        return reloaded
+
+    async def recover_secrets(self, action: str) -> dict[str, Any]:
+        if action == "retry":
+            await asyncio.to_thread(self.secrets.clear_cache)
+            try:
+                await asyncio.to_thread(self.secrets.probe)
+                proxy_password = await asyncio.to_thread(self.secrets.read, "platform", PROXY_PASSWORD_SECRET)
+            except ContractError as exc:
+                if exc.code != "secret_store_failed":
+                    raise
+                self._set_secret_store_problem(exc)
+                problem = self.secret_store_problem
+                return {
+                    "healthy": False,
+                    "problem": dict(problem) if problem is not None else None,
+                    "reloadedModules": [],
+                }
+            self._set_secret_store_problem(None)
+            self._proxy_password = proxy_password
+            self._apply_network_policy(broadcast=True)
+            await self.signals.reload_after_secrets_recovery()
+            reloaded = await self._reload_modules_after_secrets_recovery()
+            return {"healthy": True, "problem": None, "reloadedModules": reloaded}
+        if action == "reset":
+            if not self.secrets.can_reset:
+                raise ContractError(
+                    "unsupported",
+                    t("Resetting the credential store is not supported on this platform."),
+                )
+            await asyncio.to_thread(self.secrets.reset)
+            self._set_secret_store_problem(None)
+            self._proxy_password = None
+            self._apply_network_policy(broadcast=True)
+            await self.signals.reload_after_secrets_recovery()
+            reloaded = await self._reload_modules_after_secrets_recovery()
+            return {"healthy": True, "problem": None, "reloadedModules": reloaded}
+        raise ContractError("invalid_input", t("Unsupported secret recovery action: {action}", action=action))
 
 
     def _navigation(self, module_id: str, caller: dict, navigation: dict | None) -> None:
@@ -1580,11 +1694,11 @@ class Host:
         item = self.catalog.modules.get(module_id)
         return item.manifest["name"] if item is not None else module_id
 
-    def should_show_in_app_banner(self, workspace_id: str | None, module_id: str) -> bool:
-        scope = workspace_id if (workspace_id and workspace_id != GLOBAL and self.workspaces.knows(workspace_id)) else GLOBAL
-        master = self.settings.read("platform", scope, ["inAppNotifications"])["values"]["inAppNotifications"]["value"]
-        if not master:
-            return False
+    def _in_app_scope(self, workspace_id: str | None) -> str:
+        return workspace_id if (workspace_id and workspace_id != GLOBAL and self.workspaces.knows(workspace_id)) else GLOBAL
+
+    def _in_app_module_enabled(self, workspace_id: str | None, module_id: str) -> bool:
+        scope = self._in_app_scope(workspace_id)
         global_modules = self.settings.read("platform", GLOBAL, ["inAppModules"])["values"]["inAppModules"]["value"]
         effective = dict(global_modules) if isinstance(global_modules, dict) else {}
         if scope != GLOBAL:
@@ -1592,6 +1706,37 @@ class Host:
             if ws_entry["source"] == "workspace" and isinstance(ws_entry["value"], dict):
                 effective.update(ws_entry["value"])
         return bool(effective.get(module_id, True))
+
+    def should_show_in_app_banner(self, workspace_id: str | None, module_id: str) -> bool:
+        scope = self._in_app_scope(workspace_id)
+        master = self.settings.read("platform", scope, ["inAppNotifications"])["values"]["inAppNotifications"]["value"]
+        if not master:
+            return False
+        return self._in_app_module_enabled(workspace_id, module_id)
+
+    def _publish_in_app_banner(
+        self,
+        *,
+        module_id: str,
+        workspace_id: str | None,
+        value: dict,
+        navigation: dict | None,
+    ) -> bool:
+        if not self.banner_listeners:
+            return False
+        banner = {
+            "id": secrets.token_hex(8),
+            "module": module_id,
+            "moduleName": self.module_display_name(module_id),
+            "workspaceId": workspace_id,
+            "title": value["title"],
+            "message": value["message"],
+            "createdAt": datetime.now(UTC).isoformat(),
+            "navigation": navigation,
+        }
+        for queue in list(self.banner_listeners):
+            queue.put_nowait(banner)
+        return True
 
     def _emit_toast_click(self, event: dict[str, Any]) -> None:
         for queue in list(self.click_listeners):
@@ -1604,19 +1749,12 @@ class Host:
         workspace_id = caller.get("workspaceId") or (navigation["workspaceId"] if navigation else None)
         banner_delivered = False
         if self.banner_listeners and self.should_show_in_app_banner(workspace_id, module_id):
-            banner = {
-                "id": secrets.token_hex(8),
-                "module": module_id,
-                "moduleName": self.module_display_name(module_id),
-                "workspaceId": workspace_id,
-                "title": value["title"],
-                "message": value["message"],
-                "createdAt": datetime.now(UTC).isoformat(),
-                "navigation": navigation,
-            }
-            for queue in list(self.banner_listeners):
-                queue.put_nowait(banner)
-            banner_delivered = True
+            banner_delivered = self._publish_in_app_banner(
+                module_id=module_id,
+                workspace_id=workspace_id,
+                value=value,
+                navigation=navigation,
+            )
         try:
             await self.toasts.show(
                 value["title"],
@@ -1627,6 +1765,15 @@ class Host:
         except ContractError as exc:
             if banner_delivered:
                 log.warning("Desktop toast unavailable (%s); delivered via in-app banner", exc.message)
+                return
+            if self.banner_listeners and self.should_show_in_app_banner(workspace_id, module_id):
+                self._publish_in_app_banner(
+                    module_id=module_id,
+                    workspace_id=workspace_id,
+                    value=value,
+                    navigation=navigation,
+                )
+                log.warning("Desktop toast failed (%s); fell back to in-app banner", exc.message)
                 return
             raise
 

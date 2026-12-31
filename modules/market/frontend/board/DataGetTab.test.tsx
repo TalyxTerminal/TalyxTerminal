@@ -1009,14 +1009,15 @@ describe("DataGetTab real Chromium DOM rendering & fundamentals extension slot",
     await page.locator('[data-group="fundamentals"]').waitFor({ timeout: 15_000 });
     const select = page.getByLabel("Source for this fetch");
     await select.waitFor({ timeout: 10_000 });
-    const optionTexts = await select.locator("option").allTextContents();
+    await select.click();
+    const optionTexts = await page.locator('.tx-select-menu [role="option"]').allTextContents();
     expect(optionTexts).toContain("Baostock (Real filing dates)");
     expect(optionTexts).toContain("Eastmoney (Full statements, statutory lag)");
     // Unconfigured paid Tushare (keyConfigured=false) MUST NOT appear in the fetch override dropdown!
     expect(optionTexts.some(txt => txt.includes("Tushare"))).toBe(false);
 
     // Select Eastmoney -> estimate_fetch receives source="eastmoney" + pitMode="statutory_lag" and row updates
-    await select.selectOption("eastmoney");
+    await page.locator('.tx-select-menu [role="option"][data-value="eastmoney"]').click();
     await page.waitForFunction(() =>
       (window as unknown as { __fcalls: { action?: string; input?: { source?: string; pitMode?: string } }[] }).__fcalls
         .some(c => c.action === "market.estimate_fetch" && c.input?.source === "eastmoney" && c.input?.pitMode === "statutory_lag"),

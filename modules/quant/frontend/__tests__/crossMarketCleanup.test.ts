@@ -3,14 +3,16 @@ import { describe, expect, it } from "vitest";
 import { EXTRA_TOGGLES, clearStaleUniverseFields } from "../data/dataHelpers";
 import { filterFieldSpecsForUniverse } from "../signal/SignalFormulaBar";
 import { costBreakdownSubtitle, flattenSignalSettings } from "../signal/SignalResults";
-import { signalUniverseFlags } from "../signal/SignalSetup";
+import { shouldShowSignalShortBorrow, signalUniverseFlags } from "../signal/SignalSetup";
 import { signalResultTabs, type FieldSpec } from "../signal/api";
+import { strategyAdvancedFieldVisibility } from "../strategy/Settings";
+import type { RunSettingsView } from "../strategy/api";
 import { flattenAllocationSettings } from "../allocation/Results";
 import { computeAllocationPoolEligibility, poolHasBorrowEligible, poolHasPerpetual } from "../allocation/settings/allocationHelpers";
 import { isFieldVisible } from "../allocation/settingsRules";
 import { buildSweepAxisOptions } from "../allocation/SweepGrid";
 import { differsFrom } from "../allocation/differs";
-import { filingDateTooltip, isEquityUniverse, rawMetricPlaceholder } from "../shared/FundamentalsControls";
+import { filingDateTooltip, isEquityUniverse, isPriceAdjustableUniverse, rawMetricPlaceholder } from "../shared/FundamentalsControls";
 
 describe("Quant Q1 & Q5 & Q7: Signal results, borrow gating, and tabs", () => {
   it("Q1: costBreakdownSubtitle mentions funding income only when funding applies", () => {
@@ -51,11 +53,45 @@ describe("Quant Q1 & Q5 & Q7: Signal results, borrow gating, and tabs", () => {
     expect(isEquityUniverse({ universe: "code", candidates: { listId: "rl-1" } } as never)).toBe(true);
 
     const perpRows = flattenSignalSettings(
-      { data: { symbols: ["binance:BTC/USDT:USDT"], adjustment: "split_dividend" }, run: { borrowPct: 0.5, includeFunding: true } },
+      { data: { symbols: ["binance:BTC/USDT:USDT"], adjustment: "split_dividend" }, run: { borrowPct: 0.5, includeFunding: true, filters: { halted: true, newListingDays: 60, illiquidPercentile: 0.05 } } },
     );
     const perpKeys = perpRows.map(([k]) => k);
     expect(perpKeys).not.toContain("Short borrow");
     expect(perpKeys).not.toContain("Prices");
+    expect(perpKeys).not.toContain("Exclude halted bars");
+    expect(perpKeys).toContain("Min listing age");
+    expect(perpKeys).toContain("Drop bottom liquidity");
+
+    const cnAutoRows = flattenSignalSettings(
+      { data: { symbols: ["CN:600519.SH"] }, run: { portfolioMode: "auto", borrowPct: 0.5, filters: { halted: true, newListingDays: 60 } } },
+    );
+    expect(cnAutoRows.map(([k]) => k)).not.toContain("Short borrow");
+    expect(cnAutoRows.map(([k]) => k)).toContain("Exclude halted bars");
+
+    const cryptoSpotAutoRows = flattenSignalSettings(
+      { data: { symbols: ["BINANCE:BTC/USDT"] }, run: { portfolioMode: "auto", borrowPct: 0.5, filters: { halted: true, newListingDays: 60 } } },
+    );
+    expect(cryptoSpotAutoRows.map(([k]) => k)).not.toContain("Short borrow");
+    expect(cryptoSpotAutoRows.map(([k]) => k)).not.toContain("Exclude halted bars");
+    expect(cryptoSpotAutoRows.map(([k]) => k)).toContain("Min listing age");
+
+    const fxRows = flattenSignalSettings(
+      { data: { symbols: ["FX:EURUSD"] }, run: { filters: { halted: true, newListingDays: 60 } } },
+    );
+    expect(fxRows.map(([k]) => k)).not.toContain("Exclude halted bars");
+    expect(fxRows.map(([k]) => k)).not.toContain("Min listing age");
+
+    // shouldShowSignalShortBorrow matches auto long-only markets (CN / CRYPTO_SPOT), INDEX-mixed markets, and pure perp
+    expect(shouldShowSignalShortBorrow("auto", signalUniverseFlags(undefined, ["CN"]))).toBe(false);
+    expect(shouldShowSignalShortBorrow("auto", signalUniverseFlags(undefined, ["CN", "INDEX"]))).toBe(false);
+    expect(shouldShowSignalShortBorrow("auto", signalUniverseFlags(undefined, ["CRYPTO_SPOT"]))).toBe(false);
+    expect(shouldShowSignalShortBorrow("auto", signalUniverseFlags(undefined, ["CRYPTO_PERP"]))).toBe(false);
+    expect(shouldShowSignalShortBorrow("auto", signalUniverseFlags(undefined, ["CRYPTO_PERP", "INDEX"]))).toBe(false);
+    expect(shouldShowSignalShortBorrow("auto", signalUniverseFlags(undefined, ["US"]))).toBe(true);
+    expect(shouldShowSignalShortBorrow("long_short", signalUniverseFlags(undefined, ["CN"]))).toBe(true);
+    expect(shouldShowSignalShortBorrow("long_short", signalUniverseFlags(undefined, ["CRYPTO_SPOT"]))).toBe(true);
+    expect(shouldShowSignalShortBorrow("long_short", signalUniverseFlags(undefined, ["CRYPTO_PERP"]))).toBe(false);
+    expect(shouldShowSignalShortBorrow("long_only", signalUniverseFlags(undefined, ["US"]))).toBe(false);
 
     const longOnlyRows = flattenSignalSettings(
       { data: { symbols: ["US:AAPL"] }, run: { portfolioMode: "long_only", borrowPct: 0.5 } },
@@ -106,6 +142,16 @@ describe("Quant Q3 & Q5: Allocation borrow eligibility & settings snapshot", () 
     expect(isFieldVisible("borrow_pct", { objective: "min_risk", short_cap: 30 }, undefined, { hasBorrowEligible: false })).toBe(false);
     expect(isFieldVisible("borrow_pct", { objective: "min_risk", short_cap: 30 }, undefined, { hasBorrowEligible: true })).toBe(true);
     expect(isFieldVisible("borrow_pct", { objective: "min_risk", short_cap: 0 }, undefined, { hasBorrowEligible: true })).toBe(false);
+
+    // Confidence is visible ONLY when CVaR/CDaR is active as risk_measure or non-empty risk_cap_measure
+    expect(isFieldVisible("confidence", { objective: "min_risk", risk_measure: "variance", risk_cap: "", risk_cap_measure: "cvar" })).toBe(false);
+    expect(isFieldVisible("confidence", { objective: "min_risk", risk_measure: "cvar" })).toBe(true);
+    expect(isFieldVisible("confidence", { objective: "min_risk", risk_measure: "cdar" })).toBe(true);
+    expect(isFieldVisible("confidence", { objective: "min_risk", risk_measure: "variance", risk_cap: "15", risk_cap_measure: "cvar" })).toBe(true);
+    expect(isFieldVisible("confidence", { objective: "min_risk", risk_measure: "variance", risk_cap: "15", risk_cap_measure: "cdar" })).toBe(true);
+    expect(isFieldVisible("confidence", { objective: "min_risk", risk_measure: "variance", risk_cap: "15", risk_cap_measure: "standard_deviation" })).toBe(false);
+    expect(isFieldVisible("confidence", { objective: "risk_parity", risk_measure: "variance", risk_cap: "15", risk_cap_measure: "cvar" })).toBe(false);
+    expect(isFieldVisible("confidence", { objective: "risk_parity", risk_measure: "cvar" })).toBe(true);
 
     const eqSnap = flattenAllocationSettings({
       pool: eqPool,
@@ -170,13 +216,157 @@ describe("Quant Q3 & Q5: Allocation borrow eligibility & settings snapshot", () 
   });
 });
 
-describe("Quant Q8: FundamentalsControls market-aware tooltip and placeholder", () => {
-  it("adapts statutory deadline tooltip and raw metric placeholder by market", () => {
+describe("Quant Q8: FundamentalsControls market-aware tooltip, ETF exclusion, and raw: prefix placeholders", () => {
+  it("adapts statutory deadline tooltip and shows concise raw: prefix syntax for disambiguation", () => {
     expect(filingDateTooltip(["CN"])).toContain("Apr 30");
     expect(filingDateTooltip(["US"])).not.toContain("Apr 30");
-    expect(rawMetricPlaceholder(["US"])).toContain("raw:sec");
-    expect(rawMetricPlaceholder(["CN"])).toContain("raw:cn");
-    expect(rawMetricPlaceholder(["US", "CN"])).not.toContain("raw:sec");
+    expect(rawMetricPlaceholder(["US"])).toContain("raw:sec:us-gaap:DeferredRevenue");
+    expect(rawMetricPlaceholder(["CN"])).toContain("raw:cn:net_profit");
+    expect(rawMetricPlaceholder(["US", "CN"])).toContain("raw:");
+    expect(rawMetricPlaceholder(undefined)).toContain("raw:");
+  });
+
+  it("excludes pure ETF / fund universes from fundamentals while preserving price adjustments", () => {
+    const spyFund = {
+      symbols: [{ instrument: { instrumentId: "US:SPY", symbol: "SPY", venueId: "US", assetClass: "fund", marketType: "spot" } as never }],
+    };
+    const qqqEtf = {
+      symbols: [{ instrument: { instrumentId: "US:QQQ", symbol: "QQQ", venueId: "US", assetClass: "etf", marketType: "spot" } as never }],
+    };
+    const mixed = {
+      symbols: [
+        { instrument: { instrumentId: "US:SPY", symbol: "SPY", venueId: "US", assetClass: "fund", marketType: "spot" } as never },
+        { instrument: { instrumentId: "US:AAPL", symbol: "AAPL", venueId: "US", assetClass: "equity", marketType: "spot" } as never },
+      ],
+    };
+    expect(isEquityUniverse(spyFund, ["US"])).toBe(false);
+    expect(isEquityUniverse(qqqEtf, ["US"])).toBe(false);
+    expect(isPriceAdjustableUniverse(spyFund, ["US"])).toBe(true);
+    expect(isPriceAdjustableUniverse(qqqEtf, ["US"])).toBe(true);
+    expect(isEquityUniverse(mixed, ["US"])).toBe(true);
+
+    // Backend hasFundamentalsEligible and capabilities override string-only symbols cleanly
+    expect(isEquityUniverse({ symbols: ["US:SPY"] }, ["US"], { hasFundamentalsEligible: false })).toBe(false);
+    expect(isPriceAdjustableUniverse({ symbols: ["US:SPY"] }, ["US"])).toBe(true);
+    expect(isEquityUniverse({ symbols: ["US:SPY"] }, ["US"], { capabilities: [{ market: "US", assetClass: "fund" }] })).toBe(false);
+    expect(isEquityUniverse({ symbols: ["US:AAPL"] }, ["US"], { hasFundamentalsEligible: true })).toBe(true);
+  });
+});
+
+describe("Strategy Advanced conditional field gating", () => {
+  const makeView = (opts: {
+    markets: string[];
+    leverage?: number;
+    shorting?: "allowed" | "off";
+    applicableShorting?: boolean;
+    applicableExchange?: string[];
+    applicableCosts?: string[];
+    costs?: Record<string, unknown>;
+    liquidation?: boolean;
+  }): RunSettingsView => {
+    const run = {
+      capital: 100000,
+      currency: "USD",
+      maxPosition: 1,
+      fill: "nextOpen" as const,
+      shorting: opts.shorting ?? "off",
+      benchmark: { kind: "hold" as const },
+      riskFree: { basis: "zero" as const },
+      exchange: {
+        leverage: opts.leverage ?? 1,
+        liquidation: opts.liquidation ?? false,
+        maintenancePct: 25,
+        shortMaintenancePct: 30,
+        stopTrigger: "last" as const,
+      },
+      costs: {
+        halfSpreadBps: 2,
+        slippageBps: 0,
+        impact: 0.3,
+        marginInterestPct: 6,
+        borrowPct: 0.5,
+        ...(opts.costs ?? {}),
+      },
+    };
+    return {
+      objectId: "o1",
+      kind: "equity",
+      markets: opts.markets,
+      defaults: run as never,
+      stored: {},
+      effective: run as never,
+      applicable: {
+        exchange: opts.applicableExchange ?? ["leverage", "liquidation", "maintenancePct", "shortMaintenancePct"],
+        costs: opts.applicableCosts ?? ["commissionBps", "halfSpreadBps", "slippageBps", "impact", "volumeCapPct", "borrowPct", "marginInterestPct"],
+        shorting: opts.applicableShorting ?? true,
+        benchmark: ["hold", "none"],
+      },
+    } as RunSettingsView;
+  };
+
+  it("gates margin interest on leverage > 1, borrow/short maintenance on shorting allowed, and liquidation on leveraged/shorting/MarginWallet", () => {
+    // US 1x default (shorting allowed): no margin interest, yes borrow/liquidation/maintenance/short maintenance
+    expect(strategyAdvancedFieldVisibility(makeView({ markets: ["US"], leverage: 1, shorting: "allowed" }), null)).toMatchObject({
+      showMarginInterest: false,
+      showBorrow: true,
+      showLiquidation: true,
+      showMaintenance: true,
+      showShortMaintenance: true,
+    });
+
+    // US 1x long-only: zero margin/liquidation/borrow clutter
+    expect(strategyAdvancedFieldVisibility(makeView({ markets: ["US"], leverage: 1, shorting: "off" }), null)).toMatchObject({
+      showMarginInterest: false,
+      showBorrow: false,
+      showLiquidation: false,
+      showMaintenance: false,
+      showShortMaintenance: false,
+    });
+
+    // US 2x long-only: margin interest + liquidation + maintenance shown; borrow & short maintenance hidden
+    expect(strategyAdvancedFieldVisibility(makeView({ markets: ["US"], leverage: 2, shorting: "off" }), null)).toMatchObject({
+      showMarginInterest: true,
+      showBorrow: false,
+      showLiquidation: true,
+      showMaintenance: true,
+      showShortMaintenance: false,
+    });
+
+    // CN 1x default long-only: all margin/borrow/liquidation hidden
+    expect(strategyAdvancedFieldVisibility(makeView({ markets: ["CN"], leverage: 1, shorting: "off" }), null)).toMatchObject({
+      showMarginInterest: false,
+      showBorrow: false,
+      showLiquidation: false,
+      showMaintenance: false,
+      showShortMaintenance: false,
+    });
+
+    // CRYPTO_SPOT supports marginInterestPct when leveraged (>1x), while staying cleanly hidden at default 1x
+    const spotCosts = ["feePct", "makerPct", "halfSpreadBps", "slippageBps", "impact", "volumeCapPct", "marginInterestPct"];
+    expect(strategyAdvancedFieldVisibility(makeView({ markets: ["CRYPTO_SPOT"], leverage: 1, shorting: "off", applicableCosts: spotCosts }), null)).toMatchObject({
+      showMarginInterest: false,
+      showBorrow: false,
+      showLiquidation: false,
+      showMaintenance: false,
+    });
+    expect(strategyAdvancedFieldVisibility(makeView({ markets: ["CRYPTO_SPOT"], leverage: 2, shorting: "off", applicableCosts: spotCosts }), null)).toMatchObject({
+      showMarginInterest: true,
+      showLiquidation: true,
+      showMaintenance: true,
+    });
+
+    // CRYPTO_PERP 1x long-only still uses MarginWallet so liquidation applies
+    expect(strategyAdvancedFieldVisibility(makeView({ markets: ["CRYPTO_PERP"], leverage: 1, shorting: "off", liquidation: true, applicableExchange: ["leverage", "liquidation", "maintenancePct", "stopTrigger"] }), null)).toMatchObject({
+      showLiquidation: true,
+      showMaintenance: true,
+      showShortMaintenance: false,
+    });
+
+    // Respects applicableExchange omitting maintenancePct
+    expect(strategyAdvancedFieldVisibility(makeView({ markets: ["CRYPTO_PERP"], leverage: 2, shorting: "off", liquidation: true, applicableExchange: ["leverage", "liquidation"] }), null)).toMatchObject({
+      showLiquidation: true,
+      showMaintenance: false,
+    });
   });
 });
 

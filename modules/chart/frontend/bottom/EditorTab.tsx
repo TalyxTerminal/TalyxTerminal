@@ -5,7 +5,7 @@ import { t } from "../i18n";
    own run of the script failed (loading it in the catalog, or an instance on the active chart). A built-in's code opens
    read-only (Chart's indicator documents in Developer's editor), with Make a copy into the user's indicators. */
 import { useEffect, useMemo, useRef, useState } from "react";
-import { ModuleView, TxButton, TxDialog, TxEmpty, TxIcon, TxInput, TxMenu, type Json, type ModuleContext } from "@talyx/sdk";
+import { isImeComposing, ModuleView, TxButton, TxDialog, TxEmpty, TxIcon, TxInput, TxMenu, type Json, type ModuleContext } from "@talyx/sdk";
 import { createClient } from "../../../developer/public/ts/types";
 import { message, refreshCatalog, reloadIndicators, setUi, store, useStore } from "../store";
 import { addIndicator } from "../panel/IndicatorsDialog";
@@ -43,9 +43,9 @@ export function EditorTab({ ctx, panelId }: { ctx: ModuleContext; panelId: strin
   const developer = useMemo(() => createClient(ctx), [ctx]);
   const folder = useStore(state => state.indicatorsFolder);
   const catalog = useStore(state => state.catalog);
-  const chosen = useStore(state => state.ui[panelId].script);
-  const active = useStore(state => state.layouts[panelId].active);
-  const chart = useStore(state => state.charts[active]);
+  const chosen = useStore(state => state.ui[panelId]?.script ?? null);
+  const active = useStore(state => state.layouts[panelId]?.active ?? "");
+  const chart = useStore(state => (active ? state.charts[active] : undefined));
   const [project, setProject] = useState<{ projectId: string; rootUri: string } | null>(null);
   const [problem, setProblem] = useState<string | null>(null);
   const [naming, setNaming] = useState<string | null>(null);
@@ -142,7 +142,7 @@ export function EditorTab({ ctx, panelId }: { ctx: ModuleContext; panelId: strin
       {(problem || unplaced) && <span className="chart-alert-error" role="alert">{problem ?? unplaced!.message}</span>}
       <span className="chart-tb-spacer" />
       {builtin && !builtin.digest?.startsWith("native:") && <TxButton size="sm" loading={busy} disabled={!project} onClick={() => void makeCopy()}>{t("Make a copy")}</TxButton>}
-      {script && <TxButton size="sm" loading={busy} disabled={!file} onClick={() => void addToChart()}>{t("Add to chart")}</TxButton>}
+      {script && <TxButton size="sm" loading={busy} disabled={!file || !active} onClick={() => void addToChart()}>{t("Add to chart")}</TxButton>}
     </div>
     {builtinProps
       ? <div className="chart-bottom-view"><ModuleView id="developer.editor" context={ctx} props={builtinProps as unknown as Json} /></div>
@@ -154,7 +154,7 @@ export function EditorTab({ ctx, panelId }: { ctx: ModuleContext; panelId: strin
       footer={<><span className="chart-tb-spacer" /><TxButton size="sm" onClick={() => setNaming(null)}>{t("Cancel")}</TxButton>
         <TxButton size="sm" variant="primary" loading={busy} disabled={!naming.trim() || !project} onClick={() => void create()}>{t("Create")}</TxButton></>}>
       <TxInput aria-label={t("Indicator name")} placeholder={t("Indicator name")} autoFocus value={naming} onChange={event => setNaming(event.target.value)}
-        onKeyDown={event => { if (event.key === "Enter" && naming.trim() && project) void create(); }} />
+        onKeyDown={event => { if (!isImeComposing(event) && event.key === "Enter" && naming.trim() && project) void create(); }} />
     </TxDialog>}
   </div>;
 }

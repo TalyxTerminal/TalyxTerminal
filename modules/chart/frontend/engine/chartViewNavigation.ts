@@ -123,11 +123,55 @@ export interface PlacingToken {
   interactive: boolean;
 }
 
+export interface TrackpadAxisLock {
+  axis: "x" | "y";
+  until: number;
+}
+
+const TRACKPAD_AXIS_LOCK_MS = 150;
+
+/** Short-term trackpad axis lock for pixel-mode wheel gestures so diagonal drift during horizontal panning
+    does not flip unexpectedly into vertical zoom (or vice versa). Disabled for pinch (ctrlKey) and line/page wheels. */
+export function applyTrackpadAxisLock(
+  lock: TrackpadAxisLock | null,
+  deltaX: number,
+  deltaY: number,
+  deltaMode: number,
+  ctrlKey: boolean,
+  nowMs: number,
+): { deltaX: number; deltaY: number; nextLock: TrackpadAxisLock | null } {
+  if (ctrlKey || deltaMode !== 0) {
+    return { deltaX, deltaY, nextLock: null };
+  }
+  const absX = Math.abs(deltaX);
+  const absY = Math.abs(deltaY);
+  if (lock !== null && nowMs <= lock.until) {
+    if (lock.axis === "x") {
+      if (absY >= 4 && absY >= absX * 2.5) {
+        return { deltaX: 0, deltaY, nextLock: { axis: "y", until: nowMs + TRACKPAD_AXIS_LOCK_MS } };
+      }
+      return { deltaX, deltaY: 0, nextLock: { axis: "x", until: nowMs + TRACKPAD_AXIS_LOCK_MS } };
+    }
+    if (absX >= 4 && absX >= absY * 2.5) {
+      return { deltaX, deltaY: 0, nextLock: { axis: "x", until: nowMs + TRACKPAD_AXIS_LOCK_MS } };
+    }
+    return { deltaX: 0, deltaY, nextLock: { axis: "y", until: nowMs + TRACKPAD_AXIS_LOCK_MS } };
+  }
+  if (absX > absY && absX >= 1) {
+    return { deltaX, deltaY: 0, nextLock: { axis: "x", until: nowMs + TRACKPAD_AXIS_LOCK_MS } };
+  }
+  if (absY > absX && absY >= 1) {
+    return { deltaX: 0, deltaY, nextLock: { axis: "y", until: nowMs + TRACKPAD_AXIS_LOCK_MS } };
+  }
+  return { deltaX, deltaY, nextLock: null };
+}
+
 export class ChartNavigationController {
   private readonly crosshairListeners = new Set<(at: CrosshairAt | null) => void>();
   private readonly readoutListeners = new Set<(index: number | null) => void>();
   private readonly rangeListeners = new Set<(range: LogicalRange | null, interactive: boolean) => void>();
   private readonly leftEdgeDemandListeners = new Set<(range: LogicalRange) => void>();
+  private wheelAxisLock: TrackpadAxisLock | null = null;
   /** A new window is being put on the scale. Lightweight Charts moves the scale at its next paint, so until then the
       ranges it reports are old indexes over the new bars: they are not the user's and are not passed on, and a window
       that comes meanwhile takes the place asked for (`keep`, or the newest bar), not the one shown. */
@@ -485,6 +529,7 @@ export class ChartNavigationController {
         : this.host.getTimeMap().toLogical(keep.from);
     if (from === null) return;
     this.suppressRangeSync();
+    this.host.chart.timeScale().applyOptions({ fixLeftEdge: from >= 0 });
     this.applyLogicalRange({ from, to: from + keep.width });
   }
 
@@ -776,13 +821,23 @@ export class ChartNavigationController {
     const effectiveWidth = !this.pendingWheelRange && rangeSpan > 0 && baseSpacing > 0 && Math.abs(rangeSpan * baseSpacing - width) < 2
       ? rangeSpan * baseSpacing
       : width;
+    const locked = applyTrackpadAxisLock(
+      this.wheelAxisLock,
+      event.deltaX,
+      event.deltaY,
+      event.deltaMode,
+      Boolean(event.ctrlKey),
+      Date.now(),
+    );
+    this.wheelAxisLock = locked.nextLock;
+    if (locked.deltaX === 0 && locked.deltaY === 0) return;
     const next = computeWheelRange({
       range: baseRange, spacing: baseSpacing, width: effectiveWidth,
-      appliedBars: this.host.getApplied(), deltaX: event.deltaX, deltaY: event.deltaY, deltaMode: event.deltaMode,
-      sensitivity: this.wheelZoom, ...this.pointerAnchor(event, baseRange),
+      appliedBars: this.host.getApplied(), deltaX: locked.deltaX, deltaY: locked.deltaY, deltaMode: event.deltaMode,
+      ctrlKey: Boolean(event.ctrlKey), sensitivity: this.wheelZoom, ...this.pointerAnchor(event, baseRange),
     });
     if (Math.abs(next.from - baseRange.from) < 1e-7 && Math.abs(next.to - baseRange.to) < 1e-7) {
-      if (isLeftEdgeWheelDemand(baseRange, event.deltaX, event.deltaY)) {
+      if (isLeftEdgeWheelDemand(baseRange, locked.deltaX, locked.deltaY)) {
         this.emitLeftEdgeDemand({ from: baseRange.from, to: baseRange.to } as LogicalRange);
       }
       return;

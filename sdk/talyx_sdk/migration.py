@@ -18,6 +18,7 @@ from pydantic import Field
 from .declare import Model
 from .errors import ContractError
 from .i18n import platform_t
+from .platform_files import is_os_metadata_name
 
 SKIP_DIR_NAMES = frozenset({".git", ".venv", "__pycache__", ".tmp", ".pytest_cache", "node_modules"})
 SQLITE_SUFFIXES = frozenset({".sqlite", ".sqlite3", ".db"})
@@ -327,9 +328,11 @@ def safe_tree_size(root: Path, *, skip_dirs: frozenset[str] = SKIP_DIR_NAMES) ->
         current = Path(dirpath)
         dirnames[:] = [
             name for name in dirnames
-            if name not in skip_dirs and not is_symlink_or_junction(current / name)
+            if name not in skip_dirs and not is_os_metadata_name(name) and not is_symlink_or_junction(current / name)
         ]
         for filename in filenames:
+            if is_os_metadata_name(filename):
+                continue
             item = current / filename
             if is_symlink_or_junction(item):
                 continue
@@ -368,10 +371,10 @@ def copy_safe_tree(
         rel = current.relative_to(src)
         dirnames[:] = [
             name for name in sorted(dirnames)
-            if name not in skip_dirs and not is_symlink_or_junction(current / name)
+            if name not in skip_dirs and not is_os_metadata_name(name) and not is_symlink_or_junction(current / name)
         ]
         for filename in sorted(filenames):
-            if filename in skip_files:
+            if filename in skip_files or is_os_metadata_name(filename):
                 continue
             item = current / filename
             if is_symlink_or_junction(item):
@@ -396,10 +399,10 @@ def copy_tree_with_sqlite_backup(
         rel = current.relative_to(src)
         dirnames[:] = [
             name for name in sorted(dirnames)
-            if name not in skip_dirs and not is_symlink_or_junction(current / name)
+            if name not in skip_dirs and not is_os_metadata_name(name) and not is_symlink_or_junction(current / name)
         ]
         for filename in sorted(filenames):
-            if filename in skip_files or is_sqlite_sidecar(filename):
+            if filename in skip_files or is_os_metadata_name(filename) or is_sqlite_sidecar(filename):
                 continue
             item = current / filename
             if is_symlink_or_junction(item):

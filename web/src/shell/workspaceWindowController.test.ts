@@ -1,9 +1,14 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
+import { FrontendKernel } from "../kernel/registry";
 import { checkExitUnsaved, finalizeDesktopExit } from "./WorkspaceCloseFlow";
 import { WorkspaceWindowController } from "./workspaceWindowController";
-import { workspaceWindowChannel } from "./workspaceWindows";
+import {
+  createTopWindowPanelShell,
+  WORKSPACE_SAVE_ERROR_EVENT,
+  workspaceWindowChannel,
+} from "./workspaceWindows";
 
-const { mockPlatform, mockBridge } = vi.hoisted(() => ({
+const { mockPlatform, mockBridge, mockKernelRef } = vi.hoisted(() => ({
   mockPlatform: {
     "workspace.list_open": vi.fn(async () => []),
     "workspace.reorder": vi.fn(async () => []),
@@ -18,18 +23,25 @@ const { mockPlatform, mockBridge } = vi.hoisted(() => ({
     onReconnect: vi.fn(() => () => undefined),
     windowActions: {} as Record<string, (input: unknown, caller?: unknown) => unknown>,
   },
+  mockKernelRef: { current: null as FrontendKernel | null },
 }));
+
+const getMockKernel = () => {
+  if (!mockKernelRef.current) mockKernelRef.current = new FrontendKernel();
+  return mockKernelRef.current;
+};
 
 vi.mock("../kernel/runtime", () => ({
   platformRuntime: () => ({
     platform: mockPlatform,
-    kernel: { definitions: new Map(), displayed: { set: vi.fn() } },
+    kernel: getMockKernel(),
     bridge: mockBridge,
     ready: vi.fn(async () => undefined),
   }),
 }));
 
 afterEach(() => {
+  mockKernelRef.current = new FrontendKernel();
   mockPlatform["workspace.list_open"].mockReset().mockResolvedValue([]);
   mockPlatform["workspace.reorder"].mockReset().mockResolvedValue([]);
   mockPlatform["workspace.register_shell"].mockReset().mockResolvedValue({});
@@ -157,6 +169,7 @@ describe("WorkspaceWindowController and desktop exit orchestration", () => {
     const win = new EventTarget() as EventTarget & { postMessage: ReturnType<typeof vi.fn> };
     win.postMessage = vi.fn();
     vi.stubGlobal("window", win);
+    vi.stubGlobal("document", { createElement: () => ({}) });
     vi.stubGlobal("location", { origin: "http://127.0.0.1", href: "http://127.0.0.1/" });
     vi.stubGlobal("history", { replaceState: vi.fn() });
 
@@ -405,6 +418,7 @@ describe("WorkspaceWindowController and desktop exit orchestration", () => {
     const win = new EventTarget() as EventTarget & { postMessage: ReturnType<typeof vi.fn> };
     win.postMessage = vi.fn();
     vi.stubGlobal("window", win);
+    vi.stubGlobal("document", { createElement: () => ({}) });
     vi.stubGlobal("location", { origin: "http://127.0.0.1", href: "http://127.0.0.1/" });
     vi.stubGlobal("history", { replaceState: vi.fn() });
     const locks = {
@@ -506,6 +520,7 @@ describe("WorkspaceWindowController and desktop exit orchestration", () => {
     const win = new EventTarget() as EventTarget & { postMessage: ReturnType<typeof vi.fn> };
     win.postMessage = vi.fn();
     vi.stubGlobal("window", win);
+    vi.stubGlobal("document", { createElement: () => ({}) });
     vi.stubGlobal("location", { origin: "http://127.0.0.1", href: "http://127.0.0.1/" });
     vi.stubGlobal("history", { replaceState: vi.fn() });
 
@@ -707,6 +722,7 @@ describe("WorkspaceWindowController and desktop exit orchestration", () => {
     const win = new EventTarget() as EventTarget & { postMessage: ReturnType<typeof vi.fn> };
     win.postMessage = vi.fn();
     vi.stubGlobal("window", win);
+    vi.stubGlobal("document", { createElement: () => ({}) });
     vi.stubGlobal("location", { origin: "http://127.0.0.1", href: "http://127.0.0.1/" });
     vi.stubGlobal("history", { replaceState: vi.fn() });
     vi.stubGlobal("navigator", {
@@ -991,6 +1007,347 @@ describe("WorkspaceWindowController and desktop exit orchestration", () => {
     } finally {
       peer.close();
       stop();
+    }
+  });
+
+  it("handles header-state sync + cleanup, open-palette, request-save, open/close-settings, and navigate-home", async () => {
+    const dispatchedEvents: Array<{ type: string; detail: unknown }> = [];
+    const win = new EventTarget() as EventTarget & {
+      postMessage: ReturnType<typeof vi.fn>;
+      dispatchEvent: (event: Event) => boolean;
+    };
+    const origDispatch = win.dispatchEvent.bind(win);
+    win.dispatchEvent = (event: Event) => {
+      dispatchedEvents.push({ type: event.type, detail: (event as CustomEvent).detail });
+      return origDispatch(event);
+    };
+    win.postMessage = vi.fn();
+    vi.stubGlobal("window", win);
+    vi.stubGlobal("document", { createElement: () => ({}) });
+    vi.stubGlobal("location", { origin: "http://127.0.0.1", href: "http://127.0.0.1/" });
+    vi.stubGlobal("history", { replaceState: vi.fn() });
+    class StubBroadcastChannel {
+      onmessage: ((event: MessageEvent) => void) | null = null;
+      addEventListener() {}
+      removeEventListener() {}
+      postMessage() {}
+      close() {}
+    }
+    vi.stubGlobal("BroadcastChannel", StubBroadcastChannel);
+    vi.stubGlobal("navigator", {
+      locks: {
+        request: vi.fn((_name: string, _opts: unknown, cb: (lock: object) => Promise<void>) => cb({})),
+        query: vi.fn(async () => ({ held: [] })),
+      },
+    });
+
+    mockPlatform["workspace.list_open"].mockResolvedValue([
+      { workspaceId: "ws-1", name: "Desk", snapshotId: "snap-1" },
+    ]);
+
+    const views: Array<{ active: string | null; dirtyIds: string[]; headerStates: Record<string, unknown> }> = [];
+    const controller = new WorkspaceWindowController(
+      {
+        show: view => views.push({
+          active: view.active,
+          dirtyIds: [...view.dirtyIds],
+          headerStates: { ...view.headerStates },
+        }),
+        close: vi.fn(async () => undefined),
+        fail: vi.fn(),
+      },
+      { readyMs: 200, replyMs: 200, saveMs: 200, remoteMs: 200 },
+    );
+
+    const stop = controller.start();
+    try {
+      await vi.waitFor(() => expect(views.at(-1)?.active).toBe("ws-1"));
+      const frameWin = new EventTarget() as EventTarget & { postMessage: ReturnType<typeof vi.fn> };
+      frameWin.postMessage = vi.fn();
+      controller.frame("ws-1", { contentWindow: frameWin } as unknown as HTMLIFrameElement);
+
+      const sendFromFrame = (command: unknown, requestId: string) => {
+        const event = new Event("message") as MessageEvent;
+        Object.defineProperties(event, {
+          origin: { value: "http://127.0.0.1" },
+          source: { value: frameWin },
+          data: { value: { channel: workspaceWindowChannel, requestId, command } },
+        });
+        origDispatch(event);
+      };
+
+      const state = {
+        name: "Macro Desk",
+        dirty: true,
+        saving: false,
+        autoSave: true,
+        savedAt: "2026-12-30T10:00:00Z",
+        snapshotId: "snap-1",
+        canDuplicate: true,
+      };
+      sendFromFrame({ kind: "header-state", id: "ws-1", state }, "r-hdr");
+      expect(views.at(-1)?.headerStates["ws-1"]).toEqual(state);
+      expect(views.at(-1)?.dirtyIds).toEqual(["ws-1"]);
+
+      sendFromFrame({ kind: "open-palette" }, "r-pal");
+      sendFromFrame({ kind: "request-save", id: "ws-1" }, "r-save");
+      sendFromFrame({ kind: "open-settings", section: "external_signals" }, "r-set");
+      sendFromFrame({ kind: "close-settings" }, "r-cset");
+      sendFromFrame({ kind: "navigate-home", target: "community", communityTarget: { half: "installed" } }, "r-nav");
+
+      await vi.waitFor(() => expect(views.at(-1)?.active).toBeNull());
+      expect(dispatchedEvents).toContainEqual({ type: "talyx:open-palette", detail: null });
+      expect(dispatchedEvents).toContainEqual({ type: "talyx:request-save", detail: { id: "ws-1" } });
+      expect(dispatchedEvents).toContainEqual({ type: "talyx:settings", detail: "external_signals" });
+      expect(dispatchedEvents).toContainEqual({ type: "talyx:settings-close", detail: null });
+      expect(dispatchedEvents).toContainEqual({ type: "talyx:shell-community", detail: { half: "installed" } });
+
+      // Removing the workspace frame cleans up headerStates entry.
+      controller.frame("ws-1", null);
+      expect(views.at(-1)?.headerStates["ws-1"]).toBeUndefined();
+    } finally {
+      stop();
+    }
+  });
+
+  it("synchronizes top kernel.workspace identity, delegates top-window PanelShell openTarget/open/community/settings, and mirrors frame status-items across workspace switches", async () => {
+    const dispatchedEvents: Array<{ type: string; detail: unknown }> = [];
+    const win = new EventTarget() as EventTarget & {
+      postMessage: ReturnType<typeof vi.fn>;
+      dispatchEvent: (event: Event) => boolean;
+    };
+    const origDispatch = win.dispatchEvent.bind(win);
+    win.dispatchEvent = (event: Event) => {
+      dispatchedEvents.push({ type: event.type, detail: (event as CustomEvent).detail });
+      return origDispatch(event);
+    };
+    win.postMessage = vi.fn();
+    vi.stubGlobal("window", win);
+    vi.stubGlobal("document", { createElement: () => ({}) });
+    vi.stubGlobal("location", { origin: "http://127.0.0.1", href: "http://127.0.0.1/" });
+    vi.stubGlobal("history", { replaceState: vi.fn() });
+    class StubBroadcastChannel {
+      onmessage: ((event: MessageEvent) => void) | null = null;
+      addEventListener() {}
+      removeEventListener() {}
+      postMessage() {}
+      close() {}
+    }
+    vi.stubGlobal("BroadcastChannel", StubBroadcastChannel);
+    vi.stubGlobal("navigator", {
+      locks: {
+        request: vi.fn((_name: string, _opts: unknown, cb: (lock: object) => Promise<void>) => cb({})),
+        query: vi.fn(async () => ({ held: [] })),
+      },
+    });
+
+    let openList = [
+      { workspaceId: "ws-1", name: "Desk A", snapshotId: "snap-1" as string | null, presentation: null },
+      { workspaceId: "ws-2", name: "Desk B", snapshotId: null as string | null, presentation: null },
+    ];
+    mockPlatform["workspace.list_open"].mockImplementation(async () => {
+      const boundId = getMockKernel().workspace.identity.get()?.workspaceId;
+      if (boundId && !openList.some(item => item.workspaceId === boundId)) {
+        throw Object.assign(new Error(`Workspace ${boundId} is not open`), { code: "target_gone" });
+      }
+      return [...openList];
+    });
+
+    let activeId: string | null = null;
+    const controller = new WorkspaceWindowController(
+      {
+        show: view => { activeId = view.active; },
+        close: vi.fn(async () => undefined),
+        fail: vi.fn(),
+      },
+      { readyMs: 200, replyMs: 200, saveMs: 200, remoteMs: 200 },
+    );
+
+    const kernel = getMockKernel();
+    const marketDef = {
+      id: "market",
+      name: "Market",
+      source: "official",
+      state: "ready",
+      enabled: true,
+      problem: null,
+      manifest: {
+        id: "market",
+        name: "Market",
+        panels: { main: { title: "Market", launcher: true } },
+      },
+      contract: { actions: {}, streams: {}, events: {}, $defs: {} },
+    };
+    kernel.setDefinitions([marketDef as never]);
+    await kernel.activate(marketDef as never, ctx => {
+      ctx.panels.provide("main", () => ({ dispose() {} }));
+    });
+
+    const settingsOpened: Array<string | undefined> = [];
+    const communityOpened: unknown[] = [];
+    kernel.shell = createTopWindowPanelShell({
+      getActiveWorkspaceId: () => activeId,
+      openTarget: (wsId, target) => controller.openTarget(wsId, target),
+      openPanel: (wsId, input) => controller.openPanel(wsId, input),
+      listPanels: (wsId, type) => controller.listPanels(wsId, type),
+      activePanel: (wsId, type) => controller.activePanel(wsId, type),
+      activatePanel: (wsId, ref) => controller.activatePanel(wsId, ref),
+      closePanel: (wsId, ref, closeOptions) => controller.closePanel(wsId, ref, closeOptions),
+      openSettings: section => settingsOpened.push(section),
+      openCommunity: target => communityOpened.push(target),
+    });
+
+    const stop = controller.start();
+    try {
+      // Initial startup claims the last open workspace ("ws-2") and binds top kernel.workspace.
+      await vi.waitFor(() => expect(activeId).toBe("ws-2"));
+      expect(kernel.workspace.identity.get()).toEqual({ workspaceId: "ws-2", snapshotId: null });
+
+      const dispatchFrom = (source: unknown, data: unknown) => {
+        const event = new Event("message") as MessageEvent;
+        Object.defineProperties(event, {
+          origin: { value: "http://127.0.0.1" },
+          source: { value: source },
+          data: { value: data },
+        });
+        origDispatch(event);
+      };
+
+      const frame2Requests: unknown[] = [];
+      const frame2Win = {
+        postMessage: vi.fn((msg: { requestId?: string; openTarget?: unknown; openPanel?: unknown; activatePanel?: unknown; closePanel?: unknown; namingOpen?: boolean }) => {
+          if (msg.requestId && (msg.openTarget || msg.openPanel || msg.activatePanel || msg.closePanel)) {
+            frame2Requests.push(msg);
+            dispatchFrom(frame2Win, {
+              channel: workspaceWindowChannel,
+              requestId: msg.requestId,
+              unsaved: false,
+              panelRef: { sessionId: "frame-2", panelId: "market-panel-1", mountId: "m-1" },
+            });
+          }
+        }),
+      } as unknown as Window;
+      controller.frame("ws-2", { contentWindow: frame2Win } as unknown as HTMLIFrameElement);
+      dispatchFrom(frame2Win, { channel: workspaceWindowChannel, requestId: "r-ready-2", command: { kind: "ready", id: "ws-2" } });
+
+      // Propagating namingOpen pauses auto-save in the active workspace iframe and clears when closed.
+      controller.setNamingOpen(true);
+      expect(frame2Win.postMessage).toHaveBeenCalledWith(
+        expect.objectContaining({ channel: workspaceWindowChannel, namingOpen: true }),
+        "http://127.0.0.1",
+      );
+      controller.setNamingOpen(false);
+      expect(frame2Win.postMessage).toHaveBeenCalledWith(
+        expect.objectContaining({ channel: workspaceWindowChannel, namingOpen: false }),
+        "http://127.0.0.1",
+      );
+
+      // Mirrored panel-refs power top-window PanelShell list/active, and activate/close forward to the active frame.
+      const mirroredRef = { sessionId: "frame-2", panelId: "market-panel-1", mountId: "m-1" };
+      dispatchFrom(frame2Win, {
+        channel: workspaceWindowChannel,
+        requestId: "r-panels-2",
+        command: {
+          kind: "panel-refs",
+          id: "ws-2",
+          panels: [{ ref: mirroredRef, type: "market.main", active: true }],
+        },
+      });
+      const marketCtx = kernel.modules.get("market")!.ctx;
+      expect(marketCtx.platform.panels.list()).toEqual([mirroredRef]);
+      expect(marketCtx.platform.panels.list("market.main")).toEqual([mirroredRef]);
+      expect(marketCtx.platform.panels.list("chart.main")).toEqual([]);
+      expect(marketCtx.platform.panels.active("market.main")).toEqual(mirroredRef);
+      marketCtx.platform.panels.activate(mirroredRef);
+      await vi.waitFor(() => {
+        expect(frame2Requests).toContainEqual(expect.objectContaining({ activatePanel: mirroredRef }));
+      });
+      await marketCtx.platform.panels.close(mirroredRef);
+      expect(frame2Requests).toContainEqual(expect.objectContaining({ closePanel: { ref: mirroredRef, force: undefined } }));
+
+      // Frame auto-save error routes to the single top-window save-error event layer for deduplication.
+      dispatchFrom(frame2Win, {
+        channel: workspaceWindowChannel,
+        requestId: "r-save-err-2",
+        command: { kind: "save-error", id: "ws-2", detail: "Disk full" },
+      });
+      expect(dispatchedEvents).toContainEqual({
+        type: WORKSPACE_SAVE_ERROR_EVENT,
+        detail: { id: "ws-2", detail: "Disk full" },
+      });
+
+      // Seam 2: Top-window Settings -> Market -> Sources -> Open in Market delegates into active workspace frame
+      // via kernel.openTarget -> controller.openTarget, closes settings, and resolves real PanelRef.
+      const openedRef = await marketCtx.platform.panels.openTarget({
+        module: "market",
+        panelType: "main",
+        objectId: "source",
+      });
+      expect(openedRef).toEqual({ sessionId: "frame-2", panelId: "market-panel-1", mountId: "m-1" });
+      expect(frame2Requests).toContainEqual(expect.objectContaining({
+        openTarget: { module: "market", panelType: "main", objectId: "source" },
+      }));
+      expect(dispatchedEvents).toContainEqual({ type: "talyx:settings-close", detail: null });
+
+      // `open` with non-objectId state forwards via openPanel as well.
+      const openedPanel = await marketCtx.platform.panels.open({ type: "market.main", state: { tab: "sources" } });
+      expect(openedPanel.panelId).toBe("market-panel-1");
+      expect(frame2Requests).toContainEqual(expect.objectContaining({
+        openPanel: { type: "market.main", state: { tab: "sources" }, position: undefined },
+      }));
+
+      // `settings` and `community` forward to top handlers.
+      marketCtx.platform.settings.open("general");
+      marketCtx.platform.community.open({ half: "installed" });
+      expect(settingsOpened).toEqual(["general"]);
+      expect(communityOpened).toEqual([{ half: "installed" }]);
+
+      // Seam 3: Frame status-items mirror into top kernel for active workspace, swap on switch, and clear on home/unmount.
+      dispatchFrom(frame2Win, {
+        channel: workspaceWindowChannel,
+        requestId: "r-status-2",
+        command: {
+          kind: "status-items",
+          id: "ws-2",
+          items: { "chart.indicators": { level: "error", text: "Indicators down", tooltip: "Restart" } },
+        },
+      });
+      expect(kernel.effectiveStatusValue("chart.indicators")).toEqual({
+        level: "error",
+        text: "Indicators down",
+        tooltip: "Restart",
+      });
+
+      // Switch to ws-1: top kernel.workspace binds to ws-1 (with snapshotId "snap-1") and ws-2 status clears.
+      dispatchFrom(win, { channel: workspaceWindowChannel, requestId: "r-sel-1", command: { kind: "select", id: "ws-1" } });
+      await vi.waitFor(() => expect(activeId).toBe("ws-1"));
+      expect(kernel.workspace.identity.get()).toEqual({ workspaceId: "ws-1", snapshotId: "snap-1" });
+      expect(kernel.effectiveStatusValue("chart.indicators")).toBeUndefined();
+
+      // Switch back to ws-2: ws-2's buffered status-items immediately return.
+      dispatchFrom(win, { channel: workspaceWindowChannel, requestId: "r-sel-2", command: { kind: "select", id: "ws-2" } });
+      await vi.waitFor(() => expect(activeId).toBe("ws-2"));
+      expect(kernel.effectiveStatusValue("chart.indicators")?.level).toBe("error");
+
+      // Unmounting ws-2's frame cleans up its mirrored status items immediately.
+      controller.frame("ws-2", null);
+      expect(kernel.effectiveStatusValue("chart.indicators")).toBeUndefined();
+
+      // External close of ws-2: refresh() catches target_gone, clears kernel.workspace to null, and succeeds on retry!
+      openList = openList.filter(item => item.workspaceId !== "ws-2");
+      const remaining = await controller.refresh();
+      expect(remaining.map(r => r.workspaceId)).toEqual(["ws-1"]);
+      expect(activeId).toBeNull();
+      expect(kernel.workspace.identity.get()).toBeNull();
+
+      // On Home (activeId === null), openTarget rejects cleanly with ui_required.
+      await expect(
+        marketCtx.platform.panels.openTarget({ module: "market", panelType: "main", objectId: "source" }),
+      ).rejects.toMatchObject({ code: "ui_required" });
+    } finally {
+      stop();
+      expect(kernel.workspace.identity.get()).toBeNull();
+      expect(kernel.mirroredStatusValues.size).toBe(0);
     }
   });
 });

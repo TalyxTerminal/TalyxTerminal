@@ -625,7 +625,7 @@
    ]
   },
   "projects.remove": {
-   "description": "Remove a project listing (forget), or also move the project folder to the Windows Recycle Bin (trash).\nUse rootUri and rootIdentity from projects.list or projects.open. Save or discard unsaved project files first.",
+   "description": "Remove a project listing (forget), or also move the project folder to the system trash / Recycle Bin (trash).\nUse rootUri and rootIdentity from projects.list or projects.open. Save or discard unsaved project files first.",
    "effects": [
     "delete"
    ],

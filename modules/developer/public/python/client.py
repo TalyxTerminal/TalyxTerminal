@@ -111,7 +111,7 @@ class DeveloperClient:
         return await self.ctx.call("developer.projects.read_tree", input, workspace=workspace)
 
     async def projects_remove(self, input: dict, *, workspace: str | None = None) -> Any:
-        """Remove a project listing (forget), or also move the project folder to the Windows Recycle Bin (trash). Returns the result."""
+        """Remove a project listing (forget), or also move the project folder to the system trash / Recycle Bin (trash). Returns the result."""
         return await self.ctx.call("developer.projects.remove", input, workspace=workspace)
 
     async def projects_restore_revision(self, input: dict, *, workspace: str | None = None) -> Any:

@@ -557,4 +557,255 @@ describe("BindingCalendarController & ObjectsPanel helpers", () => {
     receiveChartItem(ctx, "c1", { type: "replay", active: false, at: null, end: false });
     expect(store.getState().charts.c1.replayAllowedDrawings).toEqual([]);
   });
+
+  it("navigateTo holds the backfillToken/backfilling lock and sets/clears history dataLoading cleanly", async () => {
+    const chartId = "c-nav-lock";
+    const feed = new ChartFeed();
+    feed.takeBars({
+      type: "bars",
+      op: "replace",
+      replay: false,
+      hasMoreBefore: true,
+      priceFormat: { precision: 2, minMove: 0.01 },
+      time: [10_000, 11_000, 12_000],
+      closeTime: [11_000, 12_000, 13_000],
+      open: [1, 2, 3],
+      high: [2, 3, 4],
+      low: [1, 2, 3],
+      close: [1.5, 2.5, 3.5],
+      volume: [1, 1, 1],
+    });
+    const doc = {
+      id: chartId,
+      series: { seriesId: "s-nav", timeframe: "1m", instrumentId: "btc" },
+    } as unknown as ChartDocument;
+    store.setState({
+      charts: {
+        [chartId]: {
+          chart: { chartId, revision: 1, drawingGroup: "g", canUndo: false, canRedo: false, document: doc } as ChartState,
+          feed,
+          dataLoading: null,
+        } as unknown as ChartEntry,
+      },
+    });
+
+    let resolvePost!: (res: unknown) => void;
+    const postPromise = new Promise(resolve => { resolvePost = resolve; });
+    const showTimes = vi.fn();
+    const binding = {
+      chartId,
+      ctx: {
+        routes: {
+          fetch: vi.fn(() => postPromise),
+        },
+      } as unknown as ModuleContext,
+      document: doc,
+      view: {
+        showTimes,
+        centerOn: vi.fn(() => true),
+        setScale: vi.fn(),
+        isAwayFromLatest: () => false,
+      },
+      disposed: false,
+      backfilling: false,
+      backfillToken: 0,
+      navigating: false,
+      flushQueued: 0,
+      flushFeed: vi.fn(),
+      updateAwayFromLatest: vi.fn(),
+    };
+
+    const navPromise = ChartBinding.prototype.navigateTo.call(binding, {
+      op: "goto_range",
+      from: 2_000,
+      to: 8_000,
+    });
+
+    // While navigateTo is in flight, the backfill lock and history loading pill are active.
+    expect(binding.backfilling).toBe(true);
+    expect(binding.navigating).toBe(true);
+    expect(binding.backfillToken).toBe(1);
+    expect(store.getState().charts[chartId].dataLoading).toBe("history");
+
+    // Emitting a stream replace and resolving the HTTP backfill completes navigation and releases locks.
+    feed.takeBars({
+      type: "bars",
+      op: "replace",
+      replay: false,
+      hasMoreBefore: false,
+      priceFormat: { precision: 2, minMove: 0.01 },
+      time: [2_000, 5_000, 8_000, 10_000],
+      closeTime: [3_000, 6_000, 9_000, 11_000],
+      open: [1, 2, 3, 4],
+      high: [2, 3, 4, 5],
+      low: [1, 2, 3, 4],
+      close: [1.5, 2.5, 3.5, 4.5],
+      volume: [1, 1, 1, 1],
+    });
+    resolvePost({
+      ok: true,
+      json: async () => ({ loaded: 3, reachedStart: true, limitReached: false, clampedReason: null }),
+    });
+
+    const outcome = await navPromise;
+    expect(outcome).toEqual({ backfilling: false, clampedReason: null });
+    expect(binding.backfilling).toBe(false);
+    expect(binding.navigating).toBe(false);
+    expect(store.getState().charts[chartId].dataLoading).toBeNull();
+    expect(showTimes).toHaveBeenCalledWith(2_000, 8_000);
+    store.setState({ charts: {} });
+  });
+
+  it("in-window navigateTo supersedes an in-flight navigateTo without deadlock or viewport hijack, and holds lock during flushFeed", async () => {
+    const chartId = "c-nav-supersede";
+    const feed = new ChartFeed();
+    feed.takeBars({
+      type: "bars",
+      op: "replace",
+      replay: false,
+      hasMoreBefore: true,
+      priceFormat: { precision: 2, minMove: 0.01 },
+      time: [10_000, 11_000, 12_000],
+      closeTime: [11_000, 12_000, 13_000],
+      open: [1, 2, 3],
+      high: [2, 3, 4],
+      low: [1, 2, 3],
+      close: [1.5, 2.5, 3.5],
+      volume: [1, 1, 1],
+    });
+    const doc = {
+      id: chartId,
+      series: { seriesId: "s-nav", timeframe: "1m", instrumentId: "btc" },
+    } as unknown as ChartDocument;
+    store.setState({
+      charts: {
+        [chartId]: {
+          chart: { chartId, revision: 1, drawingGroup: "g", canUndo: false, canRedo: false, document: doc } as ChartState,
+          feed,
+          dataLoading: null,
+        } as unknown as ChartEntry,
+      },
+    });
+
+    let resolveStale!: (res: unknown) => void;
+    const stalePromise = new Promise(resolve => { resolveStale = resolve; });
+    const showTimes = vi.fn();
+    const centerOn = vi.fn(() => true);
+    let backfillingDuringFlush: boolean | null = null;
+    const binding = {
+      chartId,
+      ctx: { routes: { fetch: vi.fn(() => stalePromise) } } as unknown as ModuleContext,
+      document: doc,
+      view: {
+        showTimes,
+        centerOn,
+        setScale: vi.fn(),
+        isAwayFromLatest: () => false,
+      },
+      disposed: false,
+      backfilling: false,
+      backfillToken: 0,
+      navigating: false,
+      flushQueued: 0,
+      flushFeed: vi.fn(() => { backfillingDuringFlush = binding.backfilling; }),
+      updateAwayFromLatest: vi.fn(),
+    };
+
+    // 1) Start an async navigation needing backfill, then immediately supersede with an in-window goto_time.
+    const staleNav = ChartBinding.prototype.navigateTo.call(binding, { op: "goto_range", from: 2_000, to: 8_000 });
+    expect(binding.navigating).toBe(true);
+    expect(binding.backfilling).toBe(true);
+
+    const fastOutcome = await ChartBinding.prototype.navigateTo.call(binding, { op: "goto_time", at: 11_000 });
+    expect(fastOutcome).toEqual({ backfilling: false, clampedReason: null });
+    expect(binding.navigating).toBe(false);
+    expect(binding.backfilling).toBe(false);
+    expect(store.getState().charts[chartId].dataLoading).toBeNull();
+    expect(centerOn).toHaveBeenCalledWith(11_000);
+
+    // Resolving the stale navigation must NOT hijack the viewport or touch lock/loading state.
+    resolveStale({ ok: true, json: async () => ({ loaded: 3, reachedStart: true, limitReached: false, clampedReason: null }) });
+    await staleNav;
+    expect(showTimes).not.toHaveBeenCalled();
+
+    // 2) Normal backfill navigation holds backfilling=true across flushFeed().
+    binding.ctx = {
+      routes: {
+        fetch: vi.fn(async () => {
+          binding.flushQueued = 1;
+          feed.takeBars({
+            type: "bars",
+            op: "replace",
+            replay: false,
+            hasMoreBefore: false,
+            priceFormat: { precision: 2, minMove: 0.01 },
+            time: [2_000, 5_000, 8_000, 10_000],
+            closeTime: [3_000, 6_000, 9_000, 11_000],
+            open: [1, 2, 3, 4],
+            high: [2, 3, 4, 5],
+            low: [1, 2, 3, 4],
+            close: [1.5, 2.5, 3.5, 4.5],
+            volume: [1, 1, 1, 1],
+          });
+          return { ok: true, json: async () => ({ loaded: 3, reachedStart: true, limitReached: false, clampedReason: null }) };
+        }),
+      },
+    } as unknown as ModuleContext;
+    const prevCancel = globalThis.cancelAnimationFrame;
+    globalThis.cancelAnimationFrame = vi.fn();
+    try {
+      await ChartBinding.prototype.navigateTo.call(binding, { op: "goto_range", from: 2_000, to: 8_000 });
+    } finally {
+      globalThis.cancelAnimationFrame = prevCancel;
+    }
+    expect(backfillingDuringFlush).toBe(true);
+    expect(binding.backfilling).toBe(false);
+    expect(binding.navigating).toBe(false);
+
+    // 3) Switching series mid-navigateTo immediately unlocks navigating/backfilling so the new series is never deadlocked.
+    let resolveSwitchStale!: (res: unknown) => void;
+    const switchStalePromise = new Promise(resolve => { resolveSwitchStale = resolve; });
+    feed.hasMoreBefore = true;
+    binding.ctx = { routes: { fetch: vi.fn(() => switchStalePromise) } } as unknown as ModuleContext;
+    const switchedNav = ChartBinding.prototype.navigateTo.call(binding, { op: "goto_range", from: 500, to: 1_000 });
+    expect(binding.navigating).toBe(true);
+    expect(binding.backfilling).toBe(true);
+
+    const nextDoc = {
+      id: chartId,
+      instrument: { instrumentId: "eth", calendarId: "24_7" },
+      series: { seriesId: "s-eth", timeframe: "1m", instrumentId: "eth" },
+      chartType: "candles",
+      indicators: [],
+      panes: [],
+      drawings: {},
+      display: {},
+    } as unknown as ChartDocument;
+    const docBinding = Object.assign(binding, {
+      view: null,
+      research: { load: vi.fn() },
+      calendar: { seriesId: "", resetForSeries: vi.fn(), loadForDocument: vi.fn() },
+      avwapPrefixes: new Map(),
+      avwapInflight: new Set(),
+      clearSelectionIfHidden: vi.fn(),
+      onLabelHover: vi.fn(),
+      barsInstrument: "btc",
+      barsTimeframe: "1m",
+      partialSeriesId: "",
+      keepCenterAt: null,
+    });
+    (ChartBinding.prototype as unknown as { documentChanged: (c: ChartState) => void }).documentChanged.call(
+      docBinding,
+      { chartId, revision: 2, drawingGroup: "g", canUndo: false, canRedo: false, document: nextDoc } as ChartState,
+    );
+    expect(binding.navigating).toBe(false);
+    expect(binding.backfilling).toBe(false);
+    expect(store.getState().charts[chartId].dataLoading).toBeNull();
+
+    resolveSwitchStale({ ok: true, json: async () => ({ loaded: 1, reachedStart: true, limitReached: false, clampedReason: null }) });
+    await switchedNav;
+    expect(binding.navigating).toBe(false);
+    expect(binding.backfilling).toBe(false);
+    store.setState({ charts: {} });
+  });
 });

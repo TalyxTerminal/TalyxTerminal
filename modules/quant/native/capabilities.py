@@ -48,6 +48,7 @@ US_VENUES: frozenset[str] = frozenset({"XNYS", "XNAS", "ARCX", "BATS", "IEXG", "
 TW_VENUES: frozenset[str] = frozenset({"XTAI", "ROCO", "TWSE", "TPEX", "TW"})
 
 EQUITY_ASSET_CLASSES: frozenset[str] = frozenset({"equity", "stock", "etf", "fund"})
+FUNDAMENTALS_INELIGIBLE_CLASSES: frozenset[str] = frozenset({"fund", "etf", "fixed_income", "bond", "warrant", "commodity"})
 INDEX_RATE_CLASSES: frozenset[str] = frozenset({"index", "rate", "rates"})
 FX_METAL_CLASSES: frozenset[str] = frozenset({"fx", "forex", "metal", "precious_metal"})
 CRYPTO_VENUES: frozenset[str] = frozenset({
@@ -756,6 +757,17 @@ _EXCHANGE_KEYS_BY_MARKET: dict[str, set[str]] = {
     "FX": {"leverage", "liquidation", "maintenancePct"},
     "MT5_CFD": {"leverage", "liquidation", "maintenancePct"},
 }
+
+
+def has_fundamentals_eligible(inst_caps: Iterable[AssetCapability]) -> bool | None:
+    """Return whether a classified universe contains any corporate equity eligible for financial-statement fundamentals."""
+    caps = list(inst_caps)
+    if not caps:
+        return None
+    return any(
+        c.market in ("CN", "US", "HK", "TW") and c.asset_class not in FUNDAMENTALS_INELIGIBLE_CLASSES
+        for c in caps
+    )
 
 
 def allowed_run_keys_for_markets(markets: Iterable[str]) -> dict[str, set[str]]:

@@ -221,7 +221,7 @@ export function clearStaleUniverseFields(
   if (existingDerived && nextCaps && !nextCaps.derivatives?.derivedValue) {
     out.derivedSeries = null;
   }
-  if (!isEquityUniverse(next, nextCaps?.markets)) {
+  if (!isEquityUniverse(next, nextCaps?.markets, { hasFundamentalsEligible: nextCaps?.hasFundamentalsEligible })) {
     if ("filingDateMode" in prevRec || "filingDateMode" in out) {
       out.filingDateMode = null;
     }

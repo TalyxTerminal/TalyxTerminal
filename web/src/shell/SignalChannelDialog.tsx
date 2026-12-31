@@ -10,6 +10,7 @@ import {
   buildWebhookExample,
   createInitialFormState,
   defaultHeaderForAuth,
+  defaultWebhookExampleFormat,
   DEFAULT_HEADER_NAME,
   DEFAULT_HMAC_HEADER_NAME,
   DEFAULT_SECRET_FIELD,
@@ -46,7 +47,7 @@ export interface RevealedSecret {
   rotated: boolean;
 }
 
-/** Shared Windows PowerShell / Python / cURL request snippet tabs for inbound webhooks. */
+/** Shared PowerShell / Python / cURL request snippet tabs for inbound webhooks (defaults to cURL on macOS). */
 export function WebhookExampleTabs({
   webhookUrl,
   authMode,
@@ -62,7 +63,7 @@ export function WebhookExampleTabs({
   secret: string;
   codeDataAttr?: string;
 }) {
-  const [format, setFormat] = useState<WebhookExampleFormat>("powershell");
+  const [format, setFormat] = useState<WebhookExampleFormat>(() => defaultWebhookExampleFormat());
   const [copied, setCopied] = useState(false);
   const timerRef = useRef<number | null>(null);
   const liveRef = useRef(true);

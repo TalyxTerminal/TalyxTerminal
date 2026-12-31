@@ -6,9 +6,9 @@ import { t } from "../i18n";
 import type { DataSettings, FilingDateMode, RawFinancialSpec } from "../objects";
 import { TxParamRow } from "../ui";
 import { PropertyInput, PropertySelect } from "./PropertyField";
-import { isEquityUniverse } from "./universeMarkets";
+import { isEquityUniverse, isPriceAdjustableUniverse } from "./universeMarkets";
 
-export { isEquityUniverse };
+export { isEquityUniverse, isPriceAdjustableUniverse };
 
 const RAW_ALIAS_RE = /^[A-Za-z_][A-Za-z0-9_]{0,63}$/;
 const MAX_RAW_FINANCIALS = 20;
@@ -185,7 +185,7 @@ export function FundamentalsControls({
       return;
     }
     if (!metric) {
-      setRawError(t("Enter a Market raw financial metric name."));
+      setRawError(t("Enter a financial metric name."));
       return;
     }
     if (rawList.some(item => item.alias === alias)) {

@@ -508,49 +508,50 @@ def test_comparison_no_future_leak_and_vrvp_view_clamped_and_replay_backfill(tmp
         ]
         s_btc = await _wait_session(market, BTC["instrumentId"], "5m")
         s_eth = await _wait_session(market, ETH["instrumentId"], "5m")
-        _push_replace(s_btc, rows_btc, has_more_before=True)
-        _push_replace(s_eth, rows_eth)
-        await reader.until(lambda item: item["type"] == "comparison" and item["comparisonId"] == "cmp1")
+        try:
+            _push_replace(s_btc, rows_btc, has_more_before=True)
+            _push_replace(s_eth, rows_eth)
+            await reader.until(lambda item: item["type"] == "comparison" and item["comparisonId"] == "cmp1")
 
-        # Set a future visible range before entering replay (simulates VRVP first-frame future viewport).
-        flow = app.flow("w1", cid)
-        flow.set_view({"left": rows_btc[0]["time"], "right": rows_btc[-1]["time"]})
+            # Set a future visible range before entering replay (simulates VRVP first-frame future viewport).
+            flow = app.flow("w1", cid)
+            flow.set_view({"left": rows_btc[0]["time"], "right": rows_btc[-1]["time"]})
 
-        await app.start_replay("w1", ReplayStart(chartId=cid, at=rows_btc[2]["time"]))
-        cmp_rep = await reader.until(
-            lambda item: item["type"] == "comparison" and item["comparisonId"] == "cmp1" and len(item["time"]) == 3
-        )
-        # At 5m bar #2 (inside [start, start+30m)), ETH's unclosed 30m bar (8888) MUST NOT leak; must show prior closed bar 50.5!
-        assert cmp_rep["value"] == [50.5, 50.5, 50.5]
+            await app.start_replay("w1", ReplayStart(chartId=cid, at=rows_btc[2]["time"]))
+            cmp_rep = await reader.until(
+                lambda item: item["type"] == "comparison" and item["comparisonId"] == "cmp1" and len(item["time"]) == 3
+            )
+            # At 5m bar #2 (inside [start, start+30m)), ETH's unclosed 30m bar (8888) MUST NOT leak; must show prior closed bar 50.5!
+            assert cmp_rep["value"] == [50.5, 50.5, 50.5]
 
-        # IndicatorBinding._effective_view clamps right bound to replay's last revealed bar.
-        from modules.chart.backend.flows import IndicatorBinding
-        dummy_binding = IndicatorBinding(flow, "vrvp", {"source": "builtin", "id": "vrvp"}, {}, replay=True)
-        clamped = dummy_binding._effective_view(flow.replay.feed)
-        assert clamped["right"] == rows_btc[2]["time"]
+            # IndicatorBinding._effective_view clamps right bound to replay's last revealed bar.
+            from modules.chart.backend.flows import IndicatorBinding
+            dummy_binding = IndicatorBinding(flow, "vrvp", {"source": "builtin", "id": "vrvp"}, {}, replay=True)
+            clamped = dummy_binding._effective_view(flow.replay.feed)
+            assert clamped["right"] == rows_btc[2]["time"]
 
-        # Backfill during replay prepends older bars into ReplayFeed without exiting replay!
-        older_btc = _synthetic_bars(4, 300_000, start - 4 * 300_000, base_price=90.0)
-        market.histories[BTC["instrumentId"]] = older_btc + rows_btc
-        backfill_task = asyncio.create_task(app.backfill("w1", Backfill(chartId=cid, bars=4)))
-        # Switching to private extended feed opens a new Market session: feed it the current window.
-        for _ in range(200):
-            ext_sessions = [
-                s for s in market.sessions
-                if not s.closed and s is not s_btc and s.params["instrument"]["instrumentId"] == BTC["instrumentId"]
-            ]
-            if ext_sessions:
-                _push_replace(ext_sessions[-1], rows_btc, has_more_before=True)
-                break
-            await asyncio.sleep(0.01)
-        res = await backfill_task
-        assert res["loaded"] == 4
-        assert flow.replay is not None
-        assert len(flow.replay.raw.columns["time"]) == 7
-        assert flow.replay.raw.columns["time"][0] == older_btc[0]["time"]
-        assert flow.replay.raw.columns["time"][-1] == rows_btc[2]["time"]
-
-        await app.close()
+            # Backfill during replay prepends older bars into ReplayFeed without exiting replay!
+            older_btc = _synthetic_bars(4, 300_000, start - 4 * 300_000, base_price=90.0)
+            market.histories[BTC["instrumentId"]] = older_btc + rows_btc
+            backfill_task = asyncio.create_task(app.backfill("w1", Backfill(chartId=cid, bars=4)))
+            # Switching to private extended feed opens a new Market session: feed it the current window.
+            for _ in range(200):
+                ext_sessions = [
+                    s for s in market.sessions
+                    if not s.closed and s is not s_btc and s.params["instrument"]["instrumentId"] == BTC["instrumentId"]
+                ]
+                if ext_sessions:
+                    _push_replace(ext_sessions[-1], rows_btc, has_more_before=True)
+                    break
+                await asyncio.sleep(0.01)
+            res = await backfill_task
+            assert res["loaded"] == 4
+            assert flow.replay is not None
+            assert len(flow.replay.raw.columns["time"]) == 7
+            assert flow.replay.raw.columns["time"][0] == older_btc[0]["time"]
+            assert flow.replay.raw.columns["time"][-1] == rows_btc[2]["time"]
+        finally:
+            await app.close()
 
     asyncio.run(main())
 

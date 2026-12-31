@@ -222,7 +222,12 @@ class NotificationService:
     def _channels(self):
         result = []
         for row in self.db.execute("SELECT * FROM channels ORDER BY name,id"):
-            raw_secret = self.secrets.read_optional(row["secret_ref"])
+            try:
+                raw_secret = self.secrets.read_optional(row["secret_ref"])
+            except ContractError as exc:
+                if exc.code != "secret_store_failed":
+                    raise
+                raw_secret = None
             configured = raw_secret is not None
             configured_credentials: list[str] = []
             if raw_secret is not None:
@@ -356,7 +361,13 @@ class NotificationService:
         channels = []
         for channel_id in ids:
             channel = self.db.execute("SELECT * FROM channels WHERE id=?", (channel_id,)).fetchone()
-            if channel is None or not channel["enabled"] or not self.secrets.exists(channel["secret_ref"]):
+            try:
+                has_secret = channel is not None and self.secrets.exists(channel["secret_ref"])
+            except ContractError as exc:
+                if exc.code != "secret_store_failed":
+                    raise
+                has_secret = False
+            if channel is None or not channel["enabled"] or not has_secret:
                 raise ContractError(
                     "unavailable",
                     t("A selected notification channel is unavailable"),

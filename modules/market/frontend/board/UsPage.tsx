@@ -24,6 +24,8 @@ interface UsOverviewPayload {
   mapGroups: MapGroup[];
   movers: { gainers: BoardInstrument[]; losers: BoardInstrument[]; active: BoardInstrument[] };
   earnings?: BoardEventRow[];
+  earningsState?: "ready" | "loading" | "error";
+  turnoverAvailable?: boolean;
   availableLists?: AvailableListItem[];
 }
 
@@ -108,6 +110,11 @@ export function UsPage({ keys, go, start, refreshNonce = 0, onSelectScreen, onSe
   const hasLeftData = benchmarks.length > 0 || breadth.total > 0;
   const leftErr = !hasLeftData ? (loadErr || errorsMap.us_breadth || null) : null;
   const mapErr = mapGroups.length === 0 ? (errorsMap.us_top || null) : null;
+  const earningsErr = errorsMap.nasdaq_earnings
+    || Object.entries(errorsMap).find(([k]) => k.startsWith("nasdaq_earnings:"))?.[1]
+    || null;
+  const earningsState = data?.earningsState ?? (loading ? "loading" : earningsErr ? "error" : "ready");
+  const turnoverAvailable = data?.turnoverAvailable ?? true;
   const head: [string, boolean?][] = [[t("Ticker")], [t("Last"), true], [t("Chg %"), true], [t("Turnover"), true]];
 
   const saveBenchmarks = async (items: BoardInstrument[]) => {
@@ -141,7 +148,9 @@ export function UsPage({ keys, go, start, refreshNonce = 0, onSelectScreen, onSe
         <TxButton size="sm" variant="quiet" onClick={() => load(true)}><span>{t("Retry")}</span></TxButton>
       </div>}
       <LeftColumn bench={benchmarks} chartH={140} current={current} onCurrent={setCurrent}
-        breadthTotal={breadth.total} onSaveBenchmarks={saveBenchmarks} loading={loading}
+        breadthTotal={breadth.total} breadthScope={breadth.scope}
+        breadthSampleSize={breadth.sampleSize} breadthDegradedReason={breadth.degradedReason || errorsMap.us_top}
+        onSaveBenchmarks={saveBenchmarks} loading={loading}
         detail={picked && <Detail place="inplace" r={picked} w={384} onClose={() => setPicked(null)} />}
         top={<>
           <span>{t("declining")} <span className="mkb-num mkb-down">{num(breadth.down, 0)}</span></span>
@@ -150,7 +159,10 @@ export function UsPage({ keys, go, start, refreshNonce = 0, onSelectScreen, onSe
         </>}
         dist={breadth.buckets.length ? { buckets: breadth.buckets, edges: breadth.edges } : undefined}>
         <div className="mkb-line" data-foot="">
-          <span title={t("Total session turnover across tracked US breadth stocks")}>{t("Turnover (tracked)")} <span className="mkb-num">{breadth.turnover != null && breadth.turnover > 0 ? `$${compact(breadth.turnover)}` : "—"}</span></span>
+          <span title={breadth.degradedReason || t("Total session turnover across tracked US breadth stocks")}>
+            {breadth.scope === "sample" ? t("Sample turnover") : t("Turnover (tracked)")}{" "}
+            <span className="mkb-num">{breadth.turnover != null && breadth.turnover > 0 ? `$${compact(breadth.turnover)}` : "—"}</span>
+          </span>
         </div>
       </LeftColumn>
     </section>
@@ -173,7 +185,16 @@ export function UsPage({ keys, go, start, refreshNonce = 0, onSelectScreen, onSe
       </div>
       <div className="mkb-slot-body">
         {earnings.length === 0 ? (
-          <div style={{ padding: "8px 16px" }}><span className="mkb-asof">{loading ? t("Loading…") : t("No upcoming earnings cached")}</span></div>
+          earningsState === "loading" ? (
+            <div style={{ padding: "8px 16px" }}><span className="mkb-asof">{t("Loading earnings calendar…")}</span></div>
+          ) : earningsState === "error" || earningsErr ? (
+            <div className="mkb-err-bar">
+              <span title={earningsErr || t("Earnings calendar unavailable")}>{earningsErr || t("Earnings calendar unavailable")}</span>
+              <TxButton size="sm" variant="quiet" onClick={() => load(true)}><span>{t("Retry")}</span></TxButton>
+            </div>
+          ) : (
+            <div style={{ padding: "8px 16px" }}><span className="mkb-asof">{t("No upcoming earnings scheduled")}</span></div>
+          )
         ) : (
           <TxTable className="mkb-side mkb-fix">
             <thead><tr><TxTh>{t("Ticker")}</TxTh><TxTh>{t("Date")}</TxTh><TxTh numeric>{t("EPS")}</TxTh></tr></thead>
@@ -194,7 +215,10 @@ export function UsPage({ keys, go, start, refreshNonce = 0, onSelectScreen, onSe
       </div>
       <div className="mkb-rule" />
       <ListBlock cls="mkb-fix" loading={loading} picked={picked?.code ?? null}
-        onPick={r => pickInst({ code: r.code || r.name, name: r.name, instrumentId: r.instrumentId, pct: r.pct })}
+        onPick={r => {
+          if (!r.code && !r.instrumentId) return;
+          pickInst({ code: r.code || r.name, name: r.name, instrumentId: r.instrumentId, pct: r.pct });
+        }}
         menuOpen={start.listsMenu}
         availableLists={data?.availableLists}
         rowBuilder={toRow}
@@ -212,7 +236,13 @@ export function UsPage({ keys, go, start, refreshNonce = 0, onSelectScreen, onSe
             tabs: [
               { label: t("Gainers"), head, rows: (data?.movers.gainers ?? []).slice(0, 7).map(toRow), more: () => { if (onSelectScreen) onSelectScreen("preset:us_gainers"); else go({ area: "screener" }); } },
               { label: t("Losers"), head, rows: (data?.movers.losers ?? []).slice(0, 7).map(toRow), more: () => { if (onSelectScreen) onSelectScreen("preset:us_losers"); else go({ area: "screener" }); } },
-              { label: t("Most active"), head, rows: (data?.movers.active ?? []).slice(0, 7).map(toRow), more: () => { if (onSelectScreen) onSelectScreen("preset:us_active"); else go({ area: "screener" }); } },
+              {
+                label: t("Most active"),
+                head,
+                rows: turnoverAvailable ? (data?.movers.active ?? []).slice(0, 7).map(toRow) : [],
+                emptyText: turnoverAvailable ? undefined : t("Turnover unavailable for fallback quotes"),
+                more: () => { if (onSelectScreen) onSelectScreen("preset:us_active"); else go({ area: "screener" }); },
+              },
             ],
           },
         ]} />

@@ -8,7 +8,7 @@ import {
   Component, cloneElement, createContext, forwardRef, Fragment, isValidElement, useCallback, useContext, useEffect, useId,
   useMemo, useRef, useState,
   type ButtonHTMLAttributes, type FocusEventHandler, type HTMLAttributes, type InputHTMLAttributes, type KeyboardEvent,
-  type KeyboardEventHandler, type PointerEventHandler, type ReactElement, type ReactNode, type Ref, type SelectHTMLAttributes,
+  type KeyboardEventHandler, type PointerEventHandler, type ReactElement, type ReactNode, type Ref,
   type TableHTMLAttributes, type TdHTMLAttributes, type ThHTMLAttributes, type TextareaHTMLAttributes, type CSSProperties,
 } from "react";
 import { createPortal } from "react-dom";
@@ -27,6 +27,7 @@ import {
   useOverlayContainer, usePanelOverlayContainer, useModalContainer,
 } from "./overlay";
 import { useDialogFocus } from "./focus";
+import { isNestedOverlayOpen } from "./overlayGuard";
 import { tokenValue } from "./theme";
 import { hexOpacity, withHexOpacity } from "./colorValue";
 import { lookupFaultTarget, ModuleContextProvider, type FaultReporter } from "../moduleContext";
@@ -35,12 +36,18 @@ const t = translator("platform");
 
 type Tone = "off" | "busy" | "done" | "review" | "failed";
 
-function join(...values: (string | undefined | false)[]): string {
+export function join(...values: (string | undefined | false)[]): string {
   return values.filter(Boolean).join(" ");
 }
 
-function usePortalTarget(): HTMLElement | undefined {
+export function usePortalTarget(): HTMLElement | undefined {
   return useOverlayContainer() ?? undefined;
+}
+
+/** True when a nested portalled menu/select is open in the same overlay root (prevents parent Popover/Dialog/Sheet
+    from consuming an immediate Escape during Radix DismissableLayer's post-commit registration window). */
+function hasOpenNestedMenu(container: HTMLElement | undefined, exclude?: Element | null): boolean {
+  return isNestedOverlayOpen(container, exclude);
 }
 
 const SCROLLABLE_OVERFLOW = new Set(["auto", "scroll", "overlay"]);
@@ -75,7 +82,7 @@ function canPopupScrollInDirection(container: HTMLElement, target: EventTarget |
 /** Allow scrollable portalled popovers/menus to scroll natively while a modal TxDialog/TxSheet is open.
     Radix Dialog scopes react-remove-scroll to DialogContent only, cancelling wheel/touchmove on portalled siblings
     at document unless propagation stops here when the popup itself can scroll in that direction. */
-function usePopupScrollInsideModal<T extends HTMLElement>(externalRef?: { current: T | null }) {
+export function usePopupScrollInsideModal<T extends HTMLElement>(externalRef?: { current: T | null }) {
   const cleanupRef = useRef<(() => void) | null>(null);
   return useCallback((node: T | null) => {
     cleanupRef.current?.();
@@ -178,12 +185,6 @@ export const TxTextarea = forwardRef<HTMLTextAreaElement, TextareaHTMLAttributes
   { className, ...rest }, ref,
 ) {
   return <textarea ref={ref} className={join("tx-input", "tx-textarea", className)} {...rest} />;
-});
-
-export const TxSelect = forwardRef<HTMLSelectElement, SelectHTMLAttributes<HTMLSelectElement>>(function TxSelect(
-  { className, children, ...rest }, ref,
-) {
-  return <select ref={ref} className={join("tx-select", className)} {...rest}>{children}</select>;
 });
 
 /** Number of decimal places implied by a slider step (handles both decimal and scientific notation). */
@@ -323,7 +324,7 @@ export interface TxColorInputProps {
 const colorPalette = Array.from({ length: 16 }, (_, index) => tokenValue(`--tx-user-palette-${index + 1}`).toUpperCase());
 /** The gap between a trigger and what it opens, read once: a menu or tip read it on every render, which made the browser work out the styles of the whole page mid-render. */
 let gap: number | undefined;
-const floatGap = () => gap ??= parseFloat(tokenValue("--tx-space-1-half"));
+export const floatGap = () => gap ??= parseFloat(tokenValue("--tx-space-1-half"));
 export function TxColorInput({ value, onValueChange, "aria-label": label, disabled, size = "sm", className }: TxColorInputProps) {
   const container = usePortalTarget();
   const content = useRef<HTMLDivElement>(null);
@@ -386,6 +387,7 @@ export function TxPopover({ open, onOpenChange, trigger, anchor, children, label
     {anchor ? <PopoverPrimitive.Anchor virtualRef={{ current: anchor }} /> : <PopoverPrimitive.Trigger asChild>{trigger}</PopoverPrimitive.Trigger>}
     <PopoverPrimitive.Portal container={container}><PopoverPrimitive.Content {...focusProps} ref={contentRef} className={join("tx-root tx-popover tx-glass", className)}
       aria-label={label} data-size={size} data-flush={flush ? "" : undefined} side={side} align={align} sideOffset={4} collisionPadding={8} tabIndex={-1}
+      onEscapeKeyDown={event => { if (hasOpenNestedMenu(container, focusRef.current)) event.preventDefault(); }}
       onCloseAutoFocus={event => { if (anchor) { event.preventDefault(); anchor.focus(); } else focusProps.onCloseAutoFocus?.(event); }}>{children}</PopoverPrimitive.Content></PopoverPrimitive.Portal>
   </PopoverPrimitive.Root>;
 }
@@ -656,7 +658,7 @@ export interface TxMenuItem {
 }
 
 /** The enabled rows of an open menu, in order. */
-function menuRows(menu: HTMLElement | null): HTMLElement[] {
+export function menuRows(menu: HTMLElement | null): HTMLElement[] {
   return menu ? Array.from(menu.querySelectorAll<HTMLElement>("[role^=menuitem]:not([data-disabled])")) : [];
 }
 
@@ -666,7 +668,7 @@ function menuRows(menu: HTMLElement | null): HTMLElement[] {
     row. Handling the keys here (and preventing Radix's handler) gives the same
     behaviour in both trees; selection, typeahead and dismissal stay with Radix.
     `index` is the focused row, or -1 when the menu itself has focus. */
-function moveMenuFocus(event: KeyboardEvent<HTMLElement>, index: number): void {
+export function moveMenuFocus(event: KeyboardEvent<HTMLElement>, index: number): void {
   const rows = menuRows(event.currentTarget.closest<HTMLElement>("[role=menu]"));
   if (!rows.length) return;
   const last = rows.length - 1;
@@ -679,6 +681,7 @@ function moveMenuFocus(event: KeyboardEvent<HTMLElement>, index: number): void {
   if (target === undefined) return;
   event.preventDefault();
   rows[target].focus({ preventScroll: true });
+  rows[target].scrollIntoView({ block: "nearest" });
 }
 
 function MenuItemContent({ item }: { item: TxMenuItem }) {
@@ -690,7 +693,7 @@ function MenuItemContent({ item }: { item: TxMenuItem }) {
 /** While a menu is open, a press anywhere outside it only closes it, as a Radix modal menu's does, without Radix's document-wide changes (pointer events
     off on the body, scrolling locked, the page hidden from assistive technology), each of which restyles the whole page as a menu opens and again as it
     closes. The press lands on this layer under the menu; it stays until that pointer is released, so the release and its click land on it too. */
-function MenuCatcher({ open, container }: { open: boolean; container?: HTMLElement }) {
+export function MenuCatcher({ open, container }: { open: boolean; container?: HTMLElement }) {
   const [held, setHeld] = useState(false);
   const target = container ?? globalThis.document?.body;
   if ((!open && !held) || !target) return null;
@@ -1126,6 +1129,7 @@ export function TxDialog({ open, onOpenChange, title, tabs, children, footer, la
           from assistive technology and role queries. */}
       <DialogPrimitive.Content {...focus} className={join("tx-root tx-dialog tx-glass", className)} style={frameStyle} data-size={size}
         data-draggable={draggable ? "" : undefined} data-dragging={dragging ? "" : undefined}
+        onEscapeKeyDown={event => { if (hasOpenNestedMenu(container, focus.ref.current)) event.preventDefault(); }}
         aria-label={title || label} aria-describedby={undefined}>
         <TxOverlayProvider container={container ?? null}>
           <TxDialogSurface title={<DialogPrimitive.Title>{title}</DialogPrimitive.Title>}
@@ -1183,6 +1187,7 @@ export function TxSheet({ open, onOpenChange, title, actions, tabs, footer, chil
           data-scope="panel"
           aria-label={title || label}
           aria-describedby={undefined}
+          onEscapeKeyDown={event => { if (hasOpenNestedMenu(overlayContainer ?? undefined)) event.preventDefault(); }}
           onPointerDownOutside={event => event.preventDefault()}
           onInteractOutside={event => event.preventDefault()}
         >
@@ -1200,7 +1205,9 @@ export function TxSheet({ open, onOpenChange, title, actions, tabs, footer, chil
     {ready && <DialogPrimitive.Portal container={container}>
       <DialogPrimitive.Overlay className="tx-sheet-overlay" />
       {/* As TxDialog: popups opened in the sheet go into its layer. */}
-      <DialogPrimitive.Content {...focus} className={join("tx-root tx-sheet tx-glass", className)} style={style} aria-label={title || label} aria-describedby={undefined}>
+      <DialogPrimitive.Content {...focus} className={join("tx-root tx-sheet tx-glass", className)} style={style}
+        onEscapeKeyDown={event => { if (hasOpenNestedMenu(container, focus.ref.current)) event.preventDefault(); }}
+        aria-label={title || label} aria-describedby={undefined}>
         <TxOverlayProvider container={container ?? null}>
           <TxSheetSurface title={<DialogPrimitive.Title>{title}</DialogPrimitive.Title>} actions={actions}
             close={<DialogPrimitive.Close asChild><TxIconButton label={t("Close {label}", { label })} icon="close" /></DialogPrimitive.Close>}

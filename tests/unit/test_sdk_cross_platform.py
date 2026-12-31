@@ -84,6 +84,7 @@ def test_job_posix_own_process_group_terminate_and_close(monkeypatch):
     monkeypatch.setattr(jobs.sys, "platform", "darwin")
     monkeypatch.setattr(jobs.os, "killpg", fake_killpg, raising=False)
     monkeypatch.setattr(jobs.signal, "SIGKILL", 9, raising=False)
+    monkeypatch.setattr(jobs, "_posix_pid_exists", lambda pid: pid in live_groups.get(pid, set()))
 
     class _FakeProc:
         def __init__(self, pid: int, alive: bool = True):
@@ -156,6 +157,69 @@ def test_job_posix_own_process_group_terminate_and_close(monkeypatch):
     j4 = jobs.Job(p4, own_process_group=True)
     j4.terminate()
     assert p4.killed == 1
+
+    # 6. PID-reuse window guard: if a reaped leader's PID has already been recycled by an unrelated process
+    # BEFORE alive() was ever called, Job detects _posix_pid_exists(pid) == True, latches gone, and refuses killpg.
+    killpg_calls.clear()
+    live_groups[4500] = {4500}  # recycled unrelated process now owns PID 4500 and pgid 4500
+    p5 = _FakeProc(4500, alive=False)
+    j5 = jobs.Job(p5, own_process_group=True)
+    assert j5.alive() is False
+    j5.terminate()
+    j5.close()
+    assert killpg_calls == []
+
+
+def test_module_process_terminates_child_jobs_on_host_disconnect_and_wire_tune_tolerates_oserror(monkeypatch):
+    from talyx_sdk import wire
+
+    terminated: list[str] = []
+
+    class _DummyJob:
+        def __init__(self, label: str):
+            self.label = label
+
+        def terminate(self):
+            terminated.append(self.label)
+
+    mod = Module("sample")
+    writer = SimpleNamespace(write=lambda _b: None, is_closing=lambda: False, close=lambda: None)
+
+    global_called: list[bool] = []
+    monkeypatch.setattr(sdk_process.jobs, "terminate_all_jobs", lambda: global_called.append(True))
+
+    exit_codes: list[int] = []
+
+    class _StopExit(BaseException):
+        pass
+
+    def fake_exit(code: int):
+        exit_codes.append(code)
+        raise _StopExit()
+
+    monkeypatch.setattr(sdk_process.os, "_exit", fake_exit)
+
+    async def scenario():
+        reader = asyncio.StreamReader()
+        reader.feed_eof()
+        proc = sdk_process.ModuleProcess(mod, reader=reader, writer=writer)
+        act = proc.ctx.activity("ws-1", "bg work")
+        act.jobs.append(_DummyJob("activity-job"))
+        with pytest.raises(_StopExit):
+            await proc.serve()
+
+    asyncio.run(scenario())
+    assert exit_codes == [0]
+    assert terminated == ["activity-job"]
+    assert global_called == [True]
+
+    # wire.tune() suppresses OSError (e.g. macOS kern.ipc.maxsockbuf ENOBUFS)
+    class _FailingSock:
+        def setsockopt(self, *_args):
+            raise OSError("ENOBUFS")
+
+    fake_writer = SimpleNamespace(get_extra_info=lambda name: _FailingSock() if name == "socket" else None)
+    wire.tune(fake_writer)  # must not raise
 
 
 def test_spawn_posix_sets_start_new_session_and_own_process_group(monkeypatch):

@@ -4,6 +4,7 @@ import {
   buildConfigurePayload,
   buildWebhookExample,
   createInitialFormState,
+  defaultWebhookExampleFormat,
   defaultHeaderForAuth,
   formatAuditDetail,
   formatSignalTestResult,
@@ -256,6 +257,11 @@ describe("externalSignalForms validation and payload builders", () => {
       .toBe("http://127.0.0.1:8752/hooks/signals/sig_1?token=<secret>");
     expect(resolveRevealWebhookUrl("http://127.0.0.1:8752/hooks/signals/sig_1", "body_secret", "sec-1"))
       .toBe("http://127.0.0.1:8752/hooks/signals/sig_1");
+  });
+
+  it("defaults webhook snippet format to cURL on macOS and PowerShell on Windows", () => {
+    expect(defaultWebhookExampleFormat(true)).toBe("curl");
+    expect(defaultWebhookExampleFormat(false)).toBe("powershell");
   });
 
   it("generates executable PowerShell, Python, and cURL examples across all 5 webhook auth modes", () => {

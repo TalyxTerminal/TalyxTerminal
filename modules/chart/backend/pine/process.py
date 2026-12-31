@@ -36,6 +36,7 @@ LOG = logging.getLogger(__name__)
 ROOT = Path(__file__).resolve().parents[4]
 LINE_LIMIT = 256 * 1024 * 1024
 OFFLOAD_BYTES = 65_536
+GRACEFUL_CLOSE_SECONDS = 1.5
 
 
 def _encode_message(message: dict) -> bytes:
@@ -224,9 +225,27 @@ class PineProcess:
         if self.writer is not None:
             self.writer.cancel()
             await asyncio.gather(self.writer, return_exceptions=True)
-        self.job.terminate()
-        await self.process.wait()
-        await self.job.ended()
-        self.job.close()
+        if self.process is not None and self.process.stdin is not None and not self.process.stdin.is_closing():
+            try:
+                self.process.stdin.close()
+            except OSError:
+                pass
+        exited = False
+        if self.process is not None:
+            if self.process.returncode is not None:
+                exited = True
+            else:
+                try:
+                    await asyncio.wait_for(self.process.wait(), timeout=GRACEFUL_CLOSE_SECONDS)
+                    exited = True
+                except TimeoutError:
+                    exited = False
+        if not exited and self.job is not None:
+            self.job.terminate()
+        if self.process is not None and self.process.returncode is None:
+            await self.process.wait()
+        if self.job is not None:
+            await self.job.ended()
+            self.job.close()
         if self.reader is not None:
             await self.reader

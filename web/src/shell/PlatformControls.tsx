@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import {
-  ModuleView, TxButton, TxEmpty, TxIconButton, TxRoot, TxRow, TxSegmented, TxSettingsGroup, TxSettingsNote,
+  ModuleView, TxAlert, TxButton, TxEmpty, TxIconButton, TxRoot, TxRow, TxSegmented, TxSettingsGroup, TxSettingsNote,
   TxSettingsPage, TxDialog, TxToastProvider, TxTooltip, TxTooltipProvider, intlLocale, translator,
   type Json,
 } from "@talyx/sdk";
@@ -11,13 +11,14 @@ import { NotificationsSection } from "./NotificationSettings";
 import { copyTextToClipboard } from "./clipboard";
 import { ExternalSignalsSection } from "./ExternalSignalsSettings";
 import { MigrationGroup } from "./MigrationSettings";
-import { hasSignalPortConflictAlert, useDesktop } from "./shellChrome";
+import { hasSignalPortConflictAlert, SECRETS_STATUS_CHANGED_EVENT, useDesktop } from "./shellChrome";
 import { t } from "./i18n";
 import { VersionGroup } from "./UpdateNotice";
 import type { Platform } from "@talyx/sdk";
 import "./PlatformUi.css";
 type ExternalStatus = Platform.ExternalStatus;
 type SignalListenerStatus = Platform.SignalListenerStatus;
+type SecretStoreStatus = Platform.SecretStoreStatus;
 type PlatformTypes = Platform.ContractTypes;
 
 /** Opens or closes settings from platform events (`talyx:settings` / `talyx:settings-close`). */
@@ -59,7 +60,7 @@ export function attentionItems(): Attention[] {
     .map(([owner, text]) => ({ key: `fault:${owner}`, title: "", text: t("That didn't go through"), diagnostic: text, error: true }));
   const reported: Attention[] = kernel.contributions<PlatformTypes["point:status_item"]>("platform.status_item").flatMap(item => {
     const key = `${item.moduleId}.${item.id}`;
-    const value = kernel.statusValues.get(key);
+    const value = kernel.effectiveStatusValue?.(key) ?? kernel.statusValues.get(key);
     if (!value || value.visible === false || (value.level !== "warn" && value.level !== "error")) return [];
     const { title, action } = item.descriptor;
     // A status item's tooltip starts with what its action does ("Retry cleanup", "Data sources").
@@ -95,6 +96,112 @@ function AttentionGroup({ items }: { items: Attention[] }) {
   </TxSettingsGroup>;
 }
 
+/** Recovery controls when the system credential store / keychain cannot be unlocked at startup. */
+export function SecretStoreRecoveryGroup({
+  status,
+  onStatusChange,
+}: {
+  status: SecretStoreStatus;
+  onStatusChange: (next: SecretStoreStatus) => void;
+}) {
+  const [busy, setBusy] = useState<"retry" | "reset" | null>(null);
+  const [confirmReset, setConfirmReset] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+
+  if (status.healthy && !status.problem) return null;
+
+  const recover = async (action: "retry" | "reset") => {
+    setBusy(action);
+    setError(null);
+    try {
+      const result = await platformRuntime().platform["secrets.recover"]({ action });
+      const nextStatus: SecretStoreStatus = {
+        healthy: result.healthy,
+        problem: result.problem ?? null,
+        canReset: status.canReset,
+      };
+      onStatusChange(nextStatus);
+      window.dispatchEvent(new CustomEvent(SECRETS_STATUS_CHANGED_EVENT, { detail: nextStatus }));
+      if (result.healthy) {
+        setConfirmReset(false);
+      } else if (result.problem?.message) {
+        setError(result.problem.message);
+      }
+    } catch (reason) {
+      setError(reason instanceof Error ? reason.message : String(reason));
+    } finally {
+      setBusy(null);
+    }
+  };
+
+  const problemMessage = error
+    ?? status.problem?.message
+    ?? t("Saved API keys and credentials could not be unlocked from the system credential store.");
+
+  return <>
+    <TxSettingsGroup
+      title={t("Credential store unavailable")}
+      className="talyx-settings-attention"
+      data-secret-store-recovery=""
+    >
+      <TxRow
+        tone="failed"
+        title={t("Saved credentials could not be unlocked")}
+        detail={problemMessage}
+      >
+        <div className="tx-row tx-nowrap">
+          <TxButton
+            size="sm"
+            variant="primary"
+            loading={busy === "retry"}
+            disabled={busy !== null}
+            onClick={() => void recover("retry")}
+          >
+            {t("Retry unlock")}
+          </TxButton>
+          {status.canReset && (
+            <TxButton
+              size="sm"
+              variant="quiet"
+              disabled={busy !== null}
+              onClick={() => setConfirmReset(true)}
+            >
+              {t("Reset local vault…")}
+            </TxButton>
+          )}
+        </div>
+      </TxRow>
+    </TxSettingsGroup>
+
+    {status.canReset && (
+      <TxDialog
+        open={confirmReset}
+        onOpenChange={next => { if (!next && busy === null) setConfirmReset(false); }}
+        title={t("Reset local credential store?")}
+        size="compact"
+        footer={<>
+          <TxButton variant="quiet" disabled={busy !== null} onClick={() => setConfirmReset(false)}>{t("Cancel")}</TxButton>
+          <TxButton
+            variant="primary"
+            loading={busy === "reset"}
+            disabled={busy !== null}
+            onClick={() => void recover("reset")}
+          >
+            {t("Reset credential store")}
+          </TxButton>
+        </>}
+      >
+        <div className="talyx-settings-form">
+          <TxAlert tone="watch" title={t("Saved API keys and secrets will be cleared")}>
+            {t("This clears the encrypted local credential file and its system keychain entry so TALYX can store new secrets cleanly. Your workspaces, settings, module data, and local files are preserved, but you will need to re-enter saved API keys, proxy passwords, notification credentials, and webhook secrets.")}
+          </TxAlert>
+          {error && <p className="tx-error" role="alert">{error}</p>}
+        </div>
+      </TxDialog>
+    )}
+  </>;
+}
+
 /** General: what needs attention, then the platform's declared settings (up color, sign-in startup,
     keep-awake), in the global layer or one workspace's. */
 function GeneralSection({
@@ -110,6 +217,7 @@ function GeneralSection({
 }) {
   const [pacProblem, setPacProblem] = useState(false);
   const [signalStatus, setSignalStatus] = useState<SignalListenerStatus | null>(null);
+  const [secretStatus, setSecretStatus] = useState<SecretStoreStatus | null>(null);
   useEffect(() => {
     if (workspaceId !== "global") return;
     let live = true;
@@ -117,15 +225,27 @@ function GeneralSection({
     const runtime = platformRuntime();
     const read = () => {
       const platform = runtime.platform;
-      void platform["network.pac_problem"]({}).then(problem => {
+      void platform["network.pac_problem"]?.({}).then(problem => {
         if (live) setPacProblem(problem);
       }).catch(() => undefined);
-      void platform["signals.status"]({}).then(status => {
+      void platform["signals.status"]?.({}).then(status => {
         if (live) setSignalStatus(status);
       }).catch(() => undefined);
+      void platform["secrets.status"]?.({}).then(status => {
+        if (live) setSecretStatus(status);
+      }).catch(() => undefined);
+    };
+    const onSecretsChanged = (event: Event) => {
+      const detail = (event as CustomEvent<SecretStoreStatus | null>).detail;
+      if (detail && typeof detail.healthy === "boolean") {
+        setSecretStatus(detail);
+      } else {
+        read();
+      }
     };
     read();
     window.addEventListener("focus", read);
+    window.addEventListener(SECRETS_STATUS_CHANGED_EVENT, onSecretsChanged);
     void runtime.bridge.subscribe("platform.signals.changes", {}, () => {
       read();
     }).then(
@@ -138,6 +258,7 @@ function GeneralSection({
     return () => {
       live = false;
       window.removeEventListener("focus", read);
+      window.removeEventListener(SECRETS_STATUS_CHANGED_EVENT, onSecretsChanged);
       void closeSub?.();
     };
   }, [workspaceId]);
@@ -161,6 +282,9 @@ function GeneralSection({
     ...attention,
   ];
   return <TxSettingsPage>
+    {workspaceId === "global" && secretStatus && (!secretStatus.healthy || secretStatus.problem) && (
+      <SecretStoreRecoveryGroup status={secretStatus} onStatusChange={setSecretStatus} />
+    )}
     {workspaceId === "global" && <AttentionGroup items={items} />}
     <DeclaredSettings moduleId="platform" workspaceId={workspaceId} excludeGroups={["Notifications", "Signals", "Community"]} />
     {workspaceId === "global" && <MigrationGroup
@@ -292,7 +416,7 @@ export function ExternalAiSection() {
       </div>}
     </TxSettingsGroup>
 
-    <TxSettingsGroup
+    {(status !== null || !statusError) && <TxSettingsGroup
       title={t("Connected sessions")}
       action={status && status.sessions.length > 1
         ? <TxButton size="sm" loading={disconnecting === "__all__"} disabled={disconnecting !== null} onClick={() => void disconnectAll()}>
@@ -321,7 +445,7 @@ export function ExternalAiSection() {
             onClick={() => void disconnect(session.sessionId)}>{t("Disconnect")}</TxButton>
         </TxRow>;
       })}
-    </TxSettingsGroup>
+    </TxSettingsGroup>}
   </TxSettingsPage>;
 }
 
@@ -398,6 +522,8 @@ function SettingsDialog({
   requestId,
   autoOpenImport,
   onAutoOpenImportHandled,
+  activeWorkspaceId,
+  activeWorkspaceName,
 }: {
   open: boolean;
   onOpenChange: (open: boolean) => void;
@@ -406,12 +532,19 @@ function SettingsDialog({
   requestId: number;
   autoOpenImport: boolean;
   onAutoOpenImportHandled: () => void;
+  activeWorkspaceId?: string | null;
+  activeWorkspaceName?: string | null;
 }) {
   const kernel = useKernelChange();
   const desktop = useDesktop();
   const [exitError, setExitError] = useState<string | null>(null);
   const [scope, setScope] = useState<Scope>("global");
-  const workspace = useCurrentWorkspace(open);
+  const polledWorkspace = useCurrentWorkspace(open && activeWorkspaceId === undefined);
+  const workspace = activeWorkspaceId === undefined
+    ? polledWorkspace
+    : activeWorkspaceId
+      ? { id: activeWorkspaceId, name: activeWorkspaceName ?? t("Untitled") }
+      : null;
   const attention = attentionItems();
   const sections = kernel.contributions<PlatformTypes["point:settings_section"]>("platform.settings_section").map((item): Section =>
     ({ moduleId: item.moduleId, key: `${item.moduleId}.${item.id}`, title: translator(item.moduleId)(item.descriptor.title), view: `${item.moduleId}.${item.descriptor.view}`,
@@ -504,7 +637,7 @@ export function ShellStatusStrip() {
   const kernel = useKernelChange();
   const items = kernel.contributions<PlatformTypes["point:status_item"]>("platform.status_item").flatMap(item => {
     const key = `${item.moduleId}.${item.id}`;
-    const value = kernel.statusValues.get(key);
+    const value = kernel.effectiveStatusValue?.(key) ?? kernel.statusValues.get(key);
     if (!value || value.visible === false) return [];
     const title = translator(item.moduleId)(item.descriptor.title);
     const label = value.text?.trim() || title;
@@ -526,7 +659,25 @@ export function ShellStatusStrip() {
   </div>;
 }
 
+/** Top-bar Settings trigger button; the singleton `PlatformSettingsDialog` lives in `WorkspaceWindowsBody`. */
 export function PlatformControls() {
+  return <TxTooltipProvider>
+    <TxRoot className="talyx-platform-controls" data-platform-controls="">
+      <TxTooltip label={t("Settings")}>
+        <TxIconButton label={t("Settings")} icon="settings" onClick={() => openPlatformSettings()} />
+      </TxTooltip>
+    </TxRoot>
+  </TxTooltipProvider>;
+}
+
+/** Singleton platform settings dialog mounted once in the top window (`WorkspaceWindowsBody`). */
+export function PlatformSettingsDialog({
+  activeWorkspaceId,
+  activeWorkspaceName,
+}: {
+  activeWorkspaceId?: string | null;
+  activeWorkspaceName?: string | null;
+} = {}) {
   const [open, setOpen] = useState(false);
   const openRef = useRef(false);
   openRef.current = open;
@@ -556,15 +707,8 @@ export function PlatformControls() {
     window.addEventListener("talyx:migration-open-import", openImport);
     return () => window.removeEventListener("talyx:migration-open-import", openImport);
   }, [openSettings]);
-  // The provider lives inside the component so a caller cannot mount the
-  // controls without notification support.
   return <TxToastProvider>
     <TxTooltipProvider>
-      <TxRoot className="talyx-platform-controls" data-platform-controls="">
-        <TxTooltip label={t("Settings")}>
-          <TxIconButton label={t("Settings")} icon="settings" onClick={() => openSettings(null)} />
-        </TxTooltip>
-      </TxRoot>
       <SettingsDialog
         open={open}
         onOpenChange={next => {
@@ -580,6 +724,8 @@ export function PlatformControls() {
         requestId={requestId}
         autoOpenImport={autoOpenImport}
         onAutoOpenImportHandled={clearAutoOpenImport}
+        activeWorkspaceId={activeWorkspaceId}
+        activeWorkspaceName={activeWorkspaceName}
       />
     </TxTooltipProvider>
   </TxToastProvider>;

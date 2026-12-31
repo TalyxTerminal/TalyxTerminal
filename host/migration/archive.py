@@ -16,6 +16,7 @@ from uuid import uuid4
 from talyx_sdk.errors import ContractError
 from talyx_sdk.i18n import t
 from talyx_sdk.migration import SKIP_DIR_NAMES, is_symlink_or_junction
+from talyx_sdk.platform_files import is_os_metadata_name
 
 from ..zip_safety import scan_zip_entries, validate_zip_member_path
 
@@ -68,9 +69,14 @@ def matches_workspace_light_path(rel_posix: str, patterns: list[str] | tuple[str
     return False
 
 
-def validate_archive_member_path(member: str, destination: Path) -> tuple[str, Path]:
-    """Validate a ZIP member path against traversal, absolute paths, drive letters, ADS, and Windows reserved names."""
-    return validate_zip_member_path(member, destination, error_code="invalid_input")
+def validate_archive_member_path(
+    member: str,
+    destination: Path,
+    *,
+    target_platform: str | None = None,
+) -> tuple[str, Path]:
+    """Validate a ZIP member path for security (all OSes) and target-OS filename compatibility."""
+    return validate_zip_member_path(member, destination, error_code="invalid_input", target_platform=target_platform)
 
 
 def build_archive_zip(
@@ -94,9 +100,11 @@ def build_archive_zip(
                 current = Path(dirpath)
                 dirnames[:] = sorted(
                     name for name in dirnames
-                    if name not in SKIP_DIR_NAMES and not is_symlink_or_junction(current / name)
+                    if name not in SKIP_DIR_NAMES and not is_os_metadata_name(name) and not is_symlink_or_junction(current / name)
                 )
                 for filename in sorted(filenames):
+                    if is_os_metadata_name(filename):
+                        continue
                     item = current / filename
                     if is_symlink_or_junction(item) or not item.is_file():
                         continue
@@ -139,7 +147,12 @@ def _archive_has_extras(profile: dict[str, Any]) -> bool:
     return False
 
 
-def inspect_and_stage_zip(archive_path: Path, stage_dir: Path) -> tuple[dict[str, Any], int]:
+def inspect_and_stage_zip(
+    archive_path: Path,
+    stage_dir: Path,
+    *,
+    target_platform: str | None = None,
+) -> tuple[dict[str, Any], int]:
     """Safely validate and unpack a configuration profile ZIP into ``stage_dir`` with full SHA-256 verification.
 
     Returns ``(profile_dict, total_extracted_bytes)``.
@@ -153,7 +166,14 @@ def inspect_and_stage_zip(archive_path: Path, stage_dir: Path) -> tuple[dict[str
 
     stage_dir.mkdir(parents=True, exist_ok=True)
     with zip_ctx as archive:
-        validated = scan_zip_entries(archive, stage_dir, max_files=MAX_ARCHIVE_FILES, error_code="invalid_input")
+        validated = scan_zip_entries(
+            archive,
+            stage_dir,
+            max_files=MAX_ARCHIVE_FILES,
+            error_code="invalid_input",
+            target_platform=target_platform,
+            collect_os_conflicts=True,
+        )
         profile_info: zipfile.ZipInfo | None = next(
             (info for info, rel_posix, _ in validated if not info.is_dir() and rel_posix == PROFILE_NAME),
             None,
@@ -202,7 +222,7 @@ def inspect_and_stage_zip(archive_path: Path, stage_dir: Path) -> tuple[dict[str
         for key, digest in declared_files.items():
             if not isinstance(key, str) or not isinstance(digest, str) or not _SHA256_RE.fullmatch(digest):
                 raise ContractError("invalid_input", t("The configuration manifest contains an invalid checksum entry."))
-            norm_key, _ = validate_archive_member_path(key, stage_dir)
+            norm_key, _ = validate_archive_member_path(key, stage_dir, target_platform=target_platform)
             if norm_key == PROFILE_NAME or norm_key in normalized_manifest:
                 raise ContractError("invalid_input", t("The configuration manifest contains an invalid file path."))
             normalized_manifest[norm_key] = digest

@@ -193,12 +193,13 @@ export interface Routes {
   "/charts/open": [{ chartId: string }, ChartState];
   /** Which chart of this workspace stands for each chart a panel names (a copied workspace's panels name the original's). */
   "/charts/adopt": [{ chartIds: string[] }, { charts: Record<string, string> }];
+  "/charts/cold-start": [Empty, { instrument: Instrument | null }];
   "/charts/create": [{ instrumentId?: string; timeframe?: string; priceBasis?: "last" | "mark" | "index"; importId?: string; copyOf?: string }, ChartState];
   "/charts/commit": [{ chartId: string; baseRevision: number; commands: Command[]; syncChartIds?: string[] }, ChartMutationState];
   "/charts/undo": [{ chartId: string; syncChartIds?: string[] }, ChartMutationState];
   "/charts/redo": [{ chartId: string; syncChartIds?: string[] }, ChartMutationState];
   "/charts/save": [{ charts: { chartId: string; revision: number }[] }, Empty];
-  "/charts/backfill": [{ chartId: string; to?: number; bars?: number; direction?: "backward" | "forward"; end?: number }, { loaded: number; reachedStart: boolean; limitReached: boolean; hasMoreAfter?: boolean; reattached?: boolean }];
+  "/charts/backfill": [{ chartId: string; to?: number; bars?: number; direction?: "backward" | "forward"; end?: number }, { loaded: number; reachedStart: boolean; limitReached: boolean; hasMoreAfter?: boolean; reattached?: boolean; historyNotice?: string | null; clampedReason?: string | null }];
   "/charts/jump-latest": [{ chartId: string }, { switched: boolean; rows: number }];
   "/charts/avwap-prefix": [{ chartId: string; anchorTime: number; windowStart: number }, { cumPV: number; cumV: number; missingVolumeCount: number; hasGap: boolean; barCount: number }];
   /** The visible range for indicators that read it: first and last visible bar times, or the newest `bars` while the

@@ -27,7 +27,12 @@ export class WorkspaceContextRuntime {
 
   constructor(private readonly hookTimeoutMs: number = DEFAULT_SAVE_HOOK_TIMEOUT_MS) {}
 
-  bind(identity: WorkspaceIdentity): void { this.identity.set(copy(identity)); }
+  bind(identity: WorkspaceIdentity | null): void {
+    this.identity.set(identity === null ? null : copy(identity));
+  }
+  clear(): void {
+    this.identity.set(null);
+  }
   onSaved(owner: string, hook: (saved: WorkspaceSaved) => Promise<void>): () => void {
     let hooks = this.savedHooks.get(owner);
     if (!hooks) { hooks = new Set(); this.savedHooks.set(owner, hooks); }
@@ -67,8 +72,9 @@ export class WorkspaceContextRuntime {
     }
   }
   context(owner: string, own: <T>(source: SignalSource<T>) => SignalSource<T>, observe: (release: () => void) => () => void): ModuleWorkspaceContext {
+    const cloneOrNull = (value: WorkspaceIdentity | null) => (value === null ? null : copy(value));
     return {
-      identity: own({ get: () => copy(this.identity.get()), watch: callback => this.identity.watch(value => callback(copy(value))) }),
+      identity: own({ get: () => cloneOrNull(this.identity.get()), watch: callback => this.identity.watch(value => callback(cloneOrNull(value))) }),
       onSaved: hook => observe(this.onSaved(owner, hook)),
     };
   }

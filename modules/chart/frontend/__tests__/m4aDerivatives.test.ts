@@ -1040,21 +1040,25 @@ describe("Real Chromium React DOM: Legend & IndicatorSettings boundary and UI co
     await page.getByRole("tab", { name: "Inputs" }).click();
     const scopeSelect = page.getByRole("combobox", { name: "Scope" });
     const unitSelect = page.getByRole("combobox", { name: "Unit" });
-    await scopeSelect.selectOption("aggregated");
+    const chooseOption = async (combo: ReturnType<typeof page.getByRole>, optionValue: string) => {
+      await combo.click();
+      await page.locator(`.tx-select-menu [role="option"][data-value="${optionValue}"]`).click();
+    };
+    await chooseOption(scopeSelect, "aggregated");
     await page.waitForTimeout(50);
-    expect(await unitSelect.inputValue()).toBe("auto");
+    expect(await unitSelect.getAttribute("data-value")).toBe("auto");
 
     // Change unit to "coin", then trigger Defaults -> Reset settings, then change scope back -> unit must stay "auto" (not resurrect "coin"!)
-    await unitSelect.selectOption("coin");
+    await chooseOption(unitSelect, "coin");
     await page.waitForTimeout(50);
     await page.getByRole("button", { name: "Defaults" }).click();
     await page.getByRole("menuitem", { name: "Reset settings" }).click();
     await page.waitForTimeout(50);
-    expect(await scopeSelect.inputValue()).toBe("venue");
-    expect(await unitSelect.inputValue()).toBe("auto");
-    await scopeSelect.selectOption("aggregated");
+    expect(await scopeSelect.getAttribute("data-value")).toBe("venue");
+    expect(await unitSelect.getAttribute("data-value")).toBe("auto");
+    await chooseOption(scopeSelect, "aggregated");
     await page.waitForTimeout(50);
-    expect(await unitSelect.inputValue()).toBe("auto");
+    expect(await unitSelect.getAttribute("data-value")).toBe("auto");
 
     expect(errors).toEqual([]);
     await page.close();

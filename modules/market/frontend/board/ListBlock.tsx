@@ -10,7 +10,7 @@ import type { AvailableListItem, BoardInstrument } from "./types";
 
 export interface SlotCell { content: ReactNode; numeric?: boolean; cls?: string }
 export interface SlotRow { key: string; name: string; code?: string; instrumentId?: string | null; pct?: number | null; industry?: string; cells: SlotCell[] }
-export interface SlotTab { label?: string; count?: number; head: [string, boolean?][]; rows: SlotRow[]; more?: () => void }
+export interface SlotTab { label?: string; count?: number; head: [string, boolean?][]; rows: SlotRow[]; emptyText?: string; more?: () => void }
 export interface SlotList { id?: string; section: string; label: string; tabs: SlotTab[]; more?: () => void }
 
 const defaultRow = (r: BoardInstrument): SlotRow => ({
@@ -206,8 +206,8 @@ export function ListBlock({ lists, availableLists, rowBuilder, dynamicHead, onOp
     <div className={scroll ? "mkb-sectors" : "mkb-slot-body"} data-dim={dim ? "" : undefined}>
       <TxTable className={`mkb-side ${cls}`} stickyHead={scroll}>
         <thead><tr>{shown.head.map(([label, numeric], i) => <TxTh key={i} numeric={numeric}>{label}</TxTh>)}</tr></thead>
-        <tbody>{shown.rows.length === 0 && isBusy
-          ? <tr><TxTd colSpan={shown.head.length} className="mkb-asof">{t("Loading…")}</TxTd></tr>
+        <tbody>{shown.rows.length === 0
+          ? <tr><TxTd colSpan={shown.head.length} className="mkb-asof">{isBusy ? t("Loading…") : (shown.emptyText ?? t("No data available"))}</TxTd></tr>
           : shown.rows.map(row => <tr key={row.key} data-selected={picked === row.key || picked === row.name || (row.code && picked === row.code) ? "true" : undefined} onClick={() => onPick(row)}>
             {row.cells.map((cell, i) => <TxTd key={i} numeric={cell.numeric} className={cell.cls}>{cell.content}</TxTd>)}
           </tr>)}</tbody>

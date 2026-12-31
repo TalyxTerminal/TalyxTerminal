@@ -22,6 +22,7 @@ import hashlib
 import json
 import os
 import re
+import stat as stat_mod
 import time
 from bisect import bisect_left
 from datetime import date as dt_date
@@ -35,11 +36,32 @@ import numpy as np
 import pandas as pd
 from talyx_sdk import ContractError
 from talyx_sdk.i18n import t
+from talyx_sdk.platform_files import is_os_metadata_name, resolve_within_root
 
 from . import ai_views, research_calendar
 
 MAX_IMPORT_BYTES = 256 * 1024 * 1024  # 256 MiB default cap
 ALLOWED_SUFFIXES = frozenset({".csv", ".parquet"})
+_REPARSE_POINT_ATTR = getattr(stat_mod, "FILE_ATTRIBUTE_REPARSE_POINT", 0x0400)
+
+
+def _normalize_market_hint(market_hint: str | None) -> str | None:
+    if not market_hint:
+        return None
+    cleaned = str(market_hint).strip()
+    return cleaned or None
+
+
+def _is_direct_link(path: Path) -> bool:
+    try:
+        st = os.lstat(path)
+    except OSError:
+        return False
+    if stat_mod.S_ISLNK(st.st_mode):
+        return True
+    return bool(getattr(st, "st_file_attributes", 0) & _REPARSE_POINT_ATTR)
+
+
 def run_staging_dir(data_dir: Path, call) -> Path | None:
     """Return the per-run private staging dir ``<dataDir>/run-staging/<run_id>/`` for a Notebook ``run_token`` call."""
     if call is None:
@@ -71,33 +93,50 @@ def resolve_import_path(
         raise ContractError("invalid_input", t("filePath must be a non-empty file path."))
 
     raw = Path(file_path)
+    if is_os_metadata_name(raw.name):
+        raise ContractError("invalid_input", t("Only .csv and .parquet files are supported for snapshot import."))
     if not raw.is_absolute() and workspace_root is not None:
         raw = Path(workspace_root) / raw
 
     def _check_boundary(candidate: Path) -> bool:
         """Enforce workspace/staging/data-dir boundaries before inspecting host path metadata."""
         if allow_outside_workspace:
-            if candidate != raw.absolute():
+            if _is_direct_link(raw):
                 raise ContractError("permission_denied", t("Choose the file again."))
-            if candidate == desktop_upload:
-                return False
+            try:
+                resolved_local = resolve_within_root(raw.parent, raw)
+            except PermissionError as exc:
+                raise ContractError("permission_denied", t("Choose the file again.")) from exc
+            if candidate != resolved_local:
+                raise ContractError("permission_denied", t("Choose the file again."))
+            if desktop_upload is not None:
+                try:
+                    if candidate == desktop_upload.resolve():
+                        return False
+                except OSError:
+                    pass
         data_root = Path(data_dir).resolve()
         staging_parent = (data_root / "run-staging").resolve()
 
         if run_staging_root is not None:
+            staging_raw = Path(run_staging_root)
             try:
-                staging_resolved = Path(run_staging_root).resolve()
-            except OSError:
+                staging_resolved = resolve_within_root(data_root, staging_raw) if not _is_direct_link(staging_raw) else None
+            except PermissionError:
                 staging_resolved = None
             if (
                 staging_resolved is not None
                 and staging_parent == data_root / "run-staging"
-                and staging_resolved == Path(run_staging_root).absolute()
                 and staging_resolved.is_relative_to(staging_parent)
                 and staging_resolved != staging_parent
                 and candidate.is_relative_to(staging_resolved)
             ):
-                return True
+                try:
+                    resolve_within_root(staging_resolved, raw)
+                except PermissionError:
+                    pass
+                else:
+                    return True
 
         if candidate.is_relative_to(data_root):
             raise ContractError("permission_denied", t("Access to Quant private data storage is denied."))
@@ -105,13 +144,23 @@ def resolve_import_path(
         if not allow_outside_workspace:
             if workspace_root is None:
                 raise ContractError("permission_denied", t("No workspace directory is bound for this import."))
-            # The platform returns a canonical absolute grant. Never follow a replaced
-            # workspace folder (for instance a junction to a different workspace).
+            # Reject a replaced workspace folder (a symlink/junction at the workspace root itself),
+            # while tolerating macOS ancestor symlinks like /tmp -> /private/tmp and /var -> /private/var.
+            ws_raw = Path(workspace_root)
+            if _is_direct_link(ws_raw):
+                raise ContractError("permission_denied", t("File must reside inside the current workspace directory."))
             try:
-                ws_root = Path(workspace_root).resolve(strict=True)
+                ws_root = ws_raw.resolve(strict=True)
+                ws_expected = (ws_raw.parent.resolve(strict=True) / ws_raw.name) if ws_raw.name else ws_root
             except OSError as error:
                 raise ContractError("permission_denied", t("Workspace directory does not exist.")) from error
-            if ws_root != Path(workspace_root).absolute() or not candidate.is_relative_to(ws_root):
+            if ws_root != ws_expected:
+                raise ContractError("permission_denied", t("File must reside inside the current workspace directory."))
+            try:
+                checked = resolve_within_root(ws_raw, raw)
+            except PermissionError as error:
+                raise ContractError("permission_denied", t("File must reside inside the current workspace directory.")) from error
+            if checked != candidate or not candidate.is_relative_to(ws_root):
                 raise ContractError("permission_denied", t("File must reside inside the current workspace directory."))
 
         talyx_data_env = os.environ.get("TALYX_DATA_DIR")
@@ -307,9 +356,15 @@ class SnapshotImporter:
     def desktop_path(self, workspace_id, name):
         if not name:
             return False
-        path = Path(name)
-        return (path.parent.parent == self._uploads(workspace_id)
-                and re.fullmatch(r"[a-f0-9]{32}", path.parent.name) is not None and path.resolve() == path)
+        uploads_root = self._uploads(workspace_id)
+        try:
+            resolved = resolve_within_root(uploads_root, Path(name))
+        except PermissionError:
+            return False
+        return (
+            resolved.parent.parent == uploads_root.resolve()
+            and re.fullmatch(r"[a-f0-9]{32}", resolved.parent.name) is not None
+        )
 
     async def _workspace_root(self, workspace_id: str) -> Path | None:
         if not workspace_id:
@@ -518,12 +573,14 @@ class SnapshotImporter:
         seen_ambiguous: set[tuple[str, str]] = set()
         seen_unmatched: set[tuple[str, str]] = set()
 
+        effective_hint = _normalize_market_hint(market_hint)
+
         for date_str in sorted(by_date):
             raw_list = sorted(by_date[date_str])
             query_to_raws: dict[str, list[str]] = {}
             queries: list[str] = []
             for sym in raw_list:
-                q_sym = f"{market_hint}:{sym}" if (market_hint and ":" not in sym) else sym
+                q_sym = f"{effective_hint}:{sym}" if (effective_hint and ":" not in sym) else sym
                 if q_sym not in query_to_raws:
                     query_to_raws[q_sym] = []
                     queries.append(q_sym)
@@ -545,8 +602,15 @@ class SnapshotImporter:
                         raise ContractError("conflict", t("Market returned an incomplete instrument list."))
 
                 by_query: dict[str, list[dict]] = {}
+                by_query_ci: dict[str, list[dict]] = {}
+                by_position: dict[int, list[dict]] = {}
                 all_returned: list[dict] = []
-                for item in page_items:
+                positional_ok = len(page_items) == len(batch) and all(
+                    isinstance(item, dict)
+                    and item.get("status") in {"found", "redirect", "ambiguous", "not_found", "unavailable"}
+                    for item in page_items
+                )
+                for idx, item in enumerate(page_items):
                     status = item.get("status")
                     inst = item.get("instrument") if isinstance(item.get("instrument"), dict) else (
                         item if status is None and item.get("instrumentId") else None
@@ -560,32 +624,50 @@ class SnapshotImporter:
                         or (inst.get("instrumentId") if inst else None)
                     )
                     if status == "not_found":
+                        if positional_ok:
+                            by_position[idx] = []
                         if key is not None:
                             by_query.setdefault(str(key), [])
+                            by_query_ci.setdefault(str(key).casefold(), [])
                         continue
                     if status == "ambiguous" or item.get("candidates"):
                         cands_list = list(item.get("candidates") or [])
+                        if positional_ok:
+                            by_position[idx] = cands_list
                         if key is not None:
                             by_query[str(key)] = cands_list
+                            by_query_ci[str(key).casefold()] = cands_list
                         continue
                     if inst is not None:
                         all_returned.append(inst)
+                        if positional_ok:
+                            by_position[idx] = [inst]
                         if key is not None:
                             by_query.setdefault(str(key), []).append(inst)
+                            by_query_ci.setdefault(str(key).casefold(), []).append(inst)
+                    elif positional_ok:
+                        by_position[idx] = []
 
-                for q_sym in batch:
+                for idx, q_sym in enumerate(batch):
                     for raw_sym in query_to_raws[q_sym]:
-                        cands = by_query.get(q_sym)
+                        cands = by_position.get(idx) if positional_ok else None
+                        if cands is None:
+                            cands = by_query.get(q_sym)
                         if cands is None:
                             cands = by_query.get(raw_sym)
                         if cands is None:
+                            cands = by_query_ci.get(q_sym.casefold())
+                        if cands is None:
+                            cands = by_query_ci.get(raw_sym.casefold())
+                        if cands is None:
+                            targets_cf = {q_sym.casefold(), raw_sym.casefold()}
                             cands = [
                                 inst
                                 for inst in all_returned
-                                if inst.get("displaySymbol") in (q_sym, raw_sym)
-                                or inst.get("symbol") in (q_sym, raw_sym)
-                                or inst.get("code") == raw_sym
-                                or inst.get("instrumentId") == raw_sym
+                                if str(inst.get("displaySymbol") or "").casefold() in targets_cf
+                                or str(inst.get("symbol") or "").casefold() in targets_cf
+                                or str(inst.get("code") or "").casefold() == raw_sym.casefold()
+                                or str(inst.get("instrumentId") or "").casefold() == raw_sym.casefold()
                             ]
                         # Deduplicate candidates by instrumentId.
                         unique_cands: list[dict] = []

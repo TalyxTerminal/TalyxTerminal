@@ -163,15 +163,15 @@
 /* Rail, like Grok Bot's: quiet sections, pages behind a back arrow */
 .bot-rail { position: relative; --bot-rail-width: calc(var(--tx-row) * 11.5); width: var(--bot-rail-width); flex: none; display: flex; flex-direction: column; min-height: 0; border-left: var(--tx-hairline) solid var(--tx-line); background: var(--tx-panel); }
 @container (max-width: 1000px) {
-  .bot-body { flex-direction: column; }
-  .bot-rail { order: -1; width: auto; max-width: none; max-height: 40%; border-left: 0; border-bottom: var(--tx-hairline) solid var(--tx-line); }
+  .bot-body:has(> .bot-rail) > .bot-center { display: none; }
+  .bot-rail { flex: 1; width: 100%; max-width: none; height: 100%; max-height: none; border-left: 0; }
   .bot-rail > .agent-edge { display: none; }
 }
-.bot-rail-head { height: var(--tx-panel-head-height); flex: none; display: flex; align-items: center; gap: var(--tx-space-2); padding: 0 var(--tx-space-2); }
+.bot-rail-head { height: var(--tx-panel-head-height); flex: none; display: flex; align-items: center; gap: var(--tx-space-2); padding: 0 var(--tx-space-2); border-bottom: var(--tx-hairline) solid var(--tx-line); }
 .bot-rail-gap { width: var(--tx-button-sm); }
 .bot-rail-title { flex: 1; color: var(--tx-text); font-size: var(--tx-size); font-weight: var(--tx-weight-medium); text-align: center; }
 .bot-rail-body { flex: 1; min-height: 0; overflow-y: auto; display: flex; flex-direction: column; gap: var(--tx-space-5); padding: var(--tx-space-3) var(--tx-space-3) var(--tx-space-6); }
-.bot-rail-head + .bot-rail-body { padding-top: var(--tx-space-1); }
+.bot-rail-head + .bot-rail-body { padding-top: var(--tx-space-3); }
 .bot-rail-section { display: flex; flex-direction: column; gap: var(--tx-space-1); }
 .bot-rail-section-head { display: flex; align-items: center; justify-content: space-between; min-height: var(--tx-button-sm); padding-left: var(--tx-space-1); }
 .bot-rail-none { margin: 0; padding: var(--tx-space-1) var(--tx-space-1); color: var(--tx-text-3); font-size: var(--tx-size-sm); }
@@ -231,10 +231,14 @@
 .bot-field { display: flex; flex-direction: column; gap: var(--tx-space-1-half); color: var(--tx-text-3); font-size: var(--tx-size-xs); font-weight: var(--tx-weight-medium); }
 .bot-field-head { display: flex; align-items: center; justify-content: space-between; gap: var(--tx-space-2); }
 .bot-field-value { color: var(--tx-text); font-size: var(--tx-size-sm); font-weight: var(--tx-weight); }
-.bot-card { gap: 0; }
-.bot-card .tx-settings-row { padding-inline: var(--tx-space-3); }
+.bot-card .tx-settings-row { padding-inline: var(--tx-space-3); gap: var(--tx-space-3); }
+.bot-card .tx-settings-note { padding-inline: var(--tx-space-3); }
 .bot-card .tx-select { width: auto; max-width: 55%; }
-.bot-limit { width: calc(var(--tx-row) * 4.5); }
+.bot-row-stack > .tx-settings-row { flex-direction: column; align-items: stretch; gap: var(--tx-space-2); }
+.bot-row-stack .tx-seg { display: flex; width: 100%; }
+.bot-row-stack .tx-seg > button { flex: 1; justify-content: center; }
+.bot-row-stack .tx-affix { width: 100%; }
+.bot-limit { width: 100%; }
 .bot-drill.tx-btn { width: 100%; height: auto; min-height: calc(var(--tx-row) + var(--tx-space-3)); justify-content: flex-start; gap: var(--tx-space-2); padding: 0 var(--tx-space-3); }
 .bot-drill-title { flex: 1; color: var(--tx-text); font-size: var(--tx-size); font-weight: var(--tx-weight-medium); text-align: left; }
 .bot-drill > .tx-icon { width: var(--tx-icon-sm); height: var(--tx-icon-sm); color: var(--tx-text-3); }
@@ -246,19 +250,18 @@
 .bot-when-add.tx-btn { width: 100%; justify-content: flex-start; gap: var(--tx-space-2); padding: 0 var(--tx-space-2); }
 .bot-notes { display: flex; flex-direction: column; gap: var(--tx-space-2); }
 .bot-note-text { color: var(--tx-text); font-size: var(--tx-size-sm); line-height: var(--tx-leading); }
-/* What a bot is given (skills, knowledge): the picked ones in a box with the way to add more at its foot, like Grok Bot's
-   "When to run" box; remove on hover */
-.bot-picks { display: flex; flex-direction: column; padding: var(--tx-space-1); border: var(--tx-hairline) solid var(--tx-line-2); border-radius: var(--tx-radius); }
-.bot-pick { position: relative; display: flex; align-items: center; gap: var(--tx-space-2); min-height: var(--tx-row); padding: var(--tx-space-1-half) var(--tx-space-2); }
+/* Skills and knowledge rows inside unified TxSettingsGroup cards */
+.bot-pick { position: relative; display: flex; align-items: center; gap: var(--tx-space-2); min-height: calc(var(--tx-row) + var(--tx-space-2)); padding: var(--tx-space-1-half) var(--tx-space-2) var(--tx-space-1-half) var(--tx-space-3); }
 .bot-pick > .tx-icon { width: var(--tx-icon-sm); height: var(--tx-icon-sm); flex: none; color: var(--tx-text-3); }
 .bot-pick-remove { flex: none; opacity: 0; transition: opacity var(--tx-fast) var(--tx-ease); }
 .bot-pick:hover .bot-pick-remove, .bot-pick-remove:focus-within { opacity: 1; }
-.bot-picks-foot { display: flex; align-items: center; }
-.bot-picks-foot > .bot-when-add.tx-btn { width: auto; }
-.bot-picks-foot > .bot-upload-add.tx-btn { margin-left: auto; }
-.bot-memory-none { padding: var(--tx-space-3); }
+.bot-card-foot { padding: var(--tx-space-1); }
+.bot-picks-foot { display: flex; flex-wrap: wrap; align-items: center; gap: var(--tx-space-1); padding: var(--tx-space-1); }
+.bot-picks-foot > .bot-when-add.tx-btn { width: auto; flex: 1 1 auto; }
+.bot-picks-foot > .bot-upload-add.tx-btn { flex: 0 0 auto; }
 .bot-more-settings { display: flex; flex-direction: column; gap: var(--tx-space-2); }
-.bot-more-toggle.tx-btn { align-self: flex-start; gap: var(--tx-space-1); }
+.bot-more-toggle.tx-btn { width: 100%; justify-content: space-between; padding: var(--tx-space-1-half) var(--tx-space-2); }
+.bot-more-title { color: var(--tx-text-2); font-size: var(--tx-size-sm); font-weight: var(--tx-weight-strong); }
 /* Adding skills or knowledge, after Grok Bot's Plugins dialog: a search, then the library in groups with Add on each row */
 .bot-library { display: flex; flex-direction: column; gap: var(--tx-space-3); }
 .bot-library-group { display: flex; flex-direction: column; }

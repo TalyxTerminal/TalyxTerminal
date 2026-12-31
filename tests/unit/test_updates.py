@@ -56,7 +56,7 @@ def server(release_json: dict | None = None, setup: bytes = SETUP, tag: dict | N
     return httpx.MockTransport(answer)
 
 
-def updates(folder, transport, fresh=False, dependencies=None, platform=None) -> Updates:
+def updates(folder, transport, fresh=False, dependencies=None, platform: str | None = "win32") -> Updates:
     return Updates(lambda: True, folder, fresh=fresh, dependencies=dependencies, transport=transport, platform=platform)
 
 
@@ -387,7 +387,7 @@ def test_update_check_selects_full_installer_on_dep_fingerprint_change(tmp_path,
     try:
         monkeypatch.setattr(host_updates, "FEED", f"http://127.0.0.1:{server.server_address[1]}/releases")
         monkeypatch.setattr(host_updates, "current_version", lambda: "0.2.282")
-        service = host_updates.Updates(lambda: True, tmp_path / "data", dependencies=old_deps)
+        service = host_updates.Updates(lambda: True, tmp_path / "data", dependencies=old_deps, platform="win32")
         result = asyncio.run(service.check())
         assert result["problem"] is None and result["latest"]["version"] == "0.4.0"
         assert result["latest"]["installer"] is True and result["latest"]["size"] == len(setup_bytes)
@@ -463,14 +463,23 @@ def test_macos_install_command_stages_verifies_and_rolls_back_safely():
     assert "codesign --force" not in script
     assert "--force --deep" not in script
 
-    # Stages on the same volume (/Applications), verifies quarantine/signature, swaps via backup with rollback,
+    # Stages on the same volume ($APP_DIR), checks permissions and running app BEFORE download,
+    # detaches DMG with retry/-force, verifies quarantine/signature, swaps via backup with rollback,
     # and removes the backup only after the final move succeeds.
     ordered_steps = [
+        'APP_DIR="$(dirname "$APP")"',
+        'case "$APP_DIR" in "$HOME"|"$HOME"/*) mkdir -p "$APP_DIR"',
+        '[ ! -w "$APP_DIR" ]',
+        'pgrep -f "$APP/Contents/MacOS/"',
+        'detach_dmg()',
+        'hdiutil detach "$MNT" -force -quiet',
         'trap cleanup EXIT',
+        'curl -fsSL "$1" -o "$DMG"',
         'shasum -a 256 -c -',
         'hdiutil attach "$DMG" -nobrowse -readonly -mountpoint "$MNT" -quiet',
-        'STAGE_DIR="$(mktemp -d /Applications/.TALYX.update.XXXXXX)"',
+        'STAGE_DIR="$(mktemp -d "$APP_DIR/.TALYX.update.XXXXXX")"',
         'ditto "$MNT/TALYX.app" "$STAGE"',
+        'detach_dmg',
         'xattr -cr "$STAGE"',
         'codesign --verify --deep --strict "$STAGE"',
         'if [ -e "$APP" ]; then mv "$APP" "$BACKUP"; fi',
@@ -486,19 +495,51 @@ def test_macos_install_command_stages_verifies_and_rolls_back_safely():
 
     # Trap cleanup guards rollback on unexpected interruption and removes staged temp directories.
     cleanup_section = script[:script.index("trap cleanup EXIT")]
-    assert 'hdiutil detach "$MNT" -quiet 2>/dev/null || true' in cleanup_section
+    assert "detach_dmg;" in cleanup_section
     assert 'mv "$BACKUP" "$APP" 2>/dev/null || true' in cleanup_section
     assert 'rm -rf "$STAGE_DIR" 2>/dev/null || true' in cleanup_section
     assert 'rm -rf "$TMP" 2>/dev/null || true' in cleanup_section
 
+    # Custom app_path and credential-free proxy_url are passed safely as positional args;
+    # proxy credentials are never embedded in the generated command.
+    cmd_with_opts = build_macos_install_command(
+        url,
+        digest,
+        app_path="/Users/O'Brien/Applications/TALYX.app",
+        proxy_url="http://127.0.0.1:7890",
+    )
+    assert cmd_with_opts is not None
+    argv_opts = shlex.split(cmd_with_opts)
+    assert argv_opts[3:] == ["_", url, digest, "/Users/O'Brien/Applications/TALYX.app", "http://127.0.0.1:7890"]
+    assert '--proxy "$4"' in argv_opts[2]
 
-def test_macos_signed_release_uses_in_app_mode_and_downloads_dmg(tmp_path, monkeypatch):
-    monkeypatch.setenv("TALYX_MAC_SIGNED", "1")
+    cmd_cred_proxy = build_macos_install_command(
+        url,
+        digest,
+        proxy_url="http://alice:supersecret@127.0.0.1:7890",
+    )
+    assert cmd_cred_proxy is not None
+    assert "supersecret" not in cmd_cred_proxy
+    assert "--proxy" not in cmd_cred_proxy
+
+
+def test_macos_signed_release_aligns_with_electron_in_app_capability(tmp_path, monkeypatch):
     dmg = b"DMG" + bytes(range(256)) * 2000
     ver = newer()
     rel = _macos_release(ver, dmg)
 
-    found = updates(tmp_path, server(rel, setup=dmg), platform="darwin")
+    # Signed alone without Electron macOS in-app install handoff capability stays in verified command mode.
+    monkeypatch.setenv("TALYX_MAC_SIGNED", "1")
+    monkeypatch.delenv("TALYX_MAC_IN_APP_UPDATE", raising=False)
+    signed_only = updates(tmp_path / "signed_only", server(rel, setup=dmg), platform="darwin")
+    state_only = asyncio.run(signed_only.check())
+    assert state_only["latest"]["installMode"] == "command"
+    assert state_only["latest"]["installer"] is False
+    assert state_only["latest"]["installCommand"] is not None
+
+    # Signed + Electron in-app capability enables in_app mode and downloads DMG.
+    monkeypatch.setenv("TALYX_MAC_IN_APP_UPDATE", "1")
+    found = updates(tmp_path / "in_app", server(rel, setup=dmg), platform="darwin")
     steps = asyncio.run(downloaded(found))
     lat = found.state["latest"]
     assert lat["installMode"] == "in_app"
@@ -508,9 +549,47 @@ def test_macos_signed_release_uses_in_app_mode_and_downloads_dmg(tmp_path, monke
 
     last = steps[-1]
     assert last["state"] == "ready"
-    expected_path = tmp_path / f"TALYX-macOS-arm64-{ver}.dmg"
+    expected_path = tmp_path / "in_app" / f"TALYX-macOS-arm64-{ver}.dmg"
     assert last["path"] == str(expected_path)
     assert expected_path.read_bytes() == dmg
+
+
+def test_macos_open_download_uses_spawn_detached_and_transport_uses_system_ssl(tmp_path, monkeypatch):
+    import ssl
+
+    from talyx_sdk.network import ProxyRoute
+
+    from host import updates as host_updates
+
+    spawned: list[list[str]] = []
+    monkeypatch.setattr(host_updates.sys, "platform", "darwin")
+    monkeypatch.setattr(host_updates, "spawn_detached", lambda args: spawned.append(list(args)))
+    found = updates(tmp_path, server(_macos_release(newer(), b"DMG")), platform="darwin")
+    asyncio.run(found.check())
+    found.open_download()
+    assert spawned == [["/usr/bin/open", found.state["latest"]["url"]]]
+
+    # _UpdateTransport forwards create_system_ssl_context() into AsyncHTTPTransport(verify=...)
+    captured_verify: list[object] = []
+    sentinel_ctx = ssl.create_default_context()
+    monkeypatch.setattr(host_updates, "create_system_ssl_context", lambda: sentinel_ctx)
+    monkeypatch.setattr(host_updates, "system_route", lambda _url: ProxyRoute())
+
+    class _FakeTransport:
+        def __init__(self, **kwargs):
+            captured_verify.append(kwargs.get("verify"))
+
+        async def handle_async_request(self, _req):
+            return httpx.Response(200)
+
+        async def aclose(self):
+            return None
+
+    monkeypatch.setattr(host_updates.httpx, "AsyncHTTPTransport", _FakeTransport)
+    transport = host_updates._UpdateTransport()
+    asyncio.run(transport.handle_async_request(httpx.Request("GET", "https://api.github.com/")))
+    asyncio.run(transport.aclose())
+    assert captured_verify == [sentinel_ctx]
 
 
 def test_macos_command_validates_allowed_github_hosts_and_sha256(tmp_path, monkeypatch):

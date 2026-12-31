@@ -84,6 +84,7 @@ export interface SpreadControlCapability {
 export interface StrategyCapabilities {
   schemaVersion: number;
   markets: string[];
+  hasFundamentalsEligible?: boolean | null;
   marketRules: Record<string, MarketRuleCapability>;
   admissionRules?: StrategyAdmissionRules;
   codeCapabilities?: CodeCapabilities | null;

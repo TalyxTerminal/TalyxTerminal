@@ -5,6 +5,14 @@ import asyncio
 
 from talyx_sdk import ContractError
 
+from modules.market.backend.models.actions import ReadSourceOutput
+from modules.market.backend.public_results import (
+    CoverageResult,
+    Matches,
+    Search,
+    WatchlistDetail,
+    WatchlistList,
+)
 from vocabulary.identity import instrument_id
 from vocabulary.instruments import MarketInstrument, ohlcv_series
 
@@ -169,6 +177,10 @@ class FakeMarket:
         self.derived_catalog_items: list[dict] = []
         self.derived_histories: dict[tuple[str, str], list[dict]] = {}
         self.sources: list[dict] = []
+        self.sources_selection: list[dict] = []
+        self.sources_selection_page_size: int | None = None
+        self.coverage_rows: list[dict] = []
+        self.search_results: dict[str, list[dict]] = {}
         self.module_definitions: list[dict] = []
         self._module_subs: set[ModulesStream] = set()
         self._module_version = 0
@@ -230,7 +242,39 @@ class FakeMarket:
         if name == "market.read_derived_catalog":
             return await self.read_derived_catalog(value)
         if name == "market.read_source":
-            return {"sources": list(self.sources), "nextCursor": None}
+            if value.get("view") == "selection":
+                if self.sources_selection_page_size and self.sources_selection_page_size > 0:
+                    offset = int(value.get("cursor") or 0)
+                    page_items = self.sources_selection[offset:offset + self.sources_selection_page_size]
+                    next_cursor = (
+                        str(offset + self.sources_selection_page_size)
+                        if offset + self.sources_selection_page_size < len(self.sources_selection)
+                        else None
+                    )
+                else:
+                    page_items = list(self.sources_selection)
+                    next_cursor = None
+                payload = {"sources": [], "selection": page_items, "details": None, "nextCursor": next_cursor}
+                return ReadSourceOutput.model_validate(payload).model_dump(mode="json", by_alias=True)
+            payload = {"sources": list(self.sources), "selection": [], "details": None, "nextCursor": None}
+            return ReadSourceOutput.model_validate(payload).model_dump(mode="json", by_alias=True)
+        if name == "market.read_coverage":
+            cols = [
+                {"name": col, "unit": None}
+                for col in ("instrumentId", "symbol", "venue", "kind", "timeframe", "rows", "source", "status")
+            ]
+            rows = [
+                [row.get(c["name"]) for c in cols]
+                for row in self.coverage_rows
+            ]
+            payload = {"columns": cols, "meta": [], "total": len(rows), "rows": rows, "nextCursor": None}
+            return CoverageResult.model_validate(payload).model_dump(mode="json", by_alias=True)
+        if name == "market.instruments.search":
+            venue = str(value.get("venue") or "")
+            items = list(self.search_results.get(venue, ()))
+            limit = int(value.get("limit") or 24)
+            payload = {"results": items[:limit], "venues": [], "nextCursor": None}
+            return Search.model_validate(payload).model_dump(mode="json", by_alias=True)
         if name == "platform.modules.definitions":
             return list(self.module_definitions)
         if name == "platform.notifications.channels":
@@ -288,7 +332,7 @@ class FakeMarket:
     async def read_watchlist(self, value, *, workspace="w1"):
         lists = self.watchlists.get(workspace, {})
         if value.get("view", "list") == "list":
-            return {
+            payload = {
                 "view": "list",
                 "watchlists": [
                     {
@@ -302,6 +346,7 @@ class FakeMarket:
                 ],
                 "nextCursor": None,
             }
+            return WatchlistList.model_validate(payload).model_dump(mode="json", by_alias=True)
         wl_id = value["watchlistId"]
         if wl_id not in lists:
             raise ContractError("not_found", f"No watchlist {wl_id}")
@@ -319,7 +364,7 @@ class FakeMarket:
             for s in w["sections"]
             for m in s["members"]
         ]
-        return {
+        payload = {
             "view": "one",
             "watchlist": {
                 "id": w["id"],
@@ -331,6 +376,7 @@ class FakeMarket:
             "members": members,
             "nextCursor": None,
         }
+        return WatchlistDetail.model_validate(payload).model_dump(mode="json", by_alias=True)
 
     async def read_settings(self, value):
         return {"module": "chart", "workspaceId": value["workspaceId"],
@@ -347,7 +393,7 @@ class FakeMarket:
             item = self.known.get(target) or next((r for r in self.known.values() if f"{r['venueId']}:{r['symbol']}" == symbol), None)
             items.append({"symbol": symbol, "instrument": item, "previousId": symbol if target != symbol else None,
                           "status": "redirect" if target != symbol else "found" if item else "not_found"})
-        return {"items": items, "nextCursor": None}
+        return Matches.model_validate({"items": items, "nextCursor": None}).model_dump(mode="json", by_alias=True)
 
     async def terms(self, value):
         if self.terms_gate is not None:

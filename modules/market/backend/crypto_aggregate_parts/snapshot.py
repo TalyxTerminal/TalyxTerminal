@@ -232,16 +232,19 @@ def _snapshot_entries_from_market(
     margin_scope: str,
     *,
     include_24h_oi_change: bool = True,
+    snapshot_items: list[tuple[Any, Any]] | None = None,
 ) -> tuple[list[dict[str, Any]], dict[str, str]]:
     """Build normalized venue-contract snapshot entries from Market's cached board snapshots."""
     from ..board_services.crypto_rules import is_tokenized_equity_base
 
     entries: list[dict[str, Any]] = []
     oi_coverage: dict[str, str] = {}
-    board = getattr(market, "board", None)
-    snapshots = getattr(board, "_crypto_snapshots", None) if board is not None else None
-    if not isinstance(snapshots, dict):
-        return entries, oi_coverage
+    if snapshot_items is None:
+        board = getattr(market, "board", None)
+        snapshots = getattr(board, "_crypto_snapshots", None) if board is not None else None
+        if not isinstance(snapshots, dict):
+            return entries, oi_coverage
+        snapshot_items = list(snapshots.items())
     registry = getattr(market, "registry", None)
     identity = getattr(market, "identity", None)
     store = getattr(market, "store", None) if include_24h_oi_change else None
@@ -252,11 +255,12 @@ def _snapshot_entries_from_market(
         else None
     )
     now_t = _current_now_ns()
-    for (venue, mtype), rows in snapshots.items():
+    for (venue, mtype), raw_rows in snapshot_items:
         if mtype != "swap" or venue == "all":
             continue
         if registry is not None and (venue not in registry.entries or not registry.enabled(venue)):
             continue
+        rows = list(raw_rows) if raw_rows else []
         if not rows:
             continue
         v_name = venue_display_name(market, venue)
@@ -655,7 +659,7 @@ async def read_crypto_derivatives_aggregate(market, request: dict[str, Any]) -> 
     snapshots = getattr(board, "_crypto_snapshots", None) if board is not None else None
     has_swap_snaps = isinstance(snapshots, dict) and any(
         mtype == "swap" and venue != "all" and rows
-        for (venue, mtype), rows in snapshots.items()
+        for (venue, mtype), rows in list(snapshots.items())
     )
     if not has_swap_snaps and board is not None:
         refresh_fn: Any = getattr(board, "refresh_crypto_snapshot_if_stale", None)
@@ -666,7 +670,14 @@ async def read_crypto_derivatives_aggregate(market, request: dict[str, Any]) -> 
                 pass
 
     margin_scope = str(request.get("marginScope") or "all_perp")
-    entries, oi_coverage = await in_worker(_snapshot_entries_from_market, market, margin_scope)
+    fresh_snapshots = getattr(board, "_crypto_snapshots", None) if board is not None else None
+    snapshot_items = list(fresh_snapshots.items()) if isinstance(fresh_snapshots, dict) else []
+    entries, oi_coverage = await in_worker(
+        _snapshot_entries_from_market,
+        market,
+        margin_scope,
+        snapshot_items=snapshot_items,
+    )
     cg_px, cg_mc = await in_worker(_coingecko_spot_prices, market)
     return await in_worker(
         compute_crypto_derivatives_aggregate,

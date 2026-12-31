@@ -1642,7 +1642,11 @@ def main() -> None:
     global _protocol
     commands = os.fdopen(os.dup(0), "rb")
     _protocol = os.fdopen(os.dup(1), "wb")
-    os.dup2(os.open(os.devnull, os.O_RDONLY), 0)
+    devnull_fd = os.open(os.devnull, os.O_RDONLY)
+    try:
+        os.dup2(devnull_fd, 0)
+    finally:
+        os.close(devnull_fd)
     os.dup2(2, 1)
     sys.stdout = sys.stderr
     emit({"op": "ready"})
@@ -1831,6 +1835,13 @@ def main() -> None:
                           **({"errorFile": rel_file} if rel_file else {})})
 
             threading.Thread(target=_run_smoke, daemon=True, name=f"smoke-{request_id}").start()
+    for instance in list(instances.values()):
+        instance.stop()
+    instances.clear()
+    try:
+        commands.close()
+    except OSError:
+        pass
 
 
 if __name__ == "__main__":

@@ -7,11 +7,11 @@ import type { RunSettingsView, StrategyRun } from "./api";
 import type { StrategyCapabilities } from "./capabilities";
 import { paramLabel } from "./names";
 import { CodeParamsSection, LinkedSnapshotsSection } from "./settings/CodeParamsSection";
-import { BENCHMARKS, RunSettingsSection, leveragePatch, showsCostField } from "./settings/RunSettingsSection";
+import { BENCHMARKS, RunSettingsSection, leveragePatch, showsCostField, strategyAdvancedFieldVisibility } from "./settings/RunSettingsSection";
 import type { WalkUnit } from "./validation/types";
 import type { WalkSettings } from "./validation/useValidation";
 
-export { BENCHMARKS, leveragePatch, paramLabel, showsCostField };
+export { BENCHMARKS, leveragePatch, paramLabel, showsCostField, strategyAdvancedFieldVisibility };
 
 export function differing(now: unknown, before: unknown, prefix = ""): Set<string> {
   const found = new Set<string>();

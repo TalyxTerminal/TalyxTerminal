@@ -634,17 +634,31 @@ async def _load_venue_series_for_aggregate(
         coin_vals: list[float] = []
         for ts in sorted_ts:
             u_sum = 0.0
-            c_sum = 0.0
-            c_ok = True
+            known_u = 0.0
+            known_c = 0.0
+            missing_u = 0.0
+            has_missing_coin = False
             for _cid, bmap in included_pairs:
                 uv, cv = bmap[ts]
                 u_sum += uv
                 if cv is not None and math.isfinite(cv):
-                    c_sum += cv
+                    known_c += cv
+                    if uv > 0 and cv > 0:
+                        known_u += uv
                 else:
-                    c_ok = False
+                    has_missing_coin = True
+                    missing_u += max(0.0, uv)
+            if not has_missing_coin:
+                coin_vals.append(known_c)
+            elif known_u > 0 and known_c > 0:
+                # Same-venue same-timestamp implied price converts missing inverse/secondary contract oiCoin.
+                implied_px = known_u / known_c
+                coin_vals.append(known_c + (missing_u / implied_px))
+            elif missing_u == 0.0 and known_c > 0:
+                coin_vals.append(known_c)
+            else:
+                coin_vals.append(float("nan"))
             usd_vals.append(u_sum)
-            coin_vals.append(c_sum if c_ok else float("nan"))
         usd_arr = np.asarray(usd_vals, dtype=np.float64)
         coin_arr = np.asarray(coin_vals, dtype=np.float64)
         return {
@@ -1008,12 +1022,45 @@ def compute_local_sum_aggregate_series(
         sum_usd = np.zeros(len(idxs), dtype=np.float64)
         sum_coin = np.zeros(len(idxs), dtype=np.float64)
         coin_ok = np.ones(len(idxs), dtype=bool)
-        for vid in included:
-            u_a, c_a = aligned[vid]
-            sum_usd += u_a[idxs]
-            c_sl = c_a[idxs]
-            coin_ok &= np.isfinite(c_sl)
-            sum_coin += np.where(np.isfinite(c_sl), c_sl, 0.0)
+        used_implied_coin = False
+        for pos, grid_i in enumerate(idxs.tolist()):
+            row_u_total = 0.0
+            row_known_u = 0.0
+            row_known_c = 0.0
+            row_missing_u = 0.0
+            row_has_missing = False
+            for vid in included:
+                u_a, c_a = aligned[vid]
+                u_v = float(u_a[grid_i])
+                c_v = float(c_a[grid_i])
+                row_u_total += u_v
+                if math.isfinite(c_v) and c_v >= 0.0:
+                    row_known_c += c_v
+                    if u_v > 0.0 and c_v > 0.0:
+                        row_known_u += u_v
+                else:
+                    row_has_missing = True
+                    row_missing_u += max(0.0, u_v)
+            sum_usd[pos] = row_u_total
+            if not row_has_missing:
+                sum_coin[pos] = row_known_c
+            elif row_known_u > 0.0 and row_known_c > 0.0:
+                implied_px = row_known_u / row_known_c
+                sum_coin[pos] = row_known_c + (row_missing_u / implied_px)
+                used_implied_coin = True
+            elif row_missing_u == 0.0:
+                sum_coin[pos] = row_known_c
+            else:
+                coin_ok[pos] = False
+        if used_implied_coin:
+            warnings.append(
+                t("Some venues lacked coin-denominated OI; missing coin OI was converted using same-timestamp cross-exchange implied price")
+            )
+        if not bool(coin_ok.all()):
+            cov_pct = round(float(coin_ok.sum()) / max(1, len(coin_ok)) * 100.0, 1)
+            warnings.append(
+                t("Coin-denominated OI was unavailable on {pct}% of timestamps", pct=round(100.0 - cov_pct, 1))
+            )
         covered = daily_store.merge_raw_spans(
             [(int(grid[i]), int(grid_closes[i])) for i in idxs.tolist()]
         )

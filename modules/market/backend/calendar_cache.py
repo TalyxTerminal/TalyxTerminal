@@ -211,3 +211,30 @@ def utc_iso_ns(value_ns: int) -> str:
     if rem % 1000 == 0:
         return dt.replace(microsecond=rem // 1000).isoformat().replace("+00:00", "Z")
     return dt.strftime("%Y-%m-%dT%H:%M:%S") + f".{rem:09d}Z"
+
+
+def _cli_main() -> int:
+    import argparse
+
+    from . import calendars
+    from .common import MarketError
+
+    parser = argparse.ArgumentParser(description="Build a cached exchange calendar .npz in an isolated child process.")
+    parser.add_argument("--build", required=True, help="Canonical calendar id (e.g. XNYS, XSHG, XHKG, XTAI)")
+    parser.add_argument("--cache-dir", required=True, type=Path, help="Target calendar cache directory")
+    args = parser.parse_args()
+    # Configure via ``calendars.set_cache_dir`` so the imported ``calendar_cache`` module
+    # (not just ``__main__``) receives the target directory.
+    calendars.set_cache_dir(args.cache_dir)
+    name = calendars.canonical(args.build)
+    try:
+        calendars._build_bundle_in_process(name, calendars._fingerprint(name))
+    except MarketError as exc:
+        if exc.code == "unsupported":
+            return 2
+        return 1
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(_cli_main())

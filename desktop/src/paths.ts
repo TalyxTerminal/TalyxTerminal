@@ -253,3 +253,63 @@ export function isAllowedExternalUrl(candidate: string): boolean {
     return false;
   }
 }
+
+export interface MacAppTranslocationStatus {
+  translocated: boolean;
+  reason: "app_translocation" | "mounted_volume" | null;
+}
+
+function volumeMountParent(candidate: string): string {
+  const appMatch = candidate.match(/^(\/Volumes\/[^/]+\/.+?\.app)(?:\/|$)/i);
+  if (appMatch) {
+    return path.posix.dirname(appMatch[1]);
+  }
+  const parts = candidate.split("/").filter(Boolean);
+  if (parts.length >= 2 && parts[0].toLowerCase() === "volumes") {
+    return `/${parts[0]}/${parts[1]}`;
+  }
+  return path.posix.dirname(candidate);
+}
+
+function defaultIsReadOnlyMount(targetPath: string): boolean {
+  try {
+    fs.accessSync(targetPath, fs.constants.W_OK);
+    return false;
+  } catch (error) {
+    return (error as NodeJS.ErrnoException).code === "EROFS";
+  }
+}
+
+/** Detect macOS Gatekeeper App Translocation or running packaged TALYX.app directly from a read-only mounted DMG volume.
+ *  Writable external drives (e.g. `/Volumes/MySSD/Applications/TALYX.app`) are allowed without false positives. */
+export function detectMacAppTranslocation(opts: {
+  platform?: NodeJS.Platform;
+  packaged: boolean;
+  execPath?: string;
+  installRoot?: string;
+  isReadOnlyPath?: (targetPath: string) => boolean;
+}): MacAppTranslocationStatus {
+  const platform = opts.platform ?? process.platform;
+  if (platform !== "darwin" || !opts.packaged) {
+    return { translocated: false, reason: null };
+  }
+  const candidates = [opts.execPath ?? process.execPath, opts.installRoot ?? ""]
+    .filter((item): item is string => typeof item === "string" && item.length > 0)
+    .map((item) => item.replaceAll("\\", "/"));
+
+  for (const candidate of candidates) {
+    if (/\/apptranslocation\//i.test(candidate)) {
+      return { translocated: true, reason: "app_translocation" };
+    }
+  }
+  const isReadOnlyPath = opts.isReadOnlyPath ?? defaultIsReadOnlyMount;
+  for (const candidate of candidates) {
+    if (/^\/Volumes\//i.test(candidate)) {
+      const targetDir = volumeMountParent(candidate);
+      if (isReadOnlyPath(targetDir)) {
+        return { translocated: true, reason: "mounted_volume" };
+      }
+    }
+  }
+  return { translocated: false, reason: null };
+}

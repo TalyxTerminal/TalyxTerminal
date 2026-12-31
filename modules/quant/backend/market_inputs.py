@@ -128,6 +128,17 @@ def require_match(item):
         raise ContractError("ambiguous", t("Qualify the symbol {symbol}.", symbol=item['symbol']), {"symbol": item["symbol"], "candidates": item["candidates"]})
     if item["status"] == "not_found":
         raise ContractError("not_found", t("Market cannot identify {symbol}.", symbol=item['symbol']), {"symbol": item["symbol"]})
+    if item["status"] == "unavailable" or item.get("instrument") is None:
+        problem = item.get("problem")
+        message = (
+            problem["message"].strip()
+            if isinstance(problem, dict) and isinstance(problem.get("message"), str) and problem["message"].strip()
+            else t("Market source for {symbol} is currently unavailable.", symbol=item["symbol"])
+        )
+        details = {"symbol": item["symbol"]}
+        if isinstance(problem, dict):
+            details["problem"] = problem
+        raise ContractError("unavailable", message, details)
     return item
 
 

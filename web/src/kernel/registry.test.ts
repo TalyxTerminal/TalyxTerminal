@@ -179,6 +179,55 @@ describe("panels", () => {
     await expect(kernel.openPanel("table", { type: "table.main" })).rejects.toMatchObject({ code: "ui_required" });
   });
 
+  it("delegates openTarget to PanelShell.openTarget when provided and merges mirrored status values", async () => {
+    const { kernel, contexts } = await running(
+      definition("table", {
+        panels,
+        provides: {
+          "platform.status_item": [{ id: "health", descriptor: { title: "Health", action: "table.recover" } }],
+        },
+      }),
+    );
+    const delegatedRef: PanelRef = { sessionId: "frame-sess", panelId: "remote-1", mountId: "m-1" };
+    const openTarget = vi.fn(async () => delegatedRef);
+    kernel.shell = {
+      open: vi.fn(async () => delegatedRef),
+      openTarget,
+      activate: vi.fn(),
+      close: vi.fn(async () => undefined),
+      settings: vi.fn(),
+    };
+
+    const result = await kernel.openTarget({ module: "table", panelType: "main", objectId: "source" });
+    expect(result).toEqual(delegatedRef);
+    expect(openTarget).toHaveBeenCalledWith({ module: "table", panelType: "main", objectId: "source" });
+    await expect(kernel.openTarget({ module: "table", panelType: "secret", objectId: "x" })).rejects.toMatchObject({
+      code: "invalid_input",
+    });
+
+    // Mirrored workspace status items merge cleanly with local statusValues and notify kernel.change only on changes.
+    let ticks = 0;
+    const stop = kernel.change.watch(() => { ticks += 1; });
+    ticks = 0;
+    kernel.setMirroredStatusValues({ "table.health": { level: "error", text: "Indicators down" } });
+    expect(ticks).toBe(1);
+    expect(kernel.effectiveStatusValue("table.health")).toEqual({ level: "error", text: "Indicators down" });
+
+    // Setting identical mirrored map is a no-op.
+    kernel.setMirroredStatusValues({ "table.health": { level: "error", text: "Indicators down" } });
+    expect(ticks).toBe(1);
+
+    // Mirrored workspace status supersedes stale top-window status (including clearing an error or hiding with visible:false),
+    // and clearing mirrored status falls back cleanly to local status.
+    contexts.get("table")!.status.set("health", { level: "error", text: "Stale top error" });
+    expect(kernel.effectiveStatusValue("table.health")).toEqual({ level: "error", text: "Indicators down" });
+    kernel.setMirroredStatusValues({ "table.health": { level: "ok", visible: false } });
+    expect(kernel.effectiveStatusValue("table.health")).toEqual({ level: "ok", visible: false });
+    kernel.setMirroredStatusValues({});
+    expect(kernel.effectiveStatusValue("table.health")).toEqual({ level: "error", text: "Stale top error" });
+    stop();
+  });
+
   it("queries open panels via acceptTarget in focusedAt descending order, falls back to opening new panel, and supports forwarding PanelRef", async () => {
     const kernel = new FrontendKernel();
     const item = definition("table", { panels });
@@ -219,8 +268,18 @@ describe("panels", () => {
 
     const p1 = await kernel.openPanel("table", { type: "table.main" });
     const p2 = await kernel.openPanel("table", { type: "table.main" });
+    let activeTicks = 0;
+    const stopActiveWatch = kernel.change.watch(() => { activeTicks += 1; });
+    activeTicks = 0;
     presentations.get(p1.panelId)!(true, true);
+    expect(activeTicks).toBe(1);
+    // Repeated setPresentation with identical active flag does not emit spurious change ticks.
+    presentations.get(p1.panelId)!(true, false);
+    expect(activeTicks).toBe(1);
+    presentations.get(p1.panelId)!(false, true);
     presentations.get(p2.panelId)!(true, true);
+    expect(activeTicks).toBe(3);
+    stopActiveWatch();
 
     // p2 was focused most recently, so p2 is asked first and accepts
     const res1 = await kernel.openTarget({ module: "table", panelType: "main", objectId: "row:100" });
@@ -306,9 +365,11 @@ describe("platform files.pickPath and community.open", () => {
     expect(communityCalls).toEqual(["sample_ext"]);
 
     vi.stubGlobal("window", { top: {} });
+    expect(ctx.platform.files.canPickPath).toBe(false);
     await expect(ctx.platform.files.pickPath({ mode: "folder" })).rejects.toMatchObject({ code: "unsupported" });
     const pickPath = vi.fn(async () => "C:\\Projects\\my_mod");
     vi.stubGlobal("window", { top: { talyxDesktop: { pickPath } } });
+    expect(ctx.platform.files.canPickPath).toBe(true);
     await expect(ctx.platform.files.pickPath({ mode: "folder", title: "Choose folder" })).resolves.toBe("C:\\Projects\\my_mod");
     expect(pickPath).toHaveBeenCalledWith({ mode: "folder", title: "Choose folder" });
     vi.unstubAllGlobals();

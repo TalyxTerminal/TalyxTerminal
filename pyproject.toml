@@ -1,6 +1,6 @@
 [project]
 name = "talyx"
-version = "0.4.11"
+version = "0.4.12"
 description = "TALYX — local-first modular workspace (new-era repository)"
 requires-python = ">=3.11"
 dependencies = [
@@ -26,7 +26,8 @@ dependencies = [
     "baostock>=0.8.9,<1",
     "databento>=0.60,<1",
     "ib-async>=2,<3",
-    "debugpy==1.8.22",
+    "debugpy==1.8.16; sys_platform == 'darwin'",
+    "debugpy==1.8.22; sys_platform != 'darwin'",
     "Pillow==13.0.0",
     "deepagents==0.7.39",
     "langchain==1.5.0",

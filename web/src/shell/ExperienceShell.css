@@ -34,9 +34,11 @@ html,body,body > #root { width: 100%;
   min-height: 0;
   overflow: hidden; }
 #talyx-layout-manager-candidate:not([data-screen="workspace"]) .product { min-height: calc(100dvh / var(--tx-ui-scale, 1)); }
-#talyx-layout-manager-candidate[data-screen="workspace"] .product { display: grid;
-  grid-template-rows: auto minmax(0, 1fr);
+#talyx-layout-manager-candidate[data-screen="workspace"] .product { display: flex;
+  flex-direction: column;
   height: 100%;
+  min-height: 0; }
+#talyx-layout-manager-candidate[data-screen="workspace"] .product > main { flex: 1 1 0;
   min-height: 0; }
 #talyx-layout-manager-candidate[data-screen="workspace"] .product > main,#talyx-layout-manager-candidate[data-screen="workspace"]
   .product
